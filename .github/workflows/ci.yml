@@ -10,8 +10,12 @@ concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+# Every job skips the "release: X.Y.Z" commit: it only bumps the version, the changelog
+# and the lock files, and the commit before it already passed. Skipped jobs use no minutes.
+
 jobs:
   lint:
+    if: ${{ !startsWith(github.event.head_commit.message, 'release:') }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
@@ -32,6 +36,7 @@ jobs:
           uvx pip-audit --requirement requirements-audit.txt
 
   ui:
+    if: ${{ !startsWith(github.event.head_commit.message, 'release:') }}
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -54,6 +59,7 @@ jobs:
         run: pnpm audit --prod --audit-level high
 
   studio-assets:
+    if: ${{ !startsWith(github.event.head_commit.message, 'release:') }}
     # The Studio UI zip is unpacked by mizzle on every OS: prove it on each one.
     runs-on: ${{ matrix.os }}
     strategy:
@@ -67,6 +73,7 @@ jobs:
       - run: uv run pytest tests/unit/test_studio_assets.py -v
 
   test:
+    if: ${{ !startsWith(github.event.head_commit.message, 'release:') }}
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -106,6 +113,7 @@ jobs:
         run: uv sync && uv run basedpyright && uv run pytest
 
   infra:
+    if: ${{ !startsWith(github.event.head_commit.message, 'release:') }}
     # A real streaming read replica and PgBouncer in transaction mode (tests/infra).
     runs-on: ubuntu-latest
     env:
@@ -142,6 +150,7 @@ jobs:
         run: docker compose -f tests/infra/compose.yml logs
 
   benchmark:
+    if: ${{ !startsWith(github.event.head_commit.message, 'release:') }}
     # A relative gate (mizzle vs asyncpg, same machine) so there is no absolute baseline to
     # rot. See benchmarks/regression.py and benchmarks/bench.py for the full comparison table.
     runs-on: ubuntu-latest
@@ -164,6 +173,7 @@ jobs:
       - run: uv run python benchmarks/regression.py
 
   package:
+    if: ${{ !startsWith(github.event.head_commit.message, 'release:') }}
     # The release workflow only builds at tag time. Build and install the wheel here so a
     # broken build system, a missing file or a bad entry point fails on the PR, not on tag.
     runs-on: ubuntu-latest
