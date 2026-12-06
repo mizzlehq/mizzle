@@ -441,7 +441,8 @@ class Session(QueryBuilder):
         """Bulk load ``rows`` with ``COPY``, much faster than INSERT for many rows; returns
         the row count. Rows are dicts or models, checked like ``insert().values()``. Every
         row sets the same columns: ``columns`` (default: those the first row sets); the
-        others get their database default. All rows or none are stored. A table with a
+        others get their ``default_fn``, else their database default. All rows or none
+        are stored. A table with a
         ``custom()`` or vector column is loaded with ``insert_many()`` instead (COPY sends
         binary values, which those types may not have)."""
         it = iter(rows)
@@ -1106,6 +1107,8 @@ def _copy_attrs(table: type[Table], columns: Sequence[ColumnBase]) -> tuple[str,
     for attr, column in table.__table__.columns.items():
         if column.required_on_insert and attr not in wanted:
             raise QueryError(f"{column.qualified_name} is required")
+        if column.default_factory is not None:
+            wanted.add(attr)  # its default_fn runs for each row, as in insert()
     return tuple(attr for attr in table.__table__.columns if attr in wanted)
 
 

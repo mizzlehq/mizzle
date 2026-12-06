@@ -3,6 +3,7 @@
 import asyncio
 import io
 from pathlib import Path
+from typing import final
 
 import pydantic
 import pytest
@@ -22,7 +23,7 @@ from mizzle import (
     sql,
 )
 from mizzle.dialects.postgres.driver import PostgresDriver
-from mizzle.pg import custom, integer, serial
+from mizzle.pg import custom, integer, serial, text
 from tests.integration.test_bulk import Rows, count, db, rows
 from tests.integration.test_fuzz_types import Owners, Things, check, runner, thing_values
 from tests.models import Role, Users
@@ -100,6 +101,21 @@ async def test_copy_into_column_checks(db: Database) -> None:
         await db.copy_into(Rows, rows(1), columns=[Users.email])
     with pytest.raises(QueryError, match="has no value for small"):
         await db.copy_into(Rows, rows(1), columns=[Rows.n, Rows.label, Rows.small])
+
+
+@final
+class RowsLabelled(Table, name="bulk_rows"):
+    id = serial().primary_key()
+    n = integer().not_null().unique()
+    label = text().not_null().default_fn(lambda: "made")
+
+
+async def test_copy_into_columns_runs_default_fn(db: Database) -> None:
+    # A default_fn column left out of columns= gets its default, as insert() gives it.
+    assert await db.copy_into(RowsLabelled, [{"n": 1}, {"n": 2}], columns=[RowsLabelled.n]) == 2
+    assert await db.copy_into(RowsLabelled, [{"n": 3, "label": "mine"}]) == 1
+    got = await db.select(RowsLabelled.label).from_(RowsLabelled).order_by(asc(RowsLabelled.n))
+    assert [label for (label,) in got] == ["made", "made", "mine"]
 
 
 async def test_copy_into_errors_hide_values(db: Database) -> None:
