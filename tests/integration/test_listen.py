@@ -9,6 +9,7 @@ from decimal import Decimal
 import pytest
 
 from mizzle import Database, ListenerOverflow, Notification, QueryError, Reconnected, sql
+from mizzle.core.errors import ConnectionError as DbConnectionError
 from mizzle.dialects.postgres.driver import PostgresDriver
 
 APP = "mizzle_listener"
@@ -202,3 +203,19 @@ async def test_reading_after_the_block_raises(db: Database) -> None:
     with pytest.raises(QueryError, match="listener is closed"):
         async with asyncio.timeout(2):
             await anext(events)
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "postgresql://u:secr@et@127.0.0.1:1/db",  # unencoded '@' (R6-4)
+        "postgresql://u:secret@127.0.0.1:99999/db",  # port out of range
+    ],
+)
+async def test_listen_url_is_checked_like_connect(db: Database, url: str) -> None:
+    # listen(url=...) gets the same clean, permanent error as Database.connect(url).
+    with pytest.raises(DbConnectionError, match="malformed") as caught:
+        async with db.listen("checked", url=url):
+            pass
+    assert not caught.value.retryable
+    assert "secr" not in str(caught.value)

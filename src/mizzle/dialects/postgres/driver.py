@@ -781,6 +781,21 @@ def _malformed(url: str, exc: Exception) -> DbConnectionError:
     return error
 
 
+def _check_url(url: str) -> None:
+    """Raise ``_malformed`` for what asyncpg would misread or report with pieces of the URL."""
+    bad: DbConnectionError | None = None
+    try:
+        parts = urlsplit(url)
+        _ = parts.port  # a bad port or IPv6 address raises here, before connecting
+        if "@" in parts.netloc.rpartition("@")[0]:
+            # asyncpg splits at the first '@' and quoted the rest in its error (R6-4).
+            raise ValueError("an unencoded '@' in the user name or password")
+    except ValueError as exc:
+        bad = _malformed(url, exc)
+    if bad is not None:  # raised here: the parser's error must not ride along (R7-2)
+        raise bad
+
+
 # Options asyncpg reads from the URL that hold no secret. Only these are named: with an
 # unencoded '&' in a password, a piece of it can look like another option or its value.
 _URL_OPTIONS = frozenset(
@@ -1042,17 +1057,7 @@ class PostgresDriver:
             if on_connect is not None:
                 await on_connect(PostgresConnection(conn))
 
-        bad: DbConnectionError | None = None
-        try:
-            parts = urlsplit(url)
-            _ = parts.port  # a bad port or IPv6 address raises here, before connecting
-            if "@" in parts.netloc.rpartition("@")[0]:
-                # asyncpg splits at the first '@' and quoted the rest in its error (R6-4).
-                raise ValueError("an unencoded '@' in the user name or password")
-        except ValueError as exc:
-            bad = _malformed(url, exc)
-        if bad is not None:  # raised here: the parser's error must not ride along (R7-2)
-            raise bad
+        _check_url(url)
         try:
             pool = await asyncpg.create_pool(
                 url,
@@ -1086,6 +1091,7 @@ class PostgresDriver:
             async def connect_one(target: str | None) -> asyncpg.Connection:
                 """One connection outside the pool, set up as the pool's are."""
                 link = target or url
+                _check_url(link)  # listen(url=...) skips connect()'s check otherwise
                 try:
                     conn = await asyncpg.connect(
                         link,
