@@ -207,12 +207,17 @@ async def run_migrations(
             # effect: replace those names with the squashed one in the history.
             for migration in migrations:
                 if migration.name not in applied and squash_adopted(migration, applied):
+                    # Read the file first (it may be missing), then swap the rows in one
+                    # transaction: a failure in between erased the history (B05).
+                    digest = migration.hash()
+                    record = dialect.record_migration(schema, migration.name, digest)
+                    async with conn.transaction():
+                        for old in migration.supersedes:
+                            await conn.execute(*dialect.forget_migration(schema, old))
+                        await conn.execute(*record)
                     for old in migration.supersedes:
-                        await conn.execute(*dialect.forget_migration(schema, old))
                         applied.pop(old, None)
-                    record = dialect.record_migration(schema, migration.name, migration.hash())
-                    await conn.execute(*record)
-                    applied[migration.name] = migration.hash()
+                    applied[migration.name] = digest
             done: list[str] = []
             for migration in pending_migrations(migrations, applied, target):
                 if on_apply is not None:

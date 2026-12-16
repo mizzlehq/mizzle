@@ -967,6 +967,28 @@ async def test_squash_is_adopted_by_a_database_that_applied_the_old_history(
     assert "0001_baseline" in [r["name"] for r in names]
 
 
+async def test_a_failed_squash_adoption_keeps_the_history(
+    project: Path, kit_url: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # B05: the squashed migration's SQL file is missing (an incomplete checkout). The
+    # adoption deleted the old history row, then failed reading the file: the table was
+    # there with no migration recorded for it, and a retry would create it again.
+    assert await cli("generate") == 0
+    assert await cli("migrate") == 0
+    old_name = MigrationsDir(project / "migrations", "postgresql").migrations()[0].name
+    assert await cli("squash", "--name", "baseline") == 0
+    squashed = next(project.glob("migrations/0001_baseline*"))
+    for sql_file in squashed.glob("*.sql"):
+        sql_file.unlink()
+    capsys.readouterr()
+
+    assert await cli("migrate") == 1
+    conn = await asyncpg.connect(kit_url)
+    names = await conn.fetch("SELECT name FROM public.__mizzle_migrations ORDER BY id")
+    await conn.close()
+    assert [r["name"] for r in names] == [old_name]
+
+
 async def test_check_fix_refuses_an_ambiguous_branch(
     project: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
