@@ -53,6 +53,7 @@ jobs:
           cache-dependency-path: studio-ui/pnpm-lock.yaml
       - run: pnpm install --frozen-lockfile
       - run: pnpm run ci  # Biome; bare `pnpm ci` is pnpm's own clean-install command
+      - run: pnpm test  # node --test: the cell-text converters
       - run: pnpm build
       # pip-audit covers Python only; the UI's own dependencies need their own audit.
       - name: Audit UI dependencies

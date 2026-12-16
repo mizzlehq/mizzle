@@ -239,9 +239,10 @@ export function DataGrid({ table, readOnly }: { table: TableInfo; readOnly: bool
       const text =
         value === null
           ? null
-          : typeof original === "object" && original !== null
+          : typeof original === "object" && original !== null && !column.type.endsWith("[]")
             ? parseJson(value, () => toDbText(column, value))
-            : toDbText(column, value)
+            : // An array as text: JSON.parse would round its big numbers (B04).
+              toDbText(column, value)
       const { row: updated } = await api.update(table, editing.key, {
         [editing.column]: text,
       })

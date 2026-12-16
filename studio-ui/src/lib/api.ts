@@ -242,30 +242,4 @@ export function editText(value: unknown): string {
   return String(value)
 }
 
-function pgArrayLiteral(items: unknown[]): string {
-  const quoted = items.map((item) => {
-    if (item === null) return "NULL"
-    if (Array.isArray(item)) return pgArrayLiteral(item)
-    const text = typeof item === "object" ? JSON.stringify(item) : String(item)
-    return `"${text.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`
-  })
-  return `{${quoted.join(",")}}`
-}
-
-/** Convert what the user typed into the text form the server casts to the column type. */
-export function toDbText(column: Column, text: string): string {
-  if (column.type.endsWith("[]")) {
-    const trimmed = text.trim()
-    if (trimmed.startsWith("[")) {
-      // Not JSON: the array's own text, "[0:1]={5,6}" with its bounds (S6-4).
-      let parsed: unknown
-      try {
-        parsed = JSON.parse(trimmed)
-      } catch {
-        return text
-      }
-      if (Array.isArray(parsed)) return pgArrayLiteral(parsed)
-    }
-  }
-  return text
-}
+export { jsonArrayToPg, toDbText } from "./pg-text"

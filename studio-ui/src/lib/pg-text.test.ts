@@ -1,0 +1,31 @@
+// node --test src/lib/pg-text.test.ts (Node 24 runs TypeScript as is)
+import assert from "node:assert/strict"
+import { test } from "node:test"
+import { jsonArrayToPg, toDbText } from "./pg-text.ts"
+
+const column = (type: string) => ({ name: "c", type, not_null: false, default: null })
+
+test("array numbers keep every digit (B04)", () => {
+  assert.equal(toDbText(column("bigint[]"), "[9007199254740993]"), '{"9007199254740993"}')
+  assert.equal(
+    toDbText(column("numeric[]"), "[1.0000000000000001, -2e400]"),
+    '{"1.0000000000000001","-2e400"}'
+  )
+})
+
+test("arrays: strings, nulls, nesting and JSON objects", () => {
+  assert.equal(jsonArrayToPg('[["a\\"b", null], []]'), '{{"a\\"b",NULL},{}}')
+  assert.equal(
+    jsonArrayToPg('[{"n": 12345678901234567890, "s": "}"}]'),
+    '{"{\\"n\\": 12345678901234567890, \\"s\\": \\"}\\"}"}'
+  )
+  assert.equal(jsonArrayToPg("[true, false]"), '{"true","false"}')
+})
+
+test("not JSON: the text goes to the server as typed", () => {
+  assert.equal(jsonArrayToPg("[0:1]={5,6}"), null)
+  assert.equal(toDbText(column("int[]"), "[0:1]={5,6}"), "[0:1]={5,6}")
+  assert.equal(jsonArrayToPg("[1,]"), null)
+  assert.equal(jsonArrayToPg('["open]'), null)
+  assert.equal(toDbText(column("text"), "[1]"), "[1]")
+})
