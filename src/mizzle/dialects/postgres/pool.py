@@ -1,0 +1,296 @@
+"""mizzle's connection pool.
+
+asyncpg's pool costs about 30 µs per query on top of the query itself, a third of a
+primary key lookup: it arms a timer on every release (to close idle connections), runs the
+release in a task of its own (``asyncio.shield``) and goes through an ``asyncio.Queue``.
+This pool hands an idle connection out and takes it back without waiting on the event loop
+when it can, and closes idle connections with one timer for the whole pool.
+
+Connections are opened on demand up to ``max_size``. ``min_size`` of them are opened by
+``start()`` and never closed for being idle. A released connection is rolled back if it is
+still in a transaction, then reset by ``reset`` (which decides whether a reset is needed).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import collections
+import time
+from collections.abc import Awaitable, Callable
+from typing import Final, final
+
+import asyncpg
+
+# asyncpg's default: a connection that ran this many statements is replaced, which bounds
+# what a long-lived connection can accumulate (server-side caches, a leaking extension).
+MAX_QUERIES: Final = 50_000
+
+
+@final
+class Pool:
+    __slots__ = (
+        "_closing",
+        "_connect",
+        "_generation",
+        "_idle",
+        "_idle_timer",
+        "_in_use",
+        "_max_idle",
+        "_released",
+        "_reset",
+        "_size",
+        "_waiters",
+        "max_size",
+        "min_size",
+    )
+
+    def __init__(
+        self,
+        connect: Callable[[], Awaitable[asyncpg.Connection]],
+        reset: Callable[[asyncpg.Connection], Awaitable[None]],
+        *,
+        min_size: int,
+        max_size: int,
+        max_idle: float,
+    ) -> None:
+        self._connect = connect
+        self._reset = reset
+        self.min_size = min_size
+        self.max_size = max_size
+        self._max_idle = max_idle
+        # Idle connections with the time they came back, oldest first. Handed out newest
+        # first: a busy app keeps using a few warm connections and the rest go idle.
+        self._idle: collections.deque[tuple[asyncpg.Connection, float, int]] = collections.deque()
+        self._size = 0  # open or being opened, idle or in use
+        self._in_use = 0
+        # Each waiter gets a connection, or None: a slot is free, open a new one.
+        self._waiters: collections.deque[asyncio.Future[asyncpg.Connection | None]] = (
+            collections.deque()
+        )
+        self._generation = 0  # bumped by expire(): older connections are not reused
+        self._idle_timer: asyncio.TimerHandle | None = None
+        self._closing = False
+        self._released: asyncio.Event | None = None  # close() waits on it
+
+    # -- sizes ---------------------------------------------------------------------------
+
+    def size(self) -> int:
+        return self._size
+
+    def idle_size(self) -> int:
+        return len(self._idle)
+
+    # -- opening -------------------------------------------------------------------------
+
+    async def start(self) -> None:
+        """Open ``min_size`` connections; the first error closes the others and is raised."""
+        self._size += self.min_size
+        opened = await asyncio.gather(
+            *(self._connect() for _ in range(self.min_size)), return_exceptions=True
+        )
+        failed = [r for r in opened if isinstance(r, BaseException)]
+        for conn in opened:
+            if isinstance(conn, asyncpg.Connection):
+                if failed:
+                    conn.terminate()
+                else:
+                    self._put(conn, self._generation)
+        if failed:
+            self._size -= self.min_size
+            raise failed[0]
+
+    async def _open(self) -> tuple[asyncpg.Connection, int]:
+        """A new connection in a slot already counted in ``_size``."""
+        generation = self._generation
+        try:
+            conn = await self._connect()
+        except BaseException:
+            self._forget()
+            raise
+        if self._closing:
+            conn.terminate()
+            self._forget()
+            raise asyncpg.InterfaceError("pool is closed")
+        return conn, generation
+
+    # -- acquire ------------------------------------------------------------------------
+
+    def take(self) -> tuple[asyncpg.Connection, int] | None:
+        """An idle connection without waiting, or None."""
+        if self._closing:
+            return None  # acquire() raises "pool is closed"
+        while self._idle:
+            conn, _, generation = self._idle.pop()
+            if conn.is_closed():  # the server closed it while it was idle
+                self._forget()
+                continue
+            if generation != self._generation:  # expire() was called meanwhile
+                conn.terminate()
+                self._forget()
+                continue
+            self._in_use += 1
+            return conn, generation
+        return None
+
+    async def acquire(self, timeout: float | None) -> tuple[asyncpg.Connection, int]:
+        """A connection: an idle one, a new one, or the next one released (for at most
+        ``timeout`` seconds: TimeoutError)."""
+        if self._closing:
+            raise asyncpg.InterfaceError("pool is closed")
+        taken = self.take()
+        if taken is not None:
+            return taken
+        async with asyncio.timeout(timeout):
+            while True:
+                if self._size < self.max_size:
+                    self._size += 1
+                    conn, generation = await self._open()
+                    self._in_use += 1
+                    return conn, generation
+                waiter: asyncio.Future[asyncpg.Connection | None] = (
+                    asyncio.get_running_loop().create_future()
+                )
+                self._waiters.append(waiter)
+                try:
+                    got = await waiter
+                except BaseException:
+                    self._drop_waiter(waiter)
+                    raise
+                if got is not None:
+                    self._in_use += 1
+                    return got, self._generation
+                if self._closing:
+                    raise asyncpg.InterfaceError("pool is closed")
+                # A connection was lost and its slot freed: loop to open a new one.
+
+    def _drop_waiter(self, waiter: asyncio.Future[asyncpg.Connection | None]) -> None:
+        """A waiter timed out or was cancelled. A connection already handed to it is put
+        back (it would be lost otherwise); a freed slot is passed on."""
+        if waiter in self._waiters:  # not handed anything yet
+            self._waiters.remove(waiter)
+        if waiter.done() and not waiter.cancelled():
+            got = waiter.result()
+            if got is None:
+                self._wake(None)
+            else:
+                self._put(got, self._generation)
+
+    # -- release ------------------------------------------------------------------------
+
+    async def release(self, conn: asyncpg.Connection, generation: int) -> None:
+        """Take a connection back: rolled back and reset, or closed if it cannot be reused.
+        An error in the reset terminates the connection and is raised."""
+        self._in_use -= 1
+        try:
+            if conn.is_closed():
+                self._forget()
+                return
+            protocol = conn._protocol  # type: ignore[attr-defined]
+            if (
+                generation != self._generation
+                or self._closing
+                or protocol.queries_count >= MAX_QUERIES
+                # A cancelled statement (a timeout, a cancelled task, a failed COPY
+                # output): the server may never acknowledge the cancel, and waiting for
+                # it hung the release. A new connection is cheaper than the wait.
+                or protocol._is_cancelling()
+            ):
+                conn.terminate()
+                self._forget()
+                return
+            if conn.is_in_transaction():
+                await conn.execute("ROLLBACK")
+            await self._reset(conn)
+        except BaseException:
+            # A reset that failed or was cancelled leaves the connection in an unknown
+            # state: it is never handed out again.
+            conn.terminate()
+            self._forget()
+            raise
+        self._put(conn, generation)
+
+    def _put(self, conn: asyncpg.Connection, generation: int) -> None:
+        """An idle connection: straight to a waiter, else into the idle list."""
+        while self._waiters:
+            waiter = self._waiters.popleft()
+            if not waiter.done():
+                waiter.set_result(conn)
+                return
+        self._idle.append((conn, time.monotonic(), generation))
+        self._arm_idle_timer()
+        self._maybe_released()
+
+    def _forget(self) -> None:
+        """A connection is gone: free its slot for a waiter."""
+        self._size -= 1
+        self._wake(None)
+        self._maybe_released()
+
+    def _wake(self, conn: asyncpg.Connection | None) -> None:
+        while self._waiters:
+            waiter = self._waiters.popleft()
+            if not waiter.done():
+                waiter.set_result(conn)
+                return
+
+    # -- idle connections ---------------------------------------------------------------
+
+    def _arm_idle_timer(self) -> None:
+        if self._max_idle and self._idle_timer is None and not self._closing:
+            loop = asyncio.get_running_loop()
+            self._idle_timer = loop.call_later(self._max_idle, self._close_idle)
+
+    def _close_idle(self) -> None:
+        """Close connections idle for ``max_idle`` seconds, down to ``min_size``."""
+        self._idle_timer = None
+        cutoff = time.monotonic() - self._max_idle
+        while self._idle and self._idle[0][1] <= cutoff and self._size > self.min_size:
+            conn, _, _ = self._idle.popleft()
+            conn.terminate()  # idle: nothing to wait for
+            self._forget()
+        if self._idle and self._size > self.min_size:
+            # The next one to come due, not another full max_idle from now.
+            delay = max(self._idle[0][1] + self._max_idle - time.monotonic(), 0.01)
+            loop = asyncio.get_running_loop()
+            self._idle_timer = loop.call_later(delay, self._close_idle)
+
+    # -- expire and close ---------------------------------------------------------------
+
+    def expire(self) -> None:
+        """Replace every connection: idle ones now, ones in use when they come back."""
+        self._generation += 1
+        while self._idle:
+            conn, _, _ = self._idle.popleft()
+            conn.terminate()
+            self._forget()
+
+    def _maybe_released(self) -> None:
+        if self._released is not None and self._in_use == 0:
+            self._released.set()
+
+    async def close(self) -> None:
+        """Wait for the connections in use to come back, then close them all."""
+        if self._closing:
+            return
+        self._closing = True
+        if self._idle_timer is not None:
+            self._idle_timer.cancel()
+            self._idle_timer = None
+        while self._waiters:  # nothing will be released to them now
+            waiter = self._waiters.popleft()
+            if not waiter.done():
+                waiter.set_result(None)
+        self._released = asyncio.Event()
+        self._maybe_released()
+        await self._released.wait()
+        idle = [conn for conn, _, _ in self._idle]
+        self._idle.clear()
+        self._size -= len(idle)
+        await asyncio.gather(*(_close(conn) for conn in idle))
+
+
+async def _close(conn: asyncpg.Connection) -> None:
+    try:
+        await asyncio.wait_for(conn.close(), 5.0)
+    except Exception:
+        conn.terminate()

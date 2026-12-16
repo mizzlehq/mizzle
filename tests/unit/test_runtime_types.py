@@ -4,10 +4,10 @@ PostgreSQL version a feature needs."""
 import datetime as dt
 from typing import cast, final
 
+import asyncpg
 import pydantic
 import pytest
 from asyncpg import exceptions as pg
-from asyncpg.pool import PoolConnectionProxy
 
 from mizzle import ConnectionError, DatabaseError, QueryBuilder, QueryError, Table
 from mizzle.dialects.postgres.driver import PostgresConnection, map_error
@@ -114,7 +114,7 @@ class _BrokenConnection:
 
 async def test_begin_on_a_closed_connection_is_a_connection_error() -> None:
     # Seen when the primary restarts under load: BEGIN fails inside asyncpg.
-    conn = PostgresConnection(cast(PoolConnectionProxy, cast(object, _BrokenConnection())))
+    conn = PostgresConnection(cast(asyncpg.Connection, cast(object, _BrokenConnection())))
     with pytest.raises(ConnectionError):
         async with conn.transaction():
             pass

@@ -24,7 +24,7 @@ from mizzle import (
 )
 from mizzle.dialects.postgres.driver import PostgresDriver
 from mizzle.pg import integer, serial, text
-from tests.integration.test_stress import assert_no_leak, pool_of
+from tests.integration.test_stress import assert_no_leak
 from tests.models import Posts, Users
 
 APP = "mizzle_stream"
@@ -70,11 +70,10 @@ async def drop_stream_items(driver: PostgresDriver) -> AsyncGenerator[None]:
 
 async def released(db: Database) -> None:
     """Wait for a stream dropped without aclosing() to be finalized by the event loop."""
-    pool = pool_of(db)
     for _ in range(100):
         gc.collect()
         await asyncio.sleep(0.01)
-        if pool.get_idle_size() == pool.get_size():
+        if db.pool_stats().in_use == 0:
             return
     raise AssertionError("the stream's connection was never released")
 

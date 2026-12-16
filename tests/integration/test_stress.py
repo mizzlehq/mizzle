@@ -7,7 +7,6 @@ import asyncio
 from collections.abc import AsyncGenerator
 from typing import final
 
-import asyncpg
 import pytest
 
 from mizzle import (
@@ -54,15 +53,9 @@ async def db(driver: PostgresDriver, pg_url: str) -> AsyncGenerator[Database]:
         await conn.execute("DROP TABLE stress_counters", [])
 
 
-def pool_of(db: Database) -> asyncpg.Pool:
-    driver = db.driver
-    assert isinstance(driver, PostgresDriver)
-    return driver._pool
-
-
 def assert_no_leak(db: Database) -> None:
-    pool = pool_of(db)
-    assert pool.get_idle_size() == pool.get_size(), "a connection was not returned to the pool"
+    stats = db.pool_stats()
+    assert stats.in_use == 0 and stats.idle == stats.size, "a connection was not returned"
 
 
 async def healthy(db: Database) -> None:

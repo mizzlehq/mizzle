@@ -28,7 +28,7 @@ from tests.integration.test_fuzz_types import DDL as FUZZ_DDL
 from tests.integration.test_fuzz_types import Owners, Things, check, thing_values
 from tests.integration.test_infra import DDL as NOTES_DDL
 from tests.integration.test_infra import Notes, Tags, env
-from tests.integration.test_stress import assert_no_leak, pool_of
+from tests.integration.test_stress import assert_no_leak
 
 ROOT = Path(__file__).parents[2]
 
@@ -237,7 +237,7 @@ async def test_server_restart() -> None:
         url, schema=[Notes, Tags], pool_size=4, pool_min_size=4
     ) as db:
         await asyncio.gather(*(db.execute(sql("select pg_sleep(0.05)")) for _ in range(4)))
-        assert pool_of(db).get_size() == 4
+        assert db.pool_stats().size == 4
 
         # Restart under load: the only error anyone sees is ConnectionError.
         stop, errors = asyncio.Event(), list[BaseException]()

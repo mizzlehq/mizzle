@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Faster queries: mizzle has its own connection pool. A single-row query is about 20% faster
+  (inserts up to 75%) and close to raw asyncpg with the same pool settings.
+
 ## 0.3.3
 
 - `tsvector()` and `tsquery()` columns in `mizzle.pg` for full-text search; `pull` writes them.

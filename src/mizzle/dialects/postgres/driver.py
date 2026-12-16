@@ -28,7 +28,6 @@ from urllib.parse import parse_qsl, urlsplit
 
 import asyncpg
 from asyncpg import exceptions as pg
-from asyncpg.pool import PoolConnectionProxy
 
 from mizzle.core.errors import (
     CheckViolation,
@@ -53,6 +52,7 @@ from mizzle.dialects.base import (
     Reconnected,
     ResetMode,
 )
+from mizzle.dialects.postgres.pool import Pool
 from mizzle.dialects.postgres.types import JsonText
 
 log = logging.getLogger("mizzle")
@@ -257,11 +257,11 @@ def _qualified(schema: str, name: str) -> str:
 
 
 class PostgresConnection:
-    _conn: asyncpg.Connection | PoolConnectionProxy
+    _conn: asyncpg.Connection
     dirty: bool  # ran a statement that may have changed session state
     _savepoint_ids: Iterator[int]
 
-    def __init__(self, conn: asyncpg.Connection | PoolConnectionProxy) -> None:
+    def __init__(self, conn: asyncpg.Connection) -> None:
         self._conn = conn
         self.dirty = False
         self._savepoint_ids = itertools.count(1)
@@ -703,64 +703,85 @@ async def _init_connection(conn: asyncpg.Connection) -> None:
 
 
 @final
+class _Released:
+    """Stands in for a connection given back to the pool: a ``PostgresConnection`` kept
+    after its block (a leaked handle) must not run statements on a connection that the
+    next user now has."""
+
+    def __getattr__(self, name: str) -> object:
+        raise asyncpg.InterfaceError(
+            f"cannot call Connection.{name}(): connection has been released back to the pool"
+        )
+
+
+_RELEASED = cast(asyncpg.Connection, cast(object, _Released()))
+
+
+@final
 class _Acquire:
     """``async with driver.acquire() as conn``. A plain class: this runs for every query,
     and is cheaper than an ``@asynccontextmanager`` generator."""
 
-    __slots__ = ("_conn", "_driver", "_pool", "_wrapper")
-    _pool: asyncpg.Pool
+    __slots__ = ("_conn", "_driver", "_generation", "_pool", "_wrapper")
+    _pool: Pool
     _driver: PostgresDriver
-    _conn: PoolConnectionProxy | None
+    _conn: _PoolConnection | None
+    _generation: int
     _wrapper: PostgresConnection | None
 
-    def __init__(self, pool: asyncpg.Pool, driver: PostgresDriver) -> None:
+    def __init__(self, pool: Pool, driver: PostgresDriver) -> None:
         self._pool = pool
         self._driver = driver
         self._conn = None
+        self._generation = 0
         self._wrapper = None
 
     async def __aenter__(self) -> PostgresConnection:
         start = time.perf_counter()
-        try:
-            self._conn = await self._pool.acquire(timeout=self._driver.acquire_timeout)
-        except TimeoutError:
-            # Every connection stayed busy (or a new one did not open) for that long (R9).
-            error = DbConnectionError(
-                "could not get a connection in time: all "
-                f"{self._pool.get_max_size()} pooled connections stayed busy, or the server "
-                "did not answer; raise pool_size, acquire_timeout or connect_timeout"
-            )
-            error.lost = False
-            raise error from None
-        except (OSError, asyncpg.PostgresError, asyncpg.InterfaceError) as exc:
-            # InterfaceError: "pool is closed", for a view kept after Database.close() (C18).
-            error = DbConnectionError(f"could not acquire a connection: {exc}")
-            error.lost = False  # the pooled connections are fine (C12)
-            raise error from exc
+        taken = self._pool.take()  # an idle connection: no waiting on the event loop
+        if taken is None:
+            try:
+                taken = await self._pool.acquire(self._driver.acquire_timeout)
+            except TimeoutError:
+                # Every connection stayed busy (or a new one did not open) for that long (R9).
+                error = DbConnectionError(
+                    "could not get a connection in time: all "
+                    f"{self._pool.max_size} pooled connections stayed busy, or the server "
+                    "did not answer; raise pool_size, acquire_timeout or connect_timeout"
+                )
+                error.lost = False
+                raise error from None
+            except (OSError, asyncpg.PostgresError, asyncpg.InterfaceError) as exc:
+                # InterfaceError: "pool is closed", for a view kept after Database.close() (C18).
+                error = DbConnectionError(f"could not acquire a connection: {exc}")
+                error.lost = False  # the pooled connections are fine (C12)
+                raise error from exc
+        conn, self._generation = taken
+        self._conn = cast(_PoolConnection, conn)
         self._driver.last_acquire_ms = (time.perf_counter() - start) * 1000
-        self._wrapper = PostgresConnection(self._conn)
+        self._wrapper = PostgresConnection(conn)
         return self._wrapper
 
     async def __aexit__(self, *exc_info: object) -> None:
         if self._conn is not None:
             conn, self._conn = self._conn, None
-            dirty = self._wrapper is None or self._wrapper.dirty
-            self._wrapper = None
-            # Checked before the release: asyncpg terminates a connection whose reset fails,
-            # so afterwards it is always closed (B38).
+            wrapper, self._wrapper = self._wrapper, None
+            if wrapper is None or wrapper.dirty:
+                conn.mark_dirty()
+            if wrapper is not None:
+                wrapper._conn = _RELEASED  # pyright: ignore[reportPrivateUsage]
+            # Checked before the release: a failed reset terminates the connection, so
+            # afterwards it is always closed (B38).
             closed = _is_closed(conn)
             try:
-                if dirty:
-                    # The proxy forwards to the _PoolConnection the pool was created with.
-                    cast(_PoolConnection, cast(object, conn)).mark_dirty()
-                await self._pool.release(conn)
+                await self._pool.release(conn, self._generation)
             except Exception:
-                # The connection was lost (the proxy is detached: AttributeError) or its
-                # reset after use failed; either way asyncpg has terminated it already.
-                # Not raised: the statement itself finished, and raising here would make a
-                # completed write look failed. A connection the server already closed (a
-                # killed backend, a restart) is expected to fail here: not worth a warning.
-                # A reset or on_connect hook that fails on a live connection is.
+                # The connection was lost, or its reset after use failed; either way the
+                # pool has terminated it. Not raised: the statement itself finished, and
+                # raising here would make a completed write look failed. A connection the
+                # server already closed (a killed backend, a restart) is expected to fail
+                # here: not worth a warning. A reset or on_connect hook that fails on a live
+                # connection is.
                 level = logging.DEBUG if closed else logging.WARNING
                 log.log(level, "mizzle: could not return a connection to the pool", exc_info=True)
 
@@ -835,7 +856,7 @@ def _bad_option(url: str, message: str) -> str | None:
     return None
 
 
-def _is_closed(conn: asyncpg.Connection | PoolConnectionProxy) -> bool:
+def _is_closed(conn: asyncpg.Connection) -> bool:
     try:
         return conn.is_closed()
     except Exception:  # a detached pool proxy: its connection is gone
@@ -1012,14 +1033,14 @@ class _Listener[T]:
 
 
 class PostgresDriver:
-    _pool: asyncpg.Pool
+    _pool: Pool
     acquire_timeout: float | None
     last_acquire_ms: float
     _connect_one: Callable[[str | None], Awaitable[asyncpg.Connection]] | None
 
     def __init__(
         self,
-        pool: asyncpg.Pool,
+        pool: Pool,
         acquire_timeout: float | None = 30.0,
         connect_one: Callable[[str | None], Awaitable[asyncpg.Connection]] | None = None,
     ) -> None:
@@ -1057,23 +1078,34 @@ class PostgresDriver:
             if on_connect is not None:
                 await on_connect(PostgresConnection(conn))
 
-        _check_url(url)
-        try:
-            pool = await asyncpg.create_pool(
+        async def open_pooled() -> asyncpg.Connection:
+            conn = await asyncpg.connect(
                 url,
-                min_size=pool_min_size,
-                max_size=pool_size,
-                max_inactive_connection_lifetime=max_idle,
+                timeout=connect_timeout,  # asyncpg's default waits 60 s on a hung server (R7)
                 command_timeout=query_timeout,
                 statement_cache_size=statement_cache_size,
                 server_settings=None if server_settings is None else dict(server_settings),
-                init=init,
                 connection_class=_PoolConnection,
-                # Never asyncpg's default reset: ours runs the reset only when needed ("auto",
-                # after a dirty statement) or every time ("always"), and re-runs on_connect.
-                reset=_reset_connection,
-                timeout=connect_timeout,  # asyncpg's default waits 60 s on a hung server (R7)
             )
+            try:
+                await init(conn)
+            except BaseException:
+                conn.terminate()
+                raise
+            return conn
+
+        _check_url(url)
+        # Ours, not asyncpg's: see pool.py. Its reset runs only when needed ("auto", after
+        # a dirty statement) or every time ("always"), and re-runs on_connect.
+        pool = Pool(
+            open_pooled,
+            _reset_connection,
+            min_size=pool_min_size,
+            max_size=pool_size,
+            max_idle=max_idle,
+        )
+        try:
+            await pool.start()
         except (asyncpg.ClientConfigurationError, ValueError) as exc:
             # A bad option (sslmode), or asyncpg's own URL parser ("bad query field") with
             # pieces of the URL in its message (R7-2): raised below, outside this block, so
@@ -1123,14 +1155,14 @@ class PostgresDriver:
         return _Acquire(self._pool, self)
 
     def stats(self) -> PoolStats:
-        size = self._pool.get_size()
-        idle = self._pool.get_idle_size()
+        size = self._pool.size()
+        idle = self._pool.idle_size()
         return PoolStats(
             size=size,
             idle=idle,
             in_use=size - idle,
-            max_size=self._pool.get_max_size(),
-            min_size=self._pool.get_min_size(),
+            max_size=self._pool.max_size,
+            min_size=self._pool.min_size,
             wait_ms=self.last_acquire_ms,
         )
 
@@ -1138,7 +1170,7 @@ class PostgresDriver:
         await self._pool.close()
 
     async def expire_connections(self) -> None:
-        await self._pool.expire_connections()
+        self._pool.expire()
 
     @asynccontextmanager
     async def listen[T](

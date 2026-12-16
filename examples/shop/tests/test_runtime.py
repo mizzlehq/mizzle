@@ -9,7 +9,6 @@ from collections.abc import AsyncGenerator
 from decimal import Decimal
 from typing import final
 
-import asyncpg
 import pytest
 from shop.models import ProductIn, ProductPatch, UserOut
 from shop.schema import TABLES, Inventory, OrderItems, Orders, Products, Stores, UserRole, Users
@@ -43,22 +42,15 @@ from mizzle import (
     trim,
     upper,
 )
-from mizzle.dialects.postgres.driver import PostgresDriver
 from mizzle.pg import text
 from tests.conftest import DB_NAME, Sync, admin_connect, with_database
 
 RECOVERY = func[bool]("pg_is_in_recovery")
 
 
-def pool_of(db: Database) -> asyncpg.Pool:
-    driver = db.driver
-    assert isinstance(driver, PostgresDriver)
-    return driver._pool
-
-
 def assert_no_leak(db: Database) -> None:
-    pool = pool_of(db)
-    assert pool.get_idle_size() == pool.get_size(), "a connection was not returned to the pool"
+    stats = db.pool_stats()
+    assert stats.in_use == 0 and stats.idle == stats.size, "a connection was not returned"
 
 
 @pytest.fixture

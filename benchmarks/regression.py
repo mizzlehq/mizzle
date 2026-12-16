@@ -145,19 +145,27 @@ async def measure(
 
 
 # Floors per scenario, as a fraction of asyncpg's ops/sec. Measured on a developer machine
-# at 1.39x (insert), 1.34x (get), 1.19x (update) and 0.75x (select many); each floor is about
-# 85% of that, which leaves room for CI noise but not for an extra round trip per statement
-# (which drops the single-row scenarios to 0.38-0.55x). --min-ratio overrides every floor.
+# at 1.06x (insert), 0.88x (get), 1.03x (update) and 0.57x (select many); each floor is about
+# 85% of that, which leaves room for CI noise but not for asyncpg's pool again (0.70-0.78x
+# for the single-row scenarios) or an extra round trip per statement (0.38-0.55x).
+# --min-ratio overrides every floor.
 FLOORS = {
-    "insert 1 row": 1.18,
-    "get by primary key": 1.14,
-    "update by primary key": 1.01,
-    "select many rows": 0.64,
+    "insert 1 row": 0.90,
+    "get by primary key": 0.76,
+    "update by primary key": 0.85,
+    "select many rows": 0.47,
 }
 
 
+async def _no_reset(_conn: asyncpg.Connection) -> None:
+    pass
+
+
 async def run(min_ratio: float | None, rows: int, rounds: int) -> int:
-    pool = await asyncpg.create_pool(URL, min_size=1, max_size=4)
+    # No reset on release, like mizzle's default (reset_connections="auto") after the
+    # statements it builds. asyncpg's own reset adds a round trip per query, which made
+    # mizzle look faster than the driver it runs on.
+    pool = await asyncpg.create_pool(URL, min_size=1, max_size=4, reset=_no_reset)
     db = await Database.connect(URL, schema=[RegUser], pool_size=4)
     try:
         async with pool.acquire() as conn:
