@@ -773,10 +773,19 @@ def diff(
                 DropPolicy(table["schema"], table["name"], n) for n in table.get("policies", {})
             ]
     if remade:
-        renamed = frozenset(remade.values())
+        # Exempt from the data-loss check only the conversion from the renamed old enum to
+        # its replacement, same array shape: ReplaceEnum reports that one. A column moved to
+        # another type in the same migration (varchar(3)) can lose data (B02).
+        original = {renamed: name for name, renamed in remade.items()}
+
+        def converts_back(step: AlterColumnType) -> bool:
+            base = step.old_type.removesuffix("[]")
+            target = original.get(base)
+            return target is not None and step.new_type == target + step.old_type[len(base) :]
+
         plan.alter_columns = [
             dataclasses.replace(step, enum_replaced=True)
-            if isinstance(step, AlterColumnType) and step.old_type.removesuffix("[]") in renamed
+            if isinstance(step, AlterColumnType) and converts_back(step)
             else step
             for step in plan.alter_columns
         ]

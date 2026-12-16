@@ -138,6 +138,21 @@ def test_enum_value_added_and_removed() -> None:
         diff(old, new, StrictRenames())
 
 
+def test_enum_reorder_does_not_hide_a_lossy_conversion() -> None:
+    # B02: the enum is created again (values reordered) while its column moves to
+    # varchar(3) in the same migration. The conversion was exempt from the data-loss
+    # check as "the column of a re-created enum": 'admin' was cut to 'adm' without
+    # --allow-data-loss. Only the conversion to the new enum itself is exempt.
+    old, new = snap(), snap()
+    new["enums"]["public.role"]["values"] = ["user", "admin"]
+    new["tables"]["public.users"]["columns"]["role"]["type"] = normalize_type("varchar(3)")
+    new["tables"]["public.users"]["columns"]["role"]["default"] = None
+    steps = diff(old, new)
+    assert any(isinstance(s, ReplaceEnum) for s in steps)
+    retype = next(s for s in steps if isinstance(s, AlterColumnType))
+    assert retype.new_type == "character varying(3)" and retype.data_loss
+
+
 def test_constraint_rename_is_detected() -> None:
     old, new = snap(), snap()
     fk = new["tables"]["public.posts"]["foreign_keys"].pop("posts_author_id_fkey")
