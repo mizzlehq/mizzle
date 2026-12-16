@@ -7,7 +7,7 @@ from collections.abc import AsyncGenerator, Callable
 
 import pytest
 
-from mizzle import Database, eq, jsonb_build_object, many, one, placeholder, sql
+from mizzle import Database, and_, eq, jsonb_build_object, many, not_, one, or_, placeholder, sql
 from mizzle.core.schema.column import ColumnBase
 from mizzle.core.schema.table import Table
 from mizzle.core.schema.types import integer, text
@@ -393,3 +393,30 @@ async def test_each_json_array_element_is_one_document(driver: PostgresDriver, p
     finally:
         async with driver.acquire() as conn:
             await conn.execute("DROP TABLE qc_json_arrays", [])
+
+
+async def test_raw_conditions_keep_their_or_inside_and(db: Database) -> None:
+    # B01: .where(eq(...)).where(sql("a OR b")) compiled to "x = $1 AND a OR b", which
+    # PostgreSQL reads as "(x AND a) OR b": the UPDATE changed rows the first filter left out.
+    from tests.models import Users
+
+    [one_, two] = (
+        await db.insert(Users)
+        .values([{"email": "1@x.io", "bio": "a"}, {"email": "2@x.io", "bio": "b"}])
+        .returning(Users.id)
+    )
+    either = sql("bio = {} OR bio = {}", "a", "b")
+    for raw_first in (False, True):
+        mine = eq(Users.id, one_[0])
+        where = and_(either, mine) if raw_first else and_(mine, either)
+        assert [r.id for r in await db.select().from_(Users).where(where)] == [one_[0]]
+        changed = await db.update(Users).set(bio="a").where(mine).where(either).returning(Users.id)
+        assert [r[0] for r in changed] == [one_[0]]
+        assert not await db.delete(Users).where(eq(Users.id, -1)).where(either).returning(Users.id)
+    # OR of a raw AND, and NOT of a raw OR, keep their meaning too.
+    both = sql("bio = {} AND email = {}", "b", "2@x.io")
+    assert {r.id for r in await db.select().from_(Users).where(or_(both, mine))} == {
+        one_[0],
+        two[0],
+    }
+    assert not await db.select().from_(Users).where(not_(either))

@@ -413,7 +413,13 @@ class Compiler:
         return self.operand_of(node, other)
 
     def visit_BoolOp(self, node: BoolOp) -> str:
-        return f" {node.op} ".join(self.operand(item) for item in node.items)
+        # Raw SQL is parenthesized here too: sql("a OR b") ANDed with another condition was
+        # read by PostgreSQL as "(x AND a) OR b" (B01). Only here: elsewhere a raw fragment
+        # keeps its exact text (an IN list, a row value).
+        return f" {node.op} ".join(
+            f"({self.visit(item)})" if isinstance(item, Raw) else self.operand(item)
+            for item in node.items
+        )
 
     def visit_Not(self, node: Not) -> str:
         return f"NOT ({self.visit(node.item)})"
