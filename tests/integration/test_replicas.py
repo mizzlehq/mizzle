@@ -216,3 +216,17 @@ async def test_a_hung_replica_is_skipped_after_one_timeout(pg_url: str) -> None:
         for writer in hung:
             writer.close()
         server.close()
+
+
+async def test_listeners_do_not_outlive_the_release(pg_url: str) -> None:
+    # A log listener left on a pooled connection received the next user's server
+    # messages: asyncpg's pool cleared listeners on release, mizzle's own pool did not.
+    async with await Database.connect(pg_url, pool_size=1) as db:
+        driver = db.driver
+        assert isinstance(driver, PostgresDriver)
+        heard: list[str] = []
+        async with driver.acquire() as conn:
+            raw = conn._conn
+            raw.add_log_listener(lambda _c, message: heard.append(str(message)))
+        await db.execute(sql("DO $$ BEGIN RAISE NOTICE 'next user'; END $$"))
+        assert heard == []
