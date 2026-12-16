@@ -7,7 +7,7 @@ from typing import override
 import pytest
 
 from mizzle import Constraint, Table, policy, rls, role, sql
-from mizzle.core.errors import MigrationError
+from mizzle.core.errors import MigrationError, SchemaError
 from mizzle.core.snapshot import Snapshot, empty_snapshot
 from mizzle.core.steps import (
     AddEnumValue,
@@ -151,6 +151,28 @@ def test_enum_reorder_does_not_hide_a_lossy_conversion() -> None:
     assert any(isinstance(s, ReplaceEnum) for s in steps)
     retype = next(s for s in steps if isinstance(s, AlterColumnType))
     assert retype.new_type == "character varying(3)" and retype.data_loss
+
+
+def test_two_constraints_with_one_generated_name_are_refused() -> None:
+    # B03: unique company_employee_id and unique (company, employee_id) both get the name
+    # items_company_employee_id_key; the second replaced the first in the snapshot, so
+    # the migration created only one and duplicate ids were accepted.
+    from mizzle import unique
+    from mizzle.pg import integer
+
+    class Items(Table, name="items"):
+        id = serial().primary_key()
+        company_employee_id = integer().unique()
+        company = integer()
+        employee_id = integer()
+
+        @classmethod
+        @override
+        def config(cls) -> list[Constraint]:
+            return [unique(cls.company, cls.employee_id)]
+
+    with pytest.raises(SchemaError, match="items_company_employee_id_key"):
+        build_snapshot([Items], dialect)
 
 
 def test_constraint_rename_is_detected() -> None:

@@ -138,11 +138,12 @@ def build_snapshot(
                     u["deferrable"] = True
                 if column.unique_initially_deferred:
                     u["initially_deferred"] = True
-                snap["uniques"][name] = u
+                _add_named(snap["uniques"], name, u, tname, "unique constraints")
             for i, condition in enumerate(column.checks):
                 name = trunc(f"{tname}_{cname}_check{i or ''}")
                 expression = dialect.expression(condition, casing)
-                snap["checks"][name] = CheckSnap(name=name, expression=expression)
+                check = CheckSnap(name=name, expression=expression)
+                _add_named(snap["checks"], name, check, tname, "checks")
             if column.reference is not None:
                 target = column.reference.target()
                 assert target.table is not None  # checked by validate_tables
@@ -162,12 +163,13 @@ def build_snapshot(
                     fk["initially_deferred"] = True
                 if column.reference.not_valid:
                     fk["not_valid"] = True
-                snap["foreign_keys"][name] = fk
+                _add_named(snap["foreign_keys"], name, fk, tname, "foreign keys")
 
         for constraint in table.config():
             match constraint:
                 case Index():
-                    snap["indexes"][constraint.name] = _index(constraint, dialect, casing)
+                    index = _index(constraint, dialect, casing)
+                    _add_named(snap["indexes"], constraint.name, index, tname, "indexes")
                 case UniqueConstraint():
                     cols = names(constraint.columns)
                     name = constraint.name or trunc(f"{tname}_{'_'.join(cols)}_key")
@@ -178,7 +180,7 @@ def build_snapshot(
                         u["deferrable"] = True
                     if constraint.initially_deferred:
                         u["initially_deferred"] = True
-                    snap["uniques"][name] = u
+                    _add_named(snap["uniques"], name, u, tname, "unique constraints")
                 case PrimaryKey():
                     name = constraint.name or trunc(f"{tname}_pkey")
                     tbl_pk = PrimaryKeySnap(name=name, columns=names(constraint.columns))
@@ -213,13 +215,13 @@ def build_snapshot(
                         fk["initially_deferred"] = True
                     if constraint.not_valid:
                         fk["not_valid"] = True
-                    snap["foreign_keys"][name] = fk
+                    _add_named(snap["foreign_keys"], name, fk, tname, "foreign keys")
                 case Check():
                     expression = dialect.expression(constraint.condition, casing)
                     c = CheckSnap(name=constraint.name, expression=expression)
                     if constraint.not_valid:
                         c["not_valid"] = True
-                    snap["checks"][constraint.name] = c
+                    _add_named(snap["checks"], constraint.name, c, tname, "checks")
                 case Policy():
                     snap.setdefault("policies", {})[constraint.name] = _policy(
                         constraint, dialect, casing
@@ -366,6 +368,17 @@ def _add_view(
 def _action(action: ReferentialAction | None) -> ReferentialAction | None:
     # "no action" is the database default; introspection reports it as None.
     return None if action == "no action" else action
+
+
+def _add_named[S](found: dict[str, S], name: str, item: S, table: str, what: str) -> None:
+    """Add a constraint or index by name. Two different ones with one name (a generated
+    name can match another: unique company_employee_id and unique (company, employee_id)
+    are both items_company_employee_id_key) kept only the second, silently (B03)."""
+    if name in found and found[name] != item:
+        raise SchemaError(
+            f"{table}: two {what} are both named {name!r}; give one a name of its own"
+        )
+    found[name] = item
 
 
 def _add_enum(snapshot: Snapshot, schema: str, column: ColumnBase) -> None:
