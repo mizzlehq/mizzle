@@ -133,6 +133,8 @@ class Connection(Protocol):
         format: CopyFormat,
         header: bool,
         timeout: float | None = None,
+        *,
+        session_safe: bool = False,
     ) -> int:
         """``COPY (sql) TO STDOUT`` into ``output``; returns the number of rows."""
         ...

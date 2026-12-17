@@ -494,7 +494,10 @@ class PostgresConnection:
         format: CopyFormat,
         header: bool,
         timeout: float | None = None,
+        *,
+        session_safe: bool = False,
     ) -> int:
+        self.dirty |= not session_safe  # raw SQL may set session state (B06)
         # Errors of the output (disk full, a callback that raises) are raised as they are:
         # mapped like socket errors they would look like a lost connection.
         output_errors: list[Exception] = []

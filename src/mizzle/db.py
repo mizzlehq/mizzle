@@ -492,7 +492,13 @@ class Session(QueryBuilder):
             try:
                 async with self._connection(read_only) as conn:
                     return await conn.copy_out(
-                        compiled.sql, compiled.params, output, format, header, self._timeout
+                        compiled.sql,
+                        compiled.params,
+                        output,
+                        format,
+                        header,
+                        self._timeout,
+                        session_safe=compiled.session_safe,
                     )
             except DbConnectionError as lost:
                 await self._after_lost_connection(compiled, False, lost)

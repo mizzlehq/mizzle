@@ -265,3 +265,13 @@ async def test_copy_to_refuses_sql_it_could_misread(db: Database, text: str) -> 
     # parameter. Elsewhere a value could end a comment or a string and run as SQL.
     with pytest.raises(QueryError, match="without comments"):
         await db.copy_to(sql(text, "x */ select 1 --"), io.BytesIO())
+
+
+async def test_copy_to_raw_sql_does_not_leak_settings(pg_url: str) -> None:
+    # B06: a raw query exported with COPY ran set_config(..., false) on a pooled connection;
+    # copy_to() never marked it for a reset, so the next user kept the setting.
+    async with await Database.connect(pg_url, pool_size=1, reset_connections="auto") as db:
+        query = sql("select set_config('application_name', 'copy_leak', false) as v")
+        assert await db.copy_to(query, io.BytesIO()) == 1
+        [row] = await db.execute(sql("show application_name"))
+        assert row["application_name"] != "copy_leak"
