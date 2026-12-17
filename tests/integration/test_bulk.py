@@ -134,6 +134,14 @@ async def test_insert_many_on_conflict_near_the_parameter_limit(db: Database) ->
     assert await db.insert_many(Rows, rows(16_383), on_conflict=upsert) == 16_383
 
 
+async def test_insert_many_counts_parameters_inside_sql_values(db: Database) -> None:
+    # B09: a sql("{}::int", i) value was counted as 0 parameters (as SQL text), so 32,768
+    # rows with one went into one statement, past the 32,767-parameter limit.
+    many = ({"n": i, "label": sql("{}::text", f"r{i}")} for i in range(32_768))
+    assert await db.insert_many(Rows, many) == 32_768
+    assert await count(db) == 32_768
+
+
 async def test_timestamptz_infinity_is_aware_everywhere(db: Database) -> None:
     # asyncpg reads timestamptz infinity as a naive datetime.max; mizzle makes it aware.
     top, bottom = dt.datetime.max.replace(tzinfo=dt.UTC), dt.datetime.min.replace(tzinfo=dt.UTC)

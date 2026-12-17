@@ -582,7 +582,14 @@ class Session(QueryBuilder):
             no_values: dict[str, object] = {}
             reserved = len(tx.compile(evolve(template, rows=(no_values,))).params)
             allow_identity = template.overriding is not None
-            batches = _insert_batches(table, rows, batch_size, reserved, allow_identity)
+            batches = _insert_batches(
+                table,
+                rows,
+                batch_size,
+                reserved,
+                allow_identity,
+                params_of=lambda node: len(tx.compile(node).params),
+            )
             for batch in batches:
                 insert = evolve(template, rows=batch)
                 if returning:
@@ -1080,15 +1087,18 @@ def _insert_batches(
     batch_size: int | None,
     reserved: int = 0,
     allow_identity: bool = False,
+    *,
+    params_of: Callable[[Node], int],
 ) -> Iterator[tuple[dict[str, object], ...]]:
     """Checked rows in batches that fit one INSERT's bind parameters (less ``reserved``
-    ones the rest of the statement uses)."""
+    ones the rest of the statement uses). ``params_of`` counts an SQL value's own
+    parameters: sql("{}::int", i) takes one (B09)."""
     batch: list[dict[str, object]] = []
     params = 0
     limit = MAX_PARAMS - reserved
     for row in rows:
         values = prepare_row(table, as_mapping(row, table), allow_identity=allow_identity)
-        size = sum(not isinstance(v, Node) for v in values.values())  # SQL is not bound
+        size = sum(params_of(v) if isinstance(v, Node) else 1 for v in values.values())
         if batch and (params + size > limit or len(batch) == batch_size):
             yield tuple(batch)
             batch, params = [], 0
