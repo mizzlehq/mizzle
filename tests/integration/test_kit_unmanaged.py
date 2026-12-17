@@ -673,3 +673,21 @@ async def test_functions_planted_in_public_never_run_as_the_migrator(
         assert await ran()
     finally:
         await execute(kit_url, f"DROP OWNED BY {planter} CASCADE; DROP ROLE {planter}")
+
+
+async def test_an_empty_array_default_keeps_its_type(kit_url: str) -> None:
+    # The default ARRAY[]::text[] was read back as ARRAY[]: comparing was fine, but a
+    # table created from that snapshot failed with "cannot determine type of empty array".
+    from mizzle.pg import array
+
+    @final
+    class Tagged(Table, name="tagged"):
+        id = serial().primary_key()
+        tags = array(text()).default(sql("ARRAY[]::text[]"))
+
+    v1 = build_snapshot([Tagged], dialect)
+    await migrate(kit_url, empty_snapshot("postgresql"), v1)
+    current = await live(kit_url, ["public"])
+    assert current["tables"]["public.tagged"]["columns"]["tags"]["default"] == "ARRAY[]::text[]"
+    await execute(kit_url, "DROP TABLE tagged")
+    await migrate(kit_url, empty_snapshot("postgresql"), current)  # from the live snapshot

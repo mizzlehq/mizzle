@@ -298,7 +298,8 @@ def normalize_default(text: str | None) -> str | None:
         stripped = _TRAILING_CAST.sub("", text)
         if stripped.startswith("(") and stripped.endswith(")") and stripped.count("(") == 1:
             stripped = stripped[1:-1]
-        if stripped == text:
+        # An empty ARRAY[] has no type without its cast: CREATE TABLE would fail.
+        if stripped == text or stripped == "ARRAY[]":
             break
         text = stripped
     quoted = len(text) >= 2 and text[0] == text[-1] == "'"

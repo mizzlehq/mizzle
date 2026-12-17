@@ -53,6 +53,9 @@ dialect = PostgresDialect()
         ('\'happy\'::"App"."Mood"', "'happy'"),  # K4-4
         ("'happy'::app.\"Mood\"", "'happy'"),
         ("'happy'::\"App\".mood", "'happy'"),
+        ("ARRAY[]::text[]", "ARRAY[]::text[]"),  # an empty ARRAY[] has no type without it
+        ("ARRAY[]::character varying[]", "ARRAY[]::character varying[]"),
+        ("ARRAY['a'::text]", "ARRAY['a'::text]"),
         (None, None),
     ],
 )
