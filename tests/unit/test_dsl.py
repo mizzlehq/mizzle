@@ -265,3 +265,15 @@ def test_every_feature() -> None:
     for key in ("tables", "enums", "roles"):
         assert back.get(key) == snapshot.get(key), key
     assert views_of(back) == views_of(snapshot)
+
+
+def test_a_file_name_cannot_add_code_to_the_python_module() -> None:
+    # The file name goes into the module's docstring. A name with \""" and a line break
+    # ended the docstring, and the rest of the name ran as Python on import.
+    import ast
+
+    evil = 'x"""\nimport os; os.system("echo owned")  #.mizzle'
+    module = ast.parse(to_python("table t {\n  a integer\n}", evil))
+    assert not [n for n in module.body if isinstance(n, ast.Import) and n.names[0].name == "os"]
+    first = module.body[0]
+    assert isinstance(first, ast.Expr) and isinstance(first.value, ast.Constant)
