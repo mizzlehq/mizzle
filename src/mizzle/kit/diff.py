@@ -873,6 +873,9 @@ def _changed_tables(plan: _Plan) -> set[str]:
                 names |= {table, name}
             case AlterColumnType(table=table, column=column):
                 names |= {table, column}
+            # A COLLATE change is a type change to PostgreSQL: a view blocks it too (B12).
+            case AlterColumnCollation(table=table, column=column):
+                names |= {table, column}
             # Before PostgreSQL 17 a new expression drops the column and adds it again (K7-5).
             case AlterColumnGenerated(table=table, column=column) if step.old and step.new:
                 names |= {table, column}

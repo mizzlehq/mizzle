@@ -371,6 +371,38 @@ async def test_a_unique_index_a_foreign_key_uses_is_replaced(kit_url: str) -> No
     assert diff(current, v2, compare_expressions=False) == []
 
 
+def collated(collation: str) -> Snapshot:
+    @final
+    class Words(Table, name="words"):
+        id = serial().primary_key()
+        word = text().collate(collation)
+
+    @final
+    class VWords(View, name="v_words"):
+        word = text()
+
+        @classmethod
+        @override
+        def query(cls, db: QueryBuilder) -> Node:
+            return sql("SELECT word FROM words")
+
+    return build_snapshot([Words, VWords], dialect)
+
+
+async def test_a_collation_change_under_a_view(kit_url: str) -> None:
+    # B12: ALTER COLUMN ... COLLATE is a type change to PostgreSQL, refused while a view
+    # uses the column. The view was not dropped and created again around it.
+    v1, v2 = collated("C"), collated("POSIX")
+    await migrate(kit_url, empty_snapshot("postgresql"), v1)
+    await execute(kit_url, "INSERT INTO words (word) VALUES ('b'), ('a')")
+    await migrate(kit_url, v1, v2)
+    row = await fetch_one(kit_url, "SELECT string_agg(word, ',' ORDER BY word) AS w FROM v_words")
+    assert row["w"] == "a,b"
+    current = await live(kit_url, ["public"])
+    assert current["tables"]["public.words"]["columns"]["word"].get("collation") == "POSIX"
+    assert "public.v_words" in current.get("views", {})
+
+
 def kinds(values: tuple[str, ...]) -> Snapshot:
     kind_enum = cast(type[enum.StrEnum], enum.StrEnum("Kind", {v.upper(): v for v in values}))
 
