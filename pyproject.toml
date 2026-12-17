@@ -90,7 +90,7 @@ testpaths = ["tests"]
 line-length = 100
 target-version = "py312"
 per-file-target-version = { "tests/**/*_py314.py" = "py314" }
-extend-exclude = ["docs", ".claude"]  # agent worktrees
+extend-exclude = ["docs", ".claude", "examples/schema-language/app.py"]  # agent worktrees; generated
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B", "SIM", "RUF"]

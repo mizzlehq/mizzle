@@ -76,6 +76,7 @@ class Args(Protocol):
     template: str | None
     to: str | None
     out: str | None
+    file: str  # schema
     port: int
     host: str
     read_only: bool
@@ -968,6 +969,16 @@ def cmd_typegen(config: Config, args: Args) -> int:
     return 0
 
 
+def cmd_schema(args: Args) -> int:
+    from mizzle.kit.dsl import to_python
+
+    source = Path(args.file)
+    out = Path(args.out) if args.out else source.with_suffix(".py")
+    out.write_text(to_python(source.read_text(encoding="utf-8"), str(source)), encoding="utf-8")
+    print(f"Wrote {out}")
+    return 0
+
+
 def cmd_init(args: Args) -> int:
     root = Path.cwd()
     for line in init_project(
@@ -1113,6 +1124,11 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--out")
     p.set_defaults(func=cmd_typegen)
 
+    p = sub.add_parser("schema", help="write a Python schema module from a .mizzle file")
+    p.add_argument("file", help="the .mizzle file")
+    p.add_argument("--out", help="where to write it (default: the same name, .py)")
+    p.set_defaults(func=cmd_schema)
+
     p = sub.add_parser("studio", help="browse and edit data in the browser")
     p.add_argument("--port", type=int, default=4983)
     p.add_argument("--host", default="127.0.0.1", help="interface to bind (default: 127.0.0.1)")
@@ -1146,6 +1162,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         if args.command == "init":  # runs before any config exists
             return cmd_init(args)
+        if args.command == "schema":  # needs no config either
+            return cmd_schema(args)
         config = load_config(args.config)
         return args.func(config, args)
     except (MizzleError, OSError) as exc:  # OSError: missing --config, unwritable --out (K10)

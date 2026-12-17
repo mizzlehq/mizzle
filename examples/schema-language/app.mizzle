@@ -1,0 +1,31 @@
+// A blog, written in the .mizzle schema language.
+// Columns are NOT NULL unless the type ends in ?.
+
+enum role { admin, editor, reader }
+
+table users {
+  id         serial       @id
+  email      varchar(255) @unique
+  name       text?
+  role       role         @default(reader)
+  created_at timestamptz  @default(now())
+}
+
+table posts {
+  id           serial @id
+  author_id    integer -> users.id @on_delete(cascade)
+  title        varchar(200)
+  body         text?
+  tags         text[]?
+  views        integer @default(0)
+  published_at timestamptz?
+  @@index(author_id)
+}
+
+table comments {
+  id      bigserial @id
+  post_id integer -> posts.id @on_delete(cascade)
+  user_id integer? -> users.id @on_delete(set_null)
+  body    text
+  @@index(post_id)
+}
