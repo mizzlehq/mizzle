@@ -1,0 +1,133 @@
+# Schema language
+
+A `.mizzle` file is a short way to write a schema. `mizzle schema` turns it into a normal
+Python schema module, so your queries stay typed. You can still write the schema in
+Python; the two describe the same things.
+
+```
+enum role { admin, member }
+
+table users {
+  id         serial       @id
+  email      varchar(255) @unique
+  name       text?                          // ? = may be NULL
+  role       role         @default(member)
+  created_at timestamptz  @default(now())
+}
+
+table posts {
+  id        serial @id
+  author_id integer -> users.id @on_delete(cascade)
+  title     text
+  tags      text[]?
+  @@index(author_id)
+}
+```
+
+```bash
+mizzle schema app.mizzle                # writes app.py next to it
+mizzle schema app.mizzle --out db/schema.py
+mizzle pull --out app.mizzle            # write one from an existing database
+```
+
+Point `schema` in your config at the Python module, as usual. Run `mizzle schema` again
+after each change to the `.mizzle` file, then `mizzle generate`.
+
+## Columns
+
+One column per line: a name, a type, then attributes.
+
+- **NOT NULL by default.** Add `?` after the type to allow NULL: `text?`.
+- **Types** are the `mizzle.pg` names: `integer`, `bigint`, `text`, `varchar(255)`,
+  `numeric(10, 2)`, `boolean`, `uuid`, `jsonb`, `timestamp`, `timestamptz(3)`, `date`,
+  `vector(1536)`... Short names work too: `int`, `int8`, `bool`, `double`.
+- **Arrays:** `text[]`.
+- **Other types** (`citext`, a domain): written as given. A type with spaces or quotes
+  goes in backticks: `` `interval day to second` ``.
+- **Names** that are not plain words go in backticks: `` `Odd Name` ``.
+
+| Attribute | Meaning |
+|---|---|
+| `@id` | primary key; `@id(deferrable, initially_deferred)` |
+| `@unique` | unique; `@unique(nulls_not_distinct, deferrable, initially_deferred)` |
+| `@default(...)` | SQL: `@default(now())`, `@default(0)`; text: `@default("hi")`; an enum value: `@default(admin)` |
+| `@identity` | `GENERATED ALWAYS AS IDENTITY`; `@identity(by_default, start: 100, increment: 5, min_value: 1, max_value: 9, cache: 10, cycle)` |
+| `@generated(a * 2)` | a stored generated column; add `@virtual` for a virtual one (PostgreSQL 18+) |
+| `@collate("C")` | the column's collation |
+| `@comment("...")` | a comment on the column |
+
+## References and relations
+
+`-> table.column` makes a foreign key, and the Python module gets the relations for it.
+
+```
+author_id integer -> users.id @on_delete(cascade)
+owner_id  uuid    -> auth.users.id                // a table in another schema
+```
+
+Reference options: `@on_delete(...)` and `@on_update(...)` with `cascade`, `restrict`,
+`no_action`, `set_null` or `set_default`, and `@deferrable`, `@initially_deferred`,
+`@not_valid`.
+
+- **One to many:** a plain reference. `posts.author_id -> users.id` gives `Posts.author`
+  and `Users.posts`.
+- **One to one:** add `@unique` to the reference column. `Users.profile` is then one row.
+- **Many to many:** a table with two references and `@@id` on both columns.
+
+## Table rules
+
+Lines that start with `@@` apply to the whole table.
+
+| Rule | Example |
+|---|---|
+| `@@id` | `@@id(post_id, tag_id)` |
+| `@@unique` | `@@unique(store_id, sku) @nulls_not_distinct` |
+| `@@foreign_key` | `@@foreign_key(a, b) -> other(x, y) @on_delete(cascade)` |
+| `@@check` | `@@check(price >= 0)`, named `<table>_check` unless `@name("...")` |
+| `@@index` | `@@index(a, b)`, `@@index(lower(email)) @unique @name("users_email_lower")` |
+| `@@rls` | row-level security on; `@@rls(force)`, `@@rls(disabled)` |
+| `@@policy` | `@@policy(own_rows) @for(select) @to(app_user) @using(owner = current_user)` |
+
+Every rule takes `@name("...")`. `@@id`, `@@unique` and `@@foreign_key` also take
+`@deferrable` and `@initially_deferred`.
+
+Index options: `@unique`, `@using(gin)`, `@ops(text_pattern_ops)` (one per key:
+`@ops(default, text_pattern_ops)`), `@with(fillfactor: 90)`, `@where(active)` and
+`@nulls_not_distinct`. Index keys can be columns, `a DESC`, or any SQL expression; an
+index on expressions needs `@name`.
+
+Policy options: `@for(all | select | insert | update | delete)`, `@to(role, ...)`,
+`@using(...)`, `@with_check(...)` and `@restrictive`.
+
+## Tables, views, enums and roles
+
+```
+table shop.orders @comment("orders") @unlogged @storage(fillfactor: 70) { ... }
+
+view active_users @security_invoker {
+  id   integer
+  name text
+} as (
+  SELECT id, name FROM users WHERE active
+)
+
+view sales @materialized {
+  store_id integer
+  total    numeric
+  @@index(store_id) @unique
+} as (SELECT store_id, sum(total) AS total FROM orders GROUP BY store_id)
+
+enum shop.status { open, "on hold", closed }
+
+role app_user @login
+```
+
+View options: `@materialized`, `@security_invoker`, `@security_barrier` and
+`@check_option(local | cascaded)`. Role options: `@login`, `@create_db`, `@create_role`
+and `@no_inherit`.
+
+## From a database
+
+`mizzle pull --out app.mizzle` writes a `.mizzle` file. If a default, index or policy
+holds SQL that would not read back exactly, pull stops and names it, and writes nothing:
+SQL in a `.mizzle` file goes into your migrations as it is.

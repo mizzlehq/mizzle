@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- New: the `.mizzle` schema language, a short way to write a schema. `mizzle schema app.mizzle`
+  writes the Python module from it, and `mizzle pull --out app.mizzle` writes one from a
+  database. It covers everything a Python schema can hold.
+- Fixed: a column default of an empty array (`ARRAY[]::text[]`) lost its type, and the table
+  could not be created.
 - Security: mizzle no longer reads JSON with orjson. Its parser can give a value to the
   wrong key (CVE-2026-111182), and no fixed version exists yet. `mizzle[speed]` now
   installs nothing extra.

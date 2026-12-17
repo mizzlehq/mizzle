@@ -75,6 +75,7 @@ nav:
   - All features: features.md
   - Guide:
       - Schema: guide/schema.md
+      - Schema language: guide/schema-language.md
       - Queries: guide/queries.md
       - Relational queries: guide/relational.md
       - Transactions and errors: guide/transactions.md

@@ -19,6 +19,7 @@ Run `mizzle <command> --help` for all options. Every command reads `mizzle.toml`
 | `mizzle doctor` | Like `info`, but exits 1 when something is wrong (use in CI). |
 | `mizzle drop` | Delete the latest (unapplied) migration. |
 | `mizzle typegen` | Write row/insert/update TypedDicts. |
+| `mizzle schema` | Write a Python schema module from a `.mizzle` file. |
 | `mizzle studio` | Browse and edit data in the browser. |
 
 ## generate
@@ -89,6 +90,7 @@ For development databases. In production, use `generate` and `migrate`.
 mizzle pull                       # writes your schema module, or pulled_schema.py
 mizzle pull --out db/legacy.py --force
 mizzle pull --update              # another app owns the schema: follow it
+mizzle pull --out app.mizzle      # the schema language ([Schema language](guide/schema-language.md))
 ```
 
 Reads tables, enums, views, relations, row-level security and policies from the database,

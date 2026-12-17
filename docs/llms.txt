@@ -8,6 +8,7 @@ Install: `pip install mizzle`. Import everything from `mizzle`; column types fro
 
 - [Getting started](https://mizzle.readthedocs.io/en/latest/getting-started/): install, project setup, first table, first migration, first queries
 - [Schema](https://mizzle.readthedocs.io/en/latest/guide/schema/): column types, `custom()` for other types, keys, constraints, indexes, enums, identity and generated columns, relations
+- [Schema language](https://mizzle.readthedocs.io/en/latest/guide/schema-language/): `.mizzle` files, `mizzle schema` to write Python from one, `pull --out app.mizzle`
 - [Queries](https://mizzle.readthedocs.io/en/latest/guide/queries/): select, joins, operators, aggregates, subqueries, CTEs, window functions, set operations, insert/upsert, update, delete, locking, full-text search
 - [Relational queries](https://mizzle.readthedocs.io/en/latest/guide/relational/): `db.query(Table).find_many(with_=...)`, nested rows in one statement
 - [Transactions and errors](https://mizzle.readthedocs.io/en/latest/guide/transactions/): transactions, retries, timeouts, error classes, SQLSTATE

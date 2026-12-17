@@ -1,8 +1,9 @@
-"""The ``.mizzle`` schema language: a short way to write tables.
+"""The ``.mizzle`` schema language: a short way to write a schema.
 
 ``mizzle schema app.mizzle`` turns it into a normal Python schema module, so queries stay
-typed. The file is read into mizzle's own column builders, which check it and name its
-constraints as for a schema written in Python::
+typed, and ``mizzle pull --out app.mizzle`` writes one from a database. The file is read
+into mizzle's own builders, which check it and name its constraints as for a schema
+written in Python::
 
     enum role { admin, member }
 
@@ -21,6 +22,8 @@ constraints as for a schema written in Python::
       tags      text[]?
       @@index(author_id)
     }
+
+Everything a Python schema can say has a spelling: see docs/guide/schema-language.md.
 """
 
 from __future__ import annotations
@@ -29,25 +32,55 @@ import enum
 import inspect
 import re
 import types
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import cast, final
+from typing import Literal, cast, final
 
 from mizzle import pg
 from mizzle.core.errors import SchemaError
+from mizzle.core.query.builder import QueryBuilder
 from mizzle.core.schema.column import Column, ColumnBase, ReferentialAction
-from mizzle.core.schema.constraints import Constraint, index, primary_key, unique, unique_index
+from mizzle.core.schema.constraints import (
+    Constraint,
+    Index,
+    PolicyCommand,
+    Role,
+    check,
+    foreign_key,
+    index,
+    policy,
+    primary_key,
+    rls,
+    role,
+    unique,
+    unique_index,
+)
 from mizzle.core.schema.table import Table
-from mizzle.core.snapshot import Snapshot, TableSnap
-from mizzle.core.sql.nodes import ExprBase
+from mizzle.core.schema.view import View
+from mizzle.core.snapshot import (
+    ColumnSnap,
+    EnumSnap,
+    ForeignKeySnap,
+    IndexSnap,
+    PolicySnap,
+    RoleSnap,
+    Snapshot,
+    TableSnap,
+    ViewSnap,
+    sequence_defaults,
+)
+from mizzle.core.sql.nodes import ExprBase, Node
 from mizzle.core.sql.raw import sql
 from mizzle.dialects.postgres import PostgresDialect
-from mizzle.kit.codegen import render_schema_module
+from mizzle.dialects.postgres.ddl import type_ident
+from mizzle.kit.codegen import _identifier, render_schema_module  # pyright: ignore[reportPrivateUsage]
 from mizzle.kit.snapshot import build_snapshot
+
+type SchemaObject = Role | ColumnBase
 
 _TOKEN = re.compile(
     r"""(?P<nl>\n)|(?P<ws>[ \t\r]+)|(?P<comment>//[^\n]*)
-    |(?P<str>"(?:[^"\\\n]|\\.)*"|'(?:[^'\n]|'')*')
+    |(?P<str>"(?:[^"\\\n]|\\.)*"|'(?:[^'\n]|'')*')|(?P<quoted>`(?:[^`\n]|``)*`)
     |(?P<num>\d+(?:\.\d+)?)|(?P<name>[A-Za-z_][A-Za-z0-9_]*)
     |(?P<op>->|@@|::|[@{}()\[\],?.:;=+*/<>!|%#~&^$-])""",
     re.VERBOSE,
@@ -71,7 +104,27 @@ _ACTIONS: dict[str, ReferentialAction] = {
     "set_null": "set null",
     "set_default": "set default",
 }
-_RESERVED = frozenset(dir(Table))
+_COMMANDS: tuple[PolicyCommand, ...] = ("all", "select", "insert", "update", "delete")
+_RESERVED = frozenset(dir(Table)) | frozenset(dir(View))
+_DEFER = ("deferrable", "initially_deferred")
+# What each column, table, view, role and @@ line may carry.
+_COLUMN_ATTRS = {
+    *("id", "unique", "default", "identity", "generated", "virtual", "collate", "comment"),
+    *("on_delete", "on_update", *_DEFER, "not_valid"),
+}
+_TABLE_ATTRS = {"comment", "unlogged", "storage"}
+_VIEW_ATTRS = {"materialized", "security_invoker", "security_barrier", "check_option"}
+_ROLE_ATTRS = {"login", "create_db", "create_role", "no_inherit"}
+_DIRECTIVES: dict[str, set[str]] = {
+    "id": {"name", *_DEFER},
+    "unique": {"name", "nulls_not_distinct", *_DEFER},
+    "index": {"name", "unique", "using", "ops", "where", "with", "nulls_not_distinct"},
+    "foreign_key": {"name", "on_delete", "on_update", *_DEFER, "not_valid"},
+    "check": {"name", "not_valid"},
+    "rls": set(),
+    "policy": {"for", "to", "using", "with_check", "restrictive"},
+}
+_VIEW_DIRECTIVES = {"index"}
 
 
 @dataclass
@@ -83,39 +136,65 @@ class _Tok:
     end: int
 
 
+_ONE = r"(?:[A-Za-z_][A-Za-z0-9_]*|`(?:[^`\n]|``)*`)"  # a column name
+type _Attrs = dict[str, str | None]  # @name(...) -> the text inside ( ), or None
+
+
 @dataclass
 class _Column:
     name: str
     line: int
-    type: str
+    type: str  # a builder name, an enum, or (quoted) a type as SQL prints it
     args: list[int]
+    quoted_type: bool = False
     array: bool = False
     nullable: bool = False
-    attrs: dict[str, str | None] = field(default_factory=dict[str, str | None])
+    attrs: _Attrs = field(default_factory=dict[str, str | None])
     ref: tuple[str | None, str, str] | None = None  # (schema, table, column)
 
 
 @dataclass
 class _Directive:
-    kind: str  # id, unique or index
-    keys: str  # the text inside ( ): columns, or for an index any key list
+    kind: str
+    keys: str  # the text inside ( )
     line: int
-    attrs: dict[str, str | None] = field(default_factory=dict[str, str | None])
+    attrs: _Attrs = field(default_factory=dict[str, str | None])
+    target: tuple[str | None, str, list[str]] | None = None  # @@foreign_key -> t(a, b)
 
 
 @dataclass
 class _Table:
+    kind: Literal["table", "view"]
     name: str
     schema: str | None
     line: int
+    attrs: _Attrs = field(default_factory=dict[str, str | None])
     columns: list[_Column] = field(default_factory=list[_Column])
     directives: list[_Directive] = field(default_factory=list[_Directive])
+    query: str = ""  # views: the SELECT
+
+
+@dataclass
+class _Parsed:
+    enums: dict[str, tuple[str | None, str, list[str], int]] = field(
+        default_factory=dict[str, tuple[str | None, str, list[str], int]]
+    )  # key -> (schema, name, values, line)
+    tables: list[_Table] = field(default_factory=list[_Table])
+    roles: list[tuple[str, _Attrs, int]] = field(default_factory=list[tuple[str, _Attrs, int]])
+
+
+def _unquote(text: str) -> str:
+    if text.startswith("`"):
+        return text[1:-1].replace("``", "`")
+    return re.sub(r"\\(.)", r"\1", text[1:-1])
 
 
 @final
 class _Parser:
     def __init__(self, text: str, path: str) -> None:
-        self.text, self.path, self.pos = text, path, 0
+        self.text: str = text
+        self.path: str = path
+        self.pos: int = 0
         self.toks: list[_Tok] = []
         line, at = 1, 0
         while at < len(text):
@@ -141,23 +220,32 @@ class _Parser:
         return tok
 
     def accept(self, text: str) -> bool:
-        if self.peek().text == text and self.peek().kind != "str":
+        if self.peek().text == text and self.peek().kind in ("op", "name"):
             self.pos += 1
             return True
         return False
 
     def expect(self, text: str) -> _Tok:
         tok = self.next()
-        if tok.text != text or tok.kind == "str":
+        if tok.text != text or tok.kind not in ("op", "name"):
             found = "end of line" if tok.kind == "nl" else repr(tok.text) or "end of file"
             raise self.error(tok.line, f"expected {text!r}, found {found}")
         return tok
 
-    def name(self, what: str) -> _Tok:
+    def ident(self, what: str) -> str:
+        """A name: a plain word, or `any text` in backticks."""
         tok = self.next()
-        if tok.kind != "name":
-            raise self.error(tok.line, f"expected {what}, found {tok.text!r}")
-        return tok
+        if tok.kind == "name":
+            return tok.text
+        if tok.kind == "quoted" and len(tok.text) > 2:
+            return _unquote(tok.text)
+        raise self.error(tok.line, f"expected {what}, found {tok.text!r}")
+
+    def qname(self, what: str) -> tuple[str | None, str]:
+        first = self.ident(what)
+        if self.accept("."):
+            return first, self.ident(what)
+        return None, first
 
     def skip_lines(self) -> None:
         while self.peek().kind == "nl":
@@ -170,35 +258,46 @@ class _Parser:
             tok = self.next()
             if tok.kind == "eof":
                 raise self.error(first.line, "missing ')'")
-            if tok.kind != "str":
+            if tok.kind == "op":
                 depth += (tok.text == "(") - (tok.text == ")")
             if depth == 0:
                 return self.text[first.start : tok.start].strip()
 
-    def attrs(self, into: dict[str, str | None]) -> None:
+    def attrs(self, into: _Attrs) -> None:
         while self.accept("@"):
-            attr = self.name("an attribute")
-            if attr.text in into:
-                raise self.error(attr.line, f"@{attr.text} is given twice")
-            into[attr.text] = self.raw() if self.accept("(") else None
+            line = self.peek().line
+            attr = self.ident("an attribute")
+            if attr in into:
+                raise self.error(line, f"@{attr} is given twice")
+            into[attr] = self.raw() if self.accept("(") else None
 
-    def parse(self) -> tuple[dict[str, list[str]], list[_Table]]:
-        enums: dict[str, list[str]] = {}
-        tables: list[_Table] = []
+    def parse(self) -> _Parsed:
+        found = _Parsed()
         while True:
             self.skip_lines()
             tok = self.next()
             if tok.kind == "eof":
-                return enums, tables
+                return found
             if tok.text == "enum":
-                enum_name = self.name("an enum name")
-                if enum_name.text in enums:
-                    raise self.error(enum_name.line, f"enum {enum_name.text!r} is defined twice")
-                enums[enum_name.text] = self.enum_values()
+                schema, name = self.qname("an enum name")
+                key = _key(schema, name)
+                if key in found.enums:
+                    raise self.error(tok.line, f"enum {key!r} is defined twice")
+                found.enums[key] = (schema, name, self.enum_values(), tok.line)
             elif tok.text == "table":
-                tables.append(self.table(tok.line))
+                found.tables.append(self.table("table", tok.line))
+            elif tok.text == "view":
+                found.tables.append(self.table("view", tok.line))
+            elif tok.text == "role":
+                name = self.ident("a role name")
+                attrs: _Attrs = {}
+                self.attrs(attrs)
+                found.roles.append((name, attrs, tok.line))
             else:
-                raise self.error(tok.line, f"expected 'table' or 'enum', found {tok.text!r}")
+                raise self.error(
+                    tok.line, f"expected 'table', 'view', 'enum' or 'role', found {tok.text!r}"
+                )
+            self.end_of_line()
 
     def enum_values(self) -> list[str]:
         self.expect("{")
@@ -211,66 +310,84 @@ class _Parser:
                 return values
             if tok.kind == "name":
                 values.append(tok.text)
-            elif tok.kind == "str" and tok.text.startswith('"'):
+            elif tok.kind in ("str", "quoted") and tok.text[0] in '"`':
                 values.append(_unquote(tok.text))
             elif tok.kind != "nl" and tok.text != ",":
                 raise self.error(tok.line, f"unexpected {tok.text!r} in an enum")
 
-    def table(self, line: int) -> _Table:
-        first = self.name("a table name").text
-        schema, name = (
-            (first, self.name("a table name").text) if self.accept(".") else (None, first)
-        )
-        table = _Table(name, schema, line)
+    def table(self, kind: Literal["table", "view"], line: int) -> _Table:
+        schema, name = self.qname(f"a {kind} name")
+        table = _Table(kind, name, schema, line)
+        self.attrs(table.attrs)
         self.expect("{")
         while True:
             self.skip_lines()
-            tok = self.peek()
-            if tok.kind == "eof":
-                raise self.error(line, f"table {name!r} has no closing '}}'")
+            if self.peek().kind == "eof":
+                raise self.error(line, f"{kind} {name!r} has no closing '}}'")
             if self.accept("}"):
-                return table
+                break
             if self.accept("@@"):
-                kind = self.name("id, unique or index")
-                if kind.text not in ("id", "unique", "index"):
-                    raise self.error(
-                        kind.line, f"unknown @@{kind.text}: use @@id, @@unique or @@index"
-                    )
-                self.expect("(")
-                directive = _Directive(kind.text, self.raw(), kind.line)
-                self.attrs(directive.attrs)
-                table.directives.append(directive)
+                table.directives.append(self.directive())
             else:
                 table.columns.append(self.column())
-            self.end_of_line()
+            if self.peek().text != "}":
+                self.end_of_line()
+        if kind == "view":
+            self.expect("as")
+            self.skip_lines()
+            self.expect("(")
+            table.query = self.raw()
+        return table
+
+    def directive(self) -> _Directive:
+        line = self.peek().line
+        kind = self.ident("a table rule")
+        if kind not in _DIRECTIVES:
+            raise self.error(line, f"unknown @@{kind}: use @@{', @@'.join(_DIRECTIVES)}")
+        directive = _Directive(kind, self.raw() if self.accept("(") else "", line)
+        if self.accept("->"):
+            schema, table = self.qname("a table")
+            self.expect("(")
+            columns = [self.ident("a column")]
+            while self.accept(","):
+                columns.append(self.ident("a column"))
+            self.expect(")")
+            directive.target = (schema, table, columns)
+        self.attrs(directive.attrs)
+        return directive
 
     def end_of_line(self) -> None:
         tok = self.peek()
-        if tok.kind != "nl" and tok.text != "}":
+        if tok.kind not in ("nl", "eof"):
             raise self.error(tok.line, f"unexpected {tok.text!r}")
 
     def column(self) -> _Column:
-        name = self.name("a column name")
-        type_name = self.name("a type")
-        column = _Column(name.text, name.line, type_name.text, [])
-        if self.accept("("):
-            column.args.append(self.number())
-            while self.accept(","):
+        line = self.peek().line
+        name = self.ident("a column name")
+        type_tok = self.peek()
+        if type_tok.kind == "quoted":
+            column = _Column(name, line, _unquote(self.next().text), [], quoted_type=True)
+        else:
+            schema, type_name = self.qname("a type")
+            column = _Column(name, line, _key(schema, type_name), [])
+            if self.accept("("):
                 column.args.append(self.number())
-            self.expect(")")
-        if self.accept("["):
+                while self.accept(","):
+                    column.args.append(self.number())
+                self.expect(")")
+        while self.accept("["):
             self.expect("]")
             column.array = True
         column.nullable = self.accept("?")
         while True:
             if self.accept("->"):
-                parts = [self.name("a table").text]
+                parts = [self.ident("a table")]
                 while self.accept("."):
-                    parts.append(self.name("a column").text)
+                    parts.append(self.ident("a column"))
                 if len(parts) not in (2, 3):
-                    raise self.error(name.line, "write a reference as -> table.column")
+                    raise self.error(line, "write a reference as -> table.column")
                 column.ref = (parts[0] if len(parts) == 3 else None, parts[-2], parts[-1])
-            elif self.peek().text == "@":
+            elif self.peek().text == "@" and self.peek().kind == "op":
                 self.attrs(column.attrs)
             else:
                 return column
@@ -282,140 +399,328 @@ class _Parser:
         return int(tok.text)
 
 
-def _unquote(text: str) -> str:
-    return re.sub(r"\\(.)", r"\1", text[1:-1])
+def _items(raw: str | None, path: str, line: int) -> list[tuple[str, str | None]]:
+    """``a, b: 5, c: "x"`` -> [("a", None), ("b", "5"), ("c", '"x"')]."""
+    if not raw:
+        return []
+    parser = _Parser(raw, path)
+    items: list[tuple[str, str | None]] = []
+    while parser.peek().kind != "eof":
+        tok = parser.next()
+        if tok.kind in ("str", "quoted") and tok.text[0] in '"`':
+            key = _unquote(tok.text)
+        elif tok.kind in ("name", "num"):
+            key = tok.text
+        else:
+            raise SchemaError(f"{path}:{line}: unexpected {tok.text!r} in ({raw})")
+        value: str | None = None
+        if parser.accept(":"):
+            start = parser.peek().start
+            while parser.peek().kind != "eof" and parser.peek().text != ",":
+                parser.next()
+            value = raw[start : parser.peek().start].strip()
+        items.append((key, value))
+        if parser.peek().kind != "eof":
+            parser.expect(",")
+    return items
+
+
+def _string(raw: str | None, path: str, line: int, what: str) -> str:
+    """A name or text: "quoted", `quoted`, or one plain word."""
+    raw = (raw or "").strip()
+    if re.fullmatch(r'"(?:[^"\\\n]|\\.)*"|`(?:[^`\n]|``)*`', raw):
+        return _unquote(raw)
+    if re.fullmatch(r"\w+", raw):
+        return raw
+    raise SchemaError(f'{path}:{line}: {what} takes a name or "text", found ({raw})')
 
 
 def _sql_string(text: str) -> str:
     return "'" + text.replace("'", "''") + "'"
 
 
+def _key(schema: str | None, name: str) -> str:
+    return name if schema in (None, "public") else f"{schema}.{name}"
+
+
 @final
 class _Builder:
-    def __init__(self, path: str, enums: dict[str, list[str]], tables: list[_Table]) -> None:
-        self.path = path
-        self.enums: dict[str, type[enum.StrEnum]] = {
-            n: cast(type[enum.StrEnum], enum.StrEnum(n, {f"V{i}": v for i, v in enumerate(values)}))
-            for n, values in enums.items()
-        }
+    def __init__(self, path: str, parsed: _Parsed) -> None:
+        self.path: str = path
+        self.enums: dict[str, tuple[type[enum.StrEnum], str | None, str]] = {}
+        self.objects: list[SchemaObject] = []
+        for key, (schema, name, values, _line) in parsed.enums.items():
+            cls = cast(
+                type[enum.StrEnum],
+                enum.StrEnum(_identifier(name), {f"V{i}": v for i, v in enumerate(values)}),
+            )
+            self.enums[key] = (cls, schema, name)
+            self.objects.append(pg.pg_enum(cls, type_name=name, schema=schema))
+        for name, attrs, line in parsed.roles:
+            self.check_attrs(attrs, _ROLE_ATTRS, line, f"role {name!r}")
+            self.objects.append(
+                role(
+                    name,
+                    login="login" in attrs,
+                    create_db="create_db" in attrs,
+                    create_role="create_role" in attrs,
+                    inherit="no_inherit" not in attrs,
+                )
+            )
         self.specs: dict[str, _Table] = {}
-        for t in tables:
+        for t in parsed.tables:
             key = _key(t.schema, t.name)
             if key in self.specs:
-                raise self.error(t.line, f"table {key!r} is defined twice")
+                raise self.error(t.line, f"{t.kind} {key!r} is defined twice")
             self.specs[key] = t
         self.classes: dict[str, type[Table]] = {}
+        self.attr_of: dict[str, dict[str, str]] = {}  # table -> column -> Python attribute
 
     def error(self, line: int, message: str) -> SchemaError:
         return SchemaError(f"{self.path}:{line}: {message}")
 
-    def build(self) -> list[type[Table]]:
-        for key, spec in self.specs.items():
-            self.classes[key] = self.table(spec)
-        return list(self.classes.values())
+    def check_attrs(self, attrs: _Attrs, allowed: set[str], line: int, where: str) -> None:
+        if unknown := [a for a in attrs if a not in allowed]:
+            raise self.error(line, f"unknown attribute @{unknown[0]} on {where}")
 
-    def table(self, spec: _Table) -> type[Table]:
-        attr_of: dict[str, str] = {}  # column -> Python attribute
-        attrs: dict[str, object] = {}
-        for column in spec.columns:
-            if column.name in attr_of:
-                raise self.error(column.line, f"column {column.name!r} is defined twice")
-            attr = _attr(column.name)
-            attr_of[column.name] = attr
-            attrs[attr] = self.column(column, None if attr == column.name else column.name)
-        directives = [(d, self.directive(spec, d, attr_of)) for d in spec.directives]
+    def flag(self, attrs: _Attrs, name: str, line: int) -> bool:
+        if name not in attrs:
+            return False
+        if attrs[name] is not None:
+            raise self.error(line, f"@{name} takes nothing in ( )")
+        return True
+
+    def build(self) -> tuple[list[type[Table]], list[SchemaObject]]:
+        for key, spec in self.specs.items():
+            taken: set[str] = set()
+            attrs: dict[str, str] = {}
+            for c in spec.columns:
+                if c.name in attrs:
+                    raise self.error(c.line, f"column {c.name!r} is defined twice")
+                attr = _identifier(c.name)
+                if attr in _RESERVED or attr.startswith("_"):
+                    attr += "_"
+                base, n = attr, 2
+                while attr in taken:
+                    attr, n = f"{base}{n}", n + 1
+                taken.add(attr)
+                attrs[c.name] = attr
+            self.attr_of[key] = attrs
+        for key, spec in self.specs.items():
+            self.classes[key] = self.table(key, spec)
+        return list(self.classes.values()), self.objects
+
+    def table(self, key: str, spec: _Table) -> type[Table]:
+        where = f"{spec.kind} {key!r}"
+        allowed = _TABLE_ATTRS if spec.kind == "table" else _VIEW_ATTRS
+        self.check_attrs(spec.attrs, allowed, spec.line, where)
+        attr_of = self.attr_of[key]
+        body: dict[str, object] = {}
+        for c in spec.columns:
+            name = None if attr_of[c.name] == c.name else c.name
+            body[attr_of[c.name]] = (
+                self.column(c, name) if spec.kind == "table" else self.typed(c, name)
+            )
+        makers = [self.directive(key, spec, d) for d in spec.directives]
+        unnamed_checks = 0
+        for d, maker in zip(spec.directives, makers, strict=True):
+            if d.kind == "check" and "name" not in d.attrs:
+                maker.check_name = f"{spec.name}_check" + (
+                    str(unnamed_checks) if unnamed_checks else ""
+                )
+                unnamed_checks += 1
 
         def config(cls: type[Table]) -> list[Constraint]:
-            found: list[Constraint] = []
-            for d, (columns, name) in directives:
-                cols = [cast(ColumnBase, getattr(cls, attr_of[c])) for c in columns]
-                if d.kind == "id":
-                    found.append(primary_key(*cols, name=name))
-                elif d.kind == "unique":
-                    found.append(unique(*cols, name=name))
-                else:
-                    item = (unique_index if "unique" in d.attrs else index)(cast(str, name))
-                    if using := d.attrs.get("using"):
-                        item = item.using(using)
-                    item = item.on(*cols) if cols else item.on(sql(d.keys))
-                    if where := d.attrs.get("where"):
-                        item = item.where(sql(where))
-                    found.append(item)
-            return found
+            def cols(names: Sequence[str]) -> list[ColumnBase]:
+                return [cast(ColumnBase, getattr(cls, attr_of[n])) for n in names]
 
-        if directives:
-            attrs["config"] = classmethod(config)
+            return [m.make(cols) for m in makers]
+
+        if makers:
+            body["config"] = classmethod(config)
         kwargs: dict[str, object] = {"name": spec.name}
         if spec.schema is not None:
             kwargs["schema"] = spec.schema
-        return types.new_class(
-            "".join(w.capitalize() for w in spec.name.split("_")) or "T",
-            (Table,),
-            kwargs,
-            lambda ns: ns.update(attrs),
-        )
+        line = spec.line
+        if spec.kind == "table":
+            if "comment" in spec.attrs:
+                kwargs["comment"] = _string(spec.attrs["comment"], self.path, line, "@comment")
+            kwargs["unlogged"] = self.flag(spec.attrs, "unlogged", line)
+            if "storage" in spec.attrs:
+                kwargs["storage"] = self.storage(spec.attrs["storage"], line)
+            base: type[Table] = Table
+        else:
+            for option in ("materialized", "security_invoker", "security_barrier"):
+                kwargs[option] = self.flag(spec.attrs, option, line)
+            if "check_option" in spec.attrs:
+                value = spec.attrs["check_option"]
+                if value not in ("local", "cascaded"):
+                    raise self.error(line, "@check_option takes local or cascaded")
+                kwargs["check_option"] = value
+            query = spec.query
 
-    def directive(
-        self, spec: _Table, d: _Directive, attr_of: dict[str, str]
-    ) -> tuple[list[str], str | None]:
-        """The columns of @@id/@@unique/@@index (none: an index on expressions), and its
-        name (None: the default)."""
-        allowed = {
-            "id": {"name"},
-            "unique": {"name"},
-            "index": {"name", "unique", "using", "where"},
-        }
-        if unknown := [a for a in d.attrs if a not in allowed[d.kind]]:
-            raise self.error(d.line, f"unknown attribute @{unknown[0]} on @@{d.kind}")
-        keys = [k.strip() for k in d.keys.split(",")]
-        columns = keys if all(re.fullmatch(r"\w+", k) for k in keys) else []
-        if missing := [c for c in columns if c not in attr_of]:
-            raise self.error(d.line, f"@@{d.kind}: no column {missing[0]!r} in {spec.name!r}")
-        if not columns and d.kind != "index":
-            raise self.error(d.line, f"@@{d.kind} takes column names only")
-        name = d.attrs.get("name")
-        if name is not None:
-            name = _unquote(name) if name.startswith('"') else name
-        elif d.kind == "index":
-            if not columns:
-                raise self.error(d.line, '@@index on expressions needs @name("...")')
-            suffix = "key" if "unique" in d.attrs else "idx"
-            name = f"{spec.name}_{'_'.join(columns)}_{suffix}"
-        return columns, name
+            def view_query(cls: type[View], db: QueryBuilder) -> Node:
+                del cls, db
+                return sql(query)
+
+            body["query"] = classmethod(view_query)
+            base = View
+        cls_name = "".join(w.capitalize() for w in re.split(r"\W+|_", spec.name)) or "T"
+        return types.new_class(cls_name, (base,), kwargs, lambda ns: ns.update(body))
+
+    def storage(self, raw: str | None, line: int) -> dict[str, str | int | bool]:
+        options: dict[str, str | int | bool] = {}
+        for k, v in _items(raw, self.path, line):
+            if v is None:
+                raise self.error(line, f"@storage({k}) needs a value: {k}: ...")
+            options[k] = _value(v)
+        return options
+
+    def directive(self, key: str, spec: _Table, d: _Directive) -> _Maker:
+        allowed = _DIRECTIVES[d.kind] if spec.kind == "table" else _VIEW_DIRECTIVES
+        if d.kind not in allowed and spec.kind == "view":
+            raise self.error(d.line, f"a view takes @@index only, not @@{d.kind}")
+        self.check_attrs(d.attrs, _DIRECTIVES[d.kind], d.line, f"@@{d.kind}")
+        if d.target is not None and d.kind != "foreign_key":
+            raise self.error(d.line, f"@@{d.kind} takes no -> reference")
+        maker = _Maker(self, spec, d)
+        attr_of = self.attr_of[key]
+        if d.kind in ("id", "unique", "index", "foreign_key"):
+            plain = re.fullmatch(rf"\s*{_ONE}(?:\s*,\s*{_ONE})*\s*", d.keys)
+            if plain:
+                names = [n for n, _v in _items(d.keys, self.path, d.line)]
+                if missing := [n for n in names if n not in attr_of]:
+                    raise self.error(d.line, f"@@{d.kind}: no column {missing[0]!r} in {key!r}")
+                maker.columns = names
+            elif d.kind != "index":
+                raise self.error(d.line, f"@@{d.kind} takes column names only")
+            elif not d.keys:
+                raise self.error(d.line, "@@index needs keys: @@index(a, b)")
+        if d.kind == "foreign_key":
+            if d.target is None:
+                raise self.error(d.line, "@@foreign_key needs a target: -> table(column, ...)")
+            schema, table, columns = d.target
+            target = _key(schema, table)
+            if target not in self.specs or self.specs[target].kind != "table":
+                raise self.error(d.line, f"@@foreign_key: no table {target!r}")
+            if missing := [c for c in columns if c not in self.attr_of[target]]:
+                raise self.error(d.line, f"@@foreign_key: no column {missing[0]!r} in {target!r}")
+            if len(columns) != len(maker.columns):
+                raise self.error(d.line, "@@foreign_key: as many columns on each side")
+            maker.target = (target, columns)
+        if d.kind == "check" and not d.keys:
+            raise self.error(d.line, "@@check needs a condition: @@check(price > 0)")
+        if d.kind == "index" and not maker.columns and "name" not in d.attrs:
+            raise self.error(d.line, '@@index on expressions needs @name("...")')
+        if d.kind == "policy" and not d.keys:
+            raise self.error(d.line, "@@policy needs a name: @@policy(own_rows)")
+        return maker
 
     def column(self, c: _Column, name: str | None) -> ColumnBase:
-        col: Column[object] = self.base_type(c, None if c.array else name)
-        if c.array:
-            col = cast(Column[object], pg.array(col, name))
+        col = self.typed(c, name)
         attrs = dict(c.attrs)
+        self.check_attrs(attrs, _COLUMN_ATTRS, c.line, f"column {c.name!r}")
+        if "collate" in attrs:
+            col = col.collate(_string(attrs.pop("collate"), self.path, c.line, "@collate"))
+        if "comment" in attrs:
+            col = col.comment(_string(attrs.pop("comment"), self.path, c.line, "@comment"))
+        identity = "identity" in attrs
         if "id" in attrs:
-            attrs.pop("id")
-            col = col.primary_key()
-        elif not c.nullable:
+            col = col.primary_key(**self.flags(attrs.pop("id"), _DEFER, c.line, "@id"))
+        elif identity and c.nullable:
+            raise self.error(c.line, "an @identity column cannot be NULL: remove the ?")
+        elif not c.nullable and not identity:
             col = col.not_null()
+        if identity:
+            col = self.identity(col, attrs.pop("identity"), c.line)
+        if "generated" in attrs:
+            expr = attrs.pop("generated")
+            if not expr:
+                raise self.error(c.line, "@generated needs an expression: @generated(a * 2)")
+            stored = not self.flag(attrs, "virtual", c.line)
+            attrs.pop("virtual", None)
+            col = col.generated_always_as(sql(expr), stored=stored)
+        elif "virtual" in attrs:
+            raise self.error(c.line, "@virtual goes with @generated(...)")
         if "unique" in attrs:
-            attrs.pop("unique")
-            col = col.unique()
+            opts = ("nulls_not_distinct", *_DEFER)
+            u = self.flags(attrs.pop("unique"), opts, c.line, "@unique")
+            col = col.unique(
+                nulls_not_distinct=u.get("nulls_not_distinct", False),
+                deferrable=u.get("deferrable", False),
+                initially_deferred=u.get("initially_deferred", False),
+            )
         if "default" in attrs:
             raw = attrs.pop("default")
             if not raw:
                 raise self.error(c.line, "@default needs a value, like @default(0)")
             col = col.default(self.default(c, raw))
-        on_delete = self.action(c, attrs.pop("on_delete", None), "on_delete")
-        on_update = self.action(c, attrs.pop("on_update", None), "on_update")
+        on_delete = self.action(c.line, attrs.pop("on_delete", None), "on_delete")
+        on_update = self.action(c.line, attrs.pop("on_update", None), "on_update")
+        flags = {f: self.flag(attrs, f, c.line) for f in (*_DEFER, "not_valid")}
         if c.ref is not None:
-            col = col.references(self.target(c), on_delete=on_delete, on_update=on_update)
-        elif on_delete or on_update:
-            raise self.error(c.line, "@on_delete and @on_update need a reference: -> table.column")
-        if attrs:
-            raise self.error(c.line, f"unknown attribute @{next(iter(attrs))}")
+            col = col.references(
+                self.target(c),
+                on_delete=on_delete,
+                on_update=on_update,
+                deferrable=flags["deferrable"],
+                initially_deferred=flags["initially_deferred"],
+                not_valid=flags["not_valid"],
+            )
+        elif on_delete or on_update or any(flags.values()):
+            raise self.error(c.line, "reference options need a reference: -> table.column")
+        return col
+
+    def flags(
+        self, raw: str | None, allowed: Sequence[str], line: int, what: str
+    ) -> dict[str, bool]:
+        found: dict[str, bool] = {}
+        for k, v in _items(raw, self.path, line):
+            if k not in allowed or v is not None:
+                raise self.error(line, f"{what}({raw}): use {', '.join(allowed)}")
+            found[k] = True
+        return found
+
+    def identity(self, col: Column[object], raw: str | None, line: int) -> Column[object]:
+        kind = "always"
+        options: dict[str, int | bool] = {}
+        for k, v in _items(raw, self.path, line):
+            if k in ("always", "by_default") and v is None:
+                kind = k
+            elif k == "cycle" and v is None:
+                options["cycle"] = True
+            elif k in ("start", "increment", "min_value", "max_value", "cache") and v:
+                if not re.fullmatch(r"-?\d+", v):
+                    raise self.error(line, f"@identity({k}: {v}): a whole number")
+                options[k] = int(v)
+            else:
+                raise self.error(
+                    line,
+                    f"@identity({raw}): use always or by_default, start: n, increment: n, "
+                    "min_value: n, max_value: n, cache: n, cycle",
+                )
+        make = cast(
+            Callable[..., Column[object]],
+            col.generated_always_as_identity
+            if kind == "always"
+            else col.generated_by_default_as_identity,
+        )
+        return make(**options)
+
+    def typed(self, c: _Column, name: str | None) -> Column[object]:
+        col = self.base_type(c, None if c.array else name)
+        if c.array:
+            col = cast(Column[object], pg.array(col, name))
         return col
 
     def base_type(self, c: _Column, name: str | None) -> Column[object]:
+        if c.quoted_type:
+            return cast(Column[object], pg.custom(c.type, name))  # as SQL prints it
         if c.type in self.enums:
             if c.args:
                 raise self.error(c.line, f"enum {c.type!r} takes no size")
-            return cast(Column[object], pg.pg_enum(self.enums[c.type], name, type_name=c.type))
+            cls, schema, type_name = self.enums[c.type]
+            return cast(Column[object], pg.pg_enum(cls, name, type_name=type_name, schema=schema))
         tz = c.type in ("timestamptz", "timetz")
         kind = {"timestamptz": "timestamp", "timetz": "time"}.get(c.type, c.type)
         kind = _ALIASES.get(kind, kind)
@@ -434,54 +739,161 @@ class _Builder:
         return make(*c.args, name=name)
 
     def default(self, c: _Column, raw: str) -> ExprBase | enum.StrEnum:
-        if c.type in self.enums and re.fullmatch(r"\w+", raw):
-            values = [str(m) for m in self.enums[c.type]]
-            if raw not in values:
+        if c.type in self.enums and not c.array and re.fullmatch(r"\w+", raw):
+            cls = self.enums[c.type][0]
+            if raw not in [str(m) for m in cls]:
                 raise self.error(c.line, f"{raw!r} is not a value of enum {c.type!r}")
-            return self.enums[c.type](raw)
+            return cls(raw)
         if raw.startswith('"') and raw.endswith('"'):
             return sql(_sql_string(_unquote(raw)))
         return sql(raw)  # now(), 0, true, gen_random_uuid(), 'a'::text, ...
 
-    def action(self, c: _Column, raw: str | None, what: str) -> ReferentialAction | None:
+    def action(self, line: int, raw: str | None, what: str) -> ReferentialAction | None:
         if raw is None:
             return None
         if raw not in _ACTIONS:
-            choices = ", ".join(_ACTIONS)
-            raise self.error(c.line, f"@{what}({raw}): use one of {choices}")
+            raise self.error(line, f"@{what}({raw}): use one of {', '.join(_ACTIONS)}")
         return _ACTIONS[raw]
 
     def target(self, c: _Column) -> Callable[[], ColumnBase]:
         schema, table, column = cast(tuple[str | None, str, str], c.ref)
         key = _key(schema, table)
         spec = self.specs.get(key)
-        if spec is None:
+        if spec is None or spec.kind != "table":
             raise self.error(c.line, f"-> {key}.{column}: no table {key!r}")
-        if column not in [x.name for x in spec.columns]:
+        if column not in self.attr_of[key]:
             raise self.error(c.line, f"-> {key}.{column}: no column {column!r} in {key!r}")
-        attr = _attr(column)
+        attr = self.attr_of[key][column]
         return lambda: cast(ColumnBase, getattr(self.classes[key], attr))
 
 
-def _key(schema: str | None, table: str) -> str:
-    return table if schema in (None, "public") else f"{schema}.{table}"
+def _value(text: str) -> str | int | bool:
+    if re.fullmatch(r"-?\d+", text):
+        return int(text)
+    if text in ("true", "false"):
+        return text == "true"
+    return _unquote(text) if text[:1] in '"`' and len(text) > 1 else text
 
 
-def _attr(column: str) -> str:
-    """The Python attribute for a column: a name Table uses gets a trailing _."""
-    return f"{column}_" if column in _RESERVED or column.startswith("_") else column
+@final
+class _Maker:
+    """One @@ line of a table, turned into a constraint when the class is complete."""
+
+    def __init__(self, builder: _Builder, spec: _Table, d: _Directive) -> None:
+        self.builder: _Builder = builder
+        self.spec: _Table = spec
+        self.d: _Directive = d
+        self.columns: list[str] = []
+        self.target: tuple[str, list[str]] | None = None
+        self.check_name: str = ""
+
+    def name(self) -> str | None:
+        d = self.d
+        if "name" in d.attrs:
+            return _string(d.attrs["name"], self.builder.path, d.line, "@name")
+        return None
+
+    def flags(self, names: Sequence[str]) -> dict[str, bool]:
+        return {n: self.builder.flag(self.d.attrs, n, self.d.line) for n in names}
+
+    def make(self, cols: Callable[[Sequence[str]], list[ColumnBase]]) -> Constraint:
+        d, b, path = self.d, self.builder, self.builder.path
+        match d.kind:
+            case "id":
+                return primary_key(*cols(self.columns), name=self.name(), **self.flags(_DEFER))
+            case "unique":
+                flags = self.flags(("nulls_not_distinct", *_DEFER))
+                return unique(*cols(self.columns), name=self.name(), **flags)
+            case "foreign_key":
+                target, columns = cast(tuple[str, list[str]], self.target)
+                attrs = [b.attr_of[target][c] for c in columns]
+                return foreign_key(
+                    cols(self.columns),
+                    lambda: [cast(ColumnBase, getattr(b.classes[target], a)) for a in attrs],
+                    name=self.name(),
+                    on_delete=b.action(d.line, d.attrs.get("on_delete"), "on_delete"),
+                    on_update=b.action(d.line, d.attrs.get("on_update"), "on_update"),
+                    **self.flags((*_DEFER, "not_valid")),
+                )
+            case "check":
+                name = self.name() or self.check_name
+                return check(name, sql(d.keys), **self.flags(("not_valid",)))
+            case "rls":
+                options = dict(_items(d.keys, path, d.line))
+                if [k for k in options if k not in ("force", "disabled")] or any(options.values()):
+                    raise b.error(d.line, "@@rls takes force and/or disabled")
+                return rls(enabled="disabled" not in options, force="force" in options)
+            case "policy":
+                return self.policy()
+            case _:
+                return self.index(cols)
+
+    def index(self, cols: Callable[[Sequence[str]], list[ColumnBase]]) -> Index:
+        d, b = self.d, self.builder
+        name = self.name()
+        if name is None:
+            suffix = "key" if "unique" in d.attrs else "idx"
+            name = f"{self.spec.name}_{'_'.join(self.columns)}_{suffix}"
+        nulls = self.flags(("nulls_not_distinct",))
+        item = (unique_index if self.flags(("unique",))["unique"] else index)(name, **nulls)
+        ops = _items(d.attrs.get("ops"), b.path, d.line)
+        if [v for _k, v in ops if v is not None]:
+            raise b.error(d.line, "@ops takes operator class names (default for none)")
+        opclass: str | list[str | None] | None = None
+        if len(ops) == 1:
+            opclass = ops[0][0]
+        elif ops:
+            opclass = [None if k == "default" else k for k, _v in ops]
+        if "using" in d.attrs or opclass is not None:
+            method = d.attrs.get("using") or "btree"
+            item = item.using(method, opclass)
+        item = item.on(*cols(self.columns)) if self.columns else item.on(sql(d.keys))
+        if "with" in d.attrs:
+            item = item.with_(**b.storage(d.attrs["with"], d.line))
+        if where := d.attrs.get("where"):
+            item = item.where(sql(where))
+        return item
+
+    def policy(self) -> Constraint:
+        d, b = self.d, self.builder
+        name = _string(d.keys, b.path, d.line, "@@policy")
+        command = d.attrs.get("for") or "all"
+        if command not in _COMMANDS:
+            raise b.error(d.line, f"@for({command}): use {', '.join(_COMMANDS)}")
+        roles = [k for k, _v in _items(d.attrs.get("to"), b.path, d.line)] or ["public"]
+        using, with_check = d.attrs.get("using"), d.attrs.get("with_check")
+        restrictive = b.flag(d.attrs, "restrictive", d.line)
+        return policy(
+            name,
+            for_=command,
+            to=roles,
+            using=sql(using) if using else None,
+            with_check=sql(with_check) if with_check else None,
+            as_="restrictive" if restrictive else "permissive",
+        )
+
+
+def load_schema(
+    text: str, path: str = "schema.mizzle"
+) -> tuple[list[type[Table]], list[SchemaObject]]:
+    """The tables and views of a ``.mizzle`` file, and its roles and enum types."""
+    return _Builder(path, _Parser(text, path).parse()).build()
 
 
 def load(text: str, path: str = "schema.mizzle") -> list[type[Table]]:
-    """The tables a ``.mizzle`` file defines, as Table classes."""
-    enums, tables = _Parser(text, path).parse()
-    return _Builder(path, enums, tables).build()
+    """The tables and views a ``.mizzle`` file defines, as classes."""
+    return load_schema(text, path)[0]
+
+
+def to_snapshot(text: str, path: str = "schema.mizzle") -> Snapshot:
+    tables, objects = load_schema(text, path)
+    return build_snapshot(tables, PostgresDialect(), objects=objects)
 
 
 def to_python(text: str, path: str = "schema.mizzle") -> str:
     """A Python schema module for a ``.mizzle`` file."""
-    snapshot = build_snapshot(load(text, path), PostgresDialect())
-    return render_schema_module(snapshot, f"`mizzle schema` from {path}")
+    source = path.replace("\\", "/").rsplit("/", 1)[-1]
+    return render_schema_module(to_snapshot(text, path), f"`mizzle schema` from {source}")
 
 
 # -- writing a .mizzle file -------------------------------------------------------------
@@ -496,20 +908,7 @@ _TYPE_NAMES = [
     (r"double precision", "double"),
     (r"bit varying(\(\d+\))?", r"varbit\1"),
 ]
-
-
-def _type_name(sql_type: str, enums: set[str]) -> str | None:
-    base = sql_type.removesuffix("[]")
-    array = "[]" if base != sql_type else ""
-    if base.startswith('"') and base.endswith('"'):
-        base = base[1:-1]
-    if base in enums:
-        return base + array
-    for pattern, short in _TYPE_NAMES:
-        if m := re.fullmatch(pattern, base):
-            base = m.expand(short)
-            break
-    return base + array if re.fullmatch(r"\w+(\(\d+(,\s*\d+)?\))?", base) else None
+_PLAIN = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 
 
 def _fits(sql_text: str) -> bool:
@@ -525,7 +924,7 @@ def _fits(sql_text: str) -> bool:
 
 
 def _safe_text(value: str) -> bool:
-    """Whether _text(value) reads back as value: one line, printable."""
+    """Whether a "quoted" or `quoted` value reads back as value: one line, printable."""
     return value.isprintable()
 
 
@@ -533,128 +932,337 @@ def _text(value: str) -> str:
     return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 
-def to_mizzle(snapshot: Snapshot) -> str:
-    """A ``.mizzle`` file for a snapshot (``mizzle pull --format mizzle``). Raises
-    SchemaError naming what the language cannot write yet."""
-    missing: list[str] = []
-    out: list[str] = []
-    extra = set(snapshot) - {"version", "dialect", "id", "prev_id", "tables", "enums", "schemas"}
-    missing += [
-        f"{k} ({len(cast(dict[str, dict[str, object]], cast(object, snapshot))[k])})"
-        for k in sorted(extra)
-    ]
-    enums: set[str] = set()
-    for e in snapshot.get("enums", {}).values():
-        if e["schema"] != "public" or not e["name"].isidentifier():
-            missing.append(f"enum {e['schema']}.{e['name']}")
-            continue
-        enums.add(e["name"])
-        if not all(_safe_text(v) for v in e["values"]):
-            missing.append(f"enum {e['name']} (a value with a line break)")
-            continue
-        values = ", ".join(v if v.isidentifier() else _text(v) for v in e["values"])
-        out += [f"enum {e['name']} {{ {values} }}", ""]
-    for t in snapshot["tables"].values():
-        missing += _table(t, enums, out)
-    if missing:
-        listed = ", ".join(missing[:10]) + (
-            f" and {len(missing) - 10} more" if len(missing) > 10 else ""
+def _name(value: str) -> str:
+    """A name as the reader reads it: plain, or in backticks."""
+    if _PLAIN.fullmatch(value) and value not in ("as",):
+        return value
+    return "`" + value.replace("`", "``") + "`"
+
+
+@final
+class _Writer:
+    def __init__(self, snapshot: Snapshot) -> None:
+        self.snapshot: Snapshot = snapshot
+        self.missing: list[str] = []
+        self.out: list[str] = []
+        self.enum_types: dict[str, str] = {}  # type as SQL prints it -> .mizzle name
+
+    def render(self) -> str:
+        extra = set(self.snapshot) - {
+            *("version", "dialect", "id", "prev_id", "tables", "enums", "schemas"),
+            *("views", "roles"),
+        }
+        self.missing += [f"{k}" for k in sorted(extra)]
+        for r in self.snapshot.get("roles", {}).values():
+            self.role(r)
+        for e in self.snapshot.get("enums", {}).values():
+            self.enum(e)
+        for t in self.snapshot["tables"].values():
+            self.table(t)
+        for v in self.snapshot.get("views", {}).values():
+            self.view(v)
+        if self.missing:
+            more = f" and {len(self.missing) - 10} more" if len(self.missing) > 10 else ""
+            listed = ", ".join(self.missing[:10]) + more
+            raise SchemaError(f"the .mizzle language cannot write these yet: {listed}")
+        return "\n".join(self.out)
+
+    def ok(self, *names: str) -> bool:
+        bad = [n for n in names if not _safe_text(n)]
+        self.missing += [f"name {n!r}" for n in bad]
+        return not bad
+
+    def role(self, r: RoleSnap) -> None:
+        if not self.ok(r["name"]):
+            return
+        flags = [f"@{f}" for f in ("login", "create_db", "create_role") if r[f]]
+        flags += [] if r["inherit"] else ["@no_inherit"]
+        self.out += [" ".join([f"role {_name(r['name'])}", *flags]), ""]
+
+    def enum(self, e: EnumSnap) -> None:
+        if not self.ok(e["schema"], e["name"], *e["values"]):
+            return
+        printed = type_ident(e["name"])
+        if e["schema"] != "public":
+            printed = f"{type_ident(e['schema'])}.{printed}"
+        name = _key_text(e["schema"], e["name"])
+        self.enum_types[printed] = name
+        values = ", ".join(v if _PLAIN.fullmatch(v) else _text(v) for v in e["values"])
+        self.out += [f"enum {name} {{ {values} }}", ""]
+
+    def type_name(self, sql_type: str) -> str:
+        base = sql_type
+        while base.endswith("[]"):
+            base = base[:-2]
+        array = "[]" if base != sql_type else ""
+        if base in self.enum_types:
+            return self.enum_types[base] + array
+        for pattern, short in _TYPE_NAMES:
+            if m := re.fullmatch(pattern, base):
+                base = m.expand(short)
+                break
+        if re.fullmatch(r"\w+(\(\d+(,\s*\d+)*\))?", base) and base not in self.enum_names():
+            return base + array
+        # Anything else (a domain in a schema, interval day to second): as SQL prints it.
+        if not _safe_text(sql_type):
+            self.missing.append(f"type {sql_type!r}")
+        return "`" + sql_type.replace("`", "``") + "`"
+
+    def enum_names(self) -> set[str]:
+        return set(self.enum_types.values())
+
+    def sql(self, text: str, what: str) -> str:
+        if not _fits(text):
+            self.missing.append(f"{what} {text!r}")
+        return text
+
+    def table(self, t: TableSnap) -> None:
+        if not self.ok(t["schema"], t["name"], *t["columns"]):
+            return
+        name, where = t["name"], f"{t['schema']}.{t['name']}"
+        head = [f"table {_key_text(t['schema'], name)}"]
+        if comment := t.get("comment"):
+            head.append(f"@comment({_text(comment)})") if self.ok(comment) else None
+        if t.get("unlogged"):
+            head.append("@unlogged")
+        if options := t.get("options"):
+            head.append(f"@storage({self.options(options)})")
+        pk = t["primary_key"]
+        single_pk = (
+            pk["columns"][0]
+            if pk and len(pk["columns"]) == 1 and pk["name"] == f"{name}_pkey"
+            else None
         )
-        raise SchemaError(f"the .mizzle language cannot write these yet: {listed}")
-    return "\n".join(out)
+        uniques = {
+            u["columns"][0]: u
+            for u in t["uniques"].values()
+            if len(u["columns"]) == 1 and u["name"] == f"{name}_{u['columns'][0]}_key"
+        }
+        refs: dict[str, str] = {}
+        long_fks: list[ForeignKeySnap] = []
+        for fk in t["foreign_keys"].values():
+            col = fk["columns"][0]
+            target = f"{fk['ref_schema']}.{fk['ref_table']}"
+            if target not in self.snapshot["tables"]:
+                self.missing.append(f"{where}: foreign key {fk['name']!r} to {target} (not pulled)")
+                continue
+            if len(fk["columns"]) == 1 and fk["name"] == f"{name}_{col}_fkey":
+                ref_name = _key_text(fk["ref_schema"], fk["ref_table"])
+                refs[col] = f"-> {ref_name}.{_name(fk['ref_columns'][0])}" + self.fk_options(fk)
+            else:
+                long_fks.append(fk)
+        rows: list[tuple[str, str, str]] = []
+        for c in t["columns"].values():
+            rows.append(self.column(where, t, c, single_pk, uniques, refs))
+        lines = [" ".join(head) + " {"]
+        lines += _aligned(rows)
+        if pk and single_pk is None:
+            line = f"  @@id({_names(pk['columns'])})" + self.named(pk["name"], f"{name}_pkey")
+            lines.append(line + _defer(pk))
+        for u in t["uniques"].values():
+            if u["columns"][0] in uniques and len(u["columns"]) == 1:
+                continue
+            default = f"{name}_{'_'.join(u['columns'])}_key"
+            line = f"  @@unique({_names(u['columns'])})" + self.named(u["name"], default)
+            lines.append(
+                line + (" @nulls_not_distinct" if u.get("nulls_not_distinct") else "") + _defer(u)
+            )
+        for fk in long_fks:
+            target = _key_text(fk["ref_schema"], fk["ref_table"])
+            line = (
+                f"  @@foreign_key({_names(fk['columns'])}) -> {target}({_names(fk['ref_columns'])})"
+            )
+            lines.append(line + self.named(fk["name"], None) + self.fk_options(fk))
+        unnamed = 0
+        for ck in t["checks"].values():
+            default = f"{name}_check" + (str(unnamed) if unnamed else "")
+            named = self.named(ck["name"], default)
+            unnamed += not named
+            expr = self.sql(ck["expression"], f"{where}: check")
+            lines.append(
+                f"  @@check({expr})" + named + (" @not_valid" if ck.get("not_valid") else "")
+            )
+        for i in t["indexes"].values():
+            lines.append(self.index(name, where, i))
+        if r := t.get("rls"):
+            rls_options = [
+                o for o, on in (("force", r["force"]), ("disabled", not r["enabled"])) if on
+            ]
+            lines.append(f"  @@rls({', '.join(rls_options)})" if rls_options else "  @@rls")
+        for p in t.get("policies", {}).values():
+            lines.append(self.policy(where, p))
+        self.out += [*lines, "}", ""]
 
-
-def _table(t: TableSnap, enums: set[str], out: list[str]) -> list[str]:
-    name, where = t["name"], f"{t['schema']}.{t['name']}"
-    missing = [
-        f"{where}: {k}" for k in ("rls", "policies", "comment", "unlogged", "options") if t.get(k)
-    ]
-    missing += [f"{where}: check {c}" for c in t["checks"]]
-    if not name.isidentifier():
-        missing.append(f"table {where} (name)")
-    pk = t["primary_key"]
-    single_pk = (
-        pk["columns"][0]
-        if pk and len(pk["columns"]) == 1 and pk["name"] == f"{name}_pkey" and len(pk) == 2
-        else None
-    )
-    uniques = {
-        u["columns"][0]
-        for u in t["uniques"].values()
-        if len(u["columns"]) == 1 and u["name"] == f"{name}_{u['columns'][0]}_key" and len(u) == 2
-    }
-    refs: dict[str, str] = {}
-    for fk in t["foreign_keys"].values():
-        col = fk["columns"][0]
-        if len(fk["columns"]) > 1 or fk["name"] != f"{name}_{col}_fkey" or len(fk) > 7:
-            missing.append(f"{where}: foreign key {fk['name']}")
-            continue
-        target = _key(fk["ref_schema"], fk["ref_table"])
-        ref = f"-> {target}.{fk['ref_columns'][0]}"
-        for action in ("on_delete", "on_update"):
-            if value := fk[action]:
-                ref += f" @{action}({value.replace(' ', '_')})"
-        refs[col] = ref
-    rows: list[tuple[str, str, str]] = []
-    for c in t["columns"].values():
-        sql_type = _type_name(c["type"], enums)
-        odd = [k for k in ("identity", "generated", "collation", "comment") if k in c]
-        if sql_type is None or odd or not c["name"].isidentifier():
-            missing.append(f"{where}.{c['name']}: {', '.join(odd) or c['type']}")
-            continue
+    def column(
+        self,
+        where: str,
+        t: TableSnap,
+        c: ColumnSnap,
+        single_pk: str | None,
+        uniques: Mapping[str, object],
+        refs: dict[str, str],
+    ) -> tuple[str, str, str]:
+        sql_type = self.type_name(c["type"])
         attrs: list[str] = []
+        identity = c.get("identity")
         if c["name"] == single_pk:
-            attrs.append("@id")
+            pk = t["primary_key"]
+            assert pk is not None
+            attrs.append("@id" + _flags(pk, _DEFER))
         elif not c["not_null"]:
             sql_type += "?"
+        if identity is not None:
+            attrs.append(_identity(c["type"], identity))
+        if generated := c.get("generated"):
+            expr = self.sql(generated["expression"], f"{where}.{c['name']}: generated")
+            attrs.append(f"@generated({expr})")
+            if not generated["stored"]:
+                attrs.append("@virtual")
         if c["name"] in uniques:
-            attrs.append("@unique")
+            u = cast(dict[str, object], uniques[c["name"]])
+            attrs.append("@unique" + _flags(u, ("nulls_not_distinct", *_DEFER)))
         if c["default"] is not None:
-            if not _fits(c["default"]):
-                missing.append(f"{where}.{c['name']}: default {c['default']!r}")
-                continue
-            attrs.append(f"@default({c['default']})")
+            attrs.append(f"@default({self.sql(c['default'], f'{where}.{c["name"]}: default')})")
+        if collation := c.get("collation"):
+            attrs.append(f"@collate({_text(collation)})") if self.ok(collation) else None
+        if comment := c.get("comment"):
+            attrs.append(f"@comment({_text(comment)})") if self.ok(comment) else None
         if c["name"] in refs:
             attrs.append(refs[c["name"]])
-        rows.append((c["name"], sql_type, " ".join(attrs)))
-    lines = [f"table {_key(t['schema'], name)} {{"]
+        return _name(c["name"]), sql_type, " ".join(attrs)
+
+    def fk_options(self, fk: dict[str, object] | object) -> str:
+        fk = cast(dict[str, object], fk)
+        text = ""
+        for action in ("on_delete", "on_update"):
+            if value := fk.get(action):
+                text += f" @{action}({cast(str, value).replace(' ', '_')})"
+        for flag in (*_DEFER, "not_valid"):
+            if fk.get(flag):
+                text += f" @{flag}"
+        return text
+
+    def named(self, name: str, default: str | None) -> str:
+        if name == default:
+            return ""
+        return f" @name({_text(name)})" if self.ok(name) else ""
+
+    def options(self, options: dict[str, str]) -> str:
+        items: list[str] = []
+        for k, v in options.items():
+            if not (_PLAIN.fullmatch(k) and self.ok(v)):
+                self.missing.append(f"option {k}")
+                continue
+            items.append(f"{k}: {v if re.fullmatch(r'-?\d+|true|false', v) else _text(v)}")
+        return ", ".join(items)
+
+    def index(self, table: str, where: str, i: IndexSnap) -> str:
+        if "expression" in i:
+            keys = self.sql(i["expression"], f"{where}: index")
+            default = None
+        else:
+            keys = _names(i["columns"])
+            suffix = "key" if i["unique"] else "idx"
+            default = f"{table}_{'_'.join(i['columns'])}_{suffix}"
+        line = f"  @@index({keys})" + (" @unique" if i["unique"] else "")
+        line += self.named(i["name"], default)
+        opclasses = i.get("opclasses", [])
+        if "method" in i:
+            line += f" @using({i['method']})"
+        if any(opclasses):
+            if len(set(opclasses)) == 1:
+                line += f" @ops({opclasses[0]})"
+            else:
+                line += f" @ops({', '.join(o or 'default' for o in opclasses)})"
+        if options := i.get("options"):
+            line += f" @with({self.options(options)})"
+        if i.get("nulls_not_distinct"):
+            line += " @nulls_not_distinct"
+        if i["where"]:
+            line += f" @where({self.sql(i['where'], f'{where}: index where')})"
+        return line
+
+    def policy(self, where: str, p: PolicySnap) -> str:
+        if not self.ok(p["name"], *p["roles"]):
+            return ""
+        line = f"  @@policy({_name(p['name'])})"
+        if p["command"] != "all":
+            line += f" @for({p['command']})"
+        if p["roles"] != ["public"]:
+            line += f" @to({_names(p['roles'])})"
+        if p["using"] is not None:
+            line += f" @using({self.sql(p['using'], f'{where}: policy')})"
+        if p["with_check"] is not None:
+            line += f" @with_check({self.sql(p['with_check'], f'{where}: policy')})"
+        if not p["permissive"]:
+            line += " @restrictive"
+        return line
+
+    def view(self, v: ViewSnap) -> None:
+        if not self.ok(v["schema"], v["name"], *v["columns"]):
+            return
+        where = f"{v['schema']}.{v['name']}"
+        head = [f"view {_key_text(v['schema'], v['name'])}"]
+        head += [
+            f"@{o}" for o in ("materialized", "security_invoker", "security_barrier") if v.get(o)
+        ]
+        if check_option := v.get("check_option"):
+            head.append(f"@check_option({check_option})")
+        rows = [(_name(n), self.type_name(c["type"]), "") for n, c in v["columns"].items()]
+        lines = [" ".join(head) + " {", *_aligned(rows)]
+        lines += [self.index(v["name"], where, i) for i in v.get("indexes", {}).values()]
+        query = self.sql(v["definition"].strip(), f"{where}: view query")
+        self.out += [
+            *lines,
+            "} as (",
+            *(f"  {q}" if q else "" for q in query.splitlines()),
+            ")",
+            "",
+        ]
+
+
+def _key_text(schema: str, name: str) -> str:
+    return _name(name) if schema == "public" else f"{_name(schema)}.{_name(name)}"
+
+
+def _names(names: Sequence[str]) -> str:
+    return ", ".join(_name(n) for n in names)
+
+
+def _flags(snap: object, names: Sequence[str]) -> str:
+    found = [n for n in names if cast(dict[str, object], snap).get(n)]
+    return f"({', '.join(found)})" if found else ""
+
+
+def _defer(snap: object) -> str:
+    return "".join(f" @{n}" for n in _DEFER if cast(dict[str, object], snap).get(n))
+
+
+def _identity(sql_type: str, identity: object) -> str:
+    i = cast(dict[str, int | bool], identity)
+    options = [] if i["always"] else ["by_default"]
+    increment = int(i["increment"])
+    low, high = sequence_defaults(sql_type, increment)
+    low, high = int(i.get("min_value", low)), int(i.get("max_value", high))
+    if increment != 1:
+        options.append(f"increment: {increment}")
+    if i["start"] != (low if increment > 0 else high):
+        options.append(f"start: {i['start']}")
+    for option in ("min_value", "max_value", "cache"):
+        if option in i:
+            options.append(f"{option}: {i[option]}")
+    if i.get("cycle"):
+        options.append("cycle")
+    return f"@identity({', '.join(options)})" if options else "@identity"
+
+
+def _aligned(rows: list[tuple[str, str, str]]) -> list[str]:
     width = max((len(r[0]) for r in rows), default=0)
     type_width = max((len(r[1]) for r in rows), default=0)
-    lines += [f"  {n:<{width}} {ty:<{type_width}} {a}".rstrip() for n, ty, a in rows]
-    if pk and single_pk is None:
-        lines.append(_directive("id", pk["columns"], pk["name"], f"{name}_pkey"))
-        if len(pk) > 2 or not _safe_text(pk["name"]):
-            missing.append(f"{where}: primary key {pk['name']!r}")
-    for u in t["uniques"].values():
-        if u["columns"][0] in uniques and len(u["columns"]) == 1:
-            continue
-        lines.append(
-            _directive("unique", u["columns"], u["name"], f"{name}_{'_'.join(u['columns'])}_key")
-        )
-        if len(u) > 2 or not _safe_text(u["name"]):
-            missing.append(f"{where}: unique {u['name']!r}")
-    for i in t["indexes"].values():
-        if i.get("options") or i.get("nulls_not_distinct") or any(i.get("opclasses", [])):
-            missing.append(f"{where}: index {i['name']}")
-            continue
-        suffix = "key" if i["unique"] else "idx"
-        keys = i.get("expression") or ", ".join(i["columns"])
-        if not (_fits(keys) and _fits(i["where"] or "x") and _safe_text(i["name"])):
-            missing.append(f"{where}: index {i['name']!r}")
-            continue
-        default = None if "expression" in i else f"{name}_{'_'.join(i['columns'])}_{suffix}"
-        line = f"  @@index({keys})" + (" @unique" if i["unique"] else "")
-        if i["name"] != default:
-            line += f" @name({_text(i['name'])})"
-        if method := i.get("method"):
-            line += f" @using({method})"
-        if i["where"]:
-            line += f" @where({i['where']})"
-        lines.append(line)
-    out += [*lines, "}", ""]
-    return missing
+    return [f"  {n:<{width}} {ty:<{type_width}} {a}".rstrip() for n, ty, a in rows]
 
 
-def _directive(kind: str, columns: list[str], name: str, default: str) -> str:
-    named = f" @name({_text(name)})" if name != default else ""
-    return f"  @@{kind}({', '.join(columns)}){named}"
+def to_mizzle(snapshot: Snapshot) -> str:
+    """A ``.mizzle`` file for a snapshot (``mizzle pull --out app.mizzle``). Raises
+    SchemaError naming what it cannot write."""
+    return _Writer(snapshot).render()

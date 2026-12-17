@@ -3,12 +3,15 @@ import inspect
 from pathlib import Path
 
 import pytest
+from hypothesis import HealthCheck, given, settings
 
 from mizzle import Table
 from mizzle.core.errors import SchemaError
+from mizzle.core.snapshot import Snapshot
 from mizzle.dialects.postgres import PostgresDialect
-from mizzle.kit.dsl import load, to_mizzle, to_python
+from mizzle.kit.dsl import load, to_mizzle, to_python, to_snapshot
 from mizzle.kit.snapshot import build_snapshot
+from tests.integration.test_fuzz_migrations import Spec, sanitize, schemas, snapshot_of
 
 EXAMPLE = Path(__file__).parents[2] / "examples" / "schema-language"
 dialect = PostgresDialect()
@@ -94,12 +97,12 @@ def test_table_directives_and_schema() -> None:
         ("table t {\n  a integer @wat\n}", ":2: unknown attribute @wat"),
         ("table t {\n  a integer(4)\n}", ":2: integer takes no size"),
         ("table t {\n  a integer\n  a text\n}", ":3: column 'a' is defined twice"),
-        ("table t {\n  a integer @on_delete(cascade)\n}", ":2: @on_delete and @on_update need"),
+        ("table t {\n  a integer @on_delete(cascade)\n}", ":2: reference options need a reference"),
         ("table t {\n  a integer -> t.a @on_delete(boom)\n}", ":2: @on_delete(boom): use one of"),
         ("enum e { x }\ntable t {\n  a e @default(y)\n}", ":3: 'y' is not a value of enum 'e'"),
         ("table t {\n  a integer\n  @@index(b)\n}", ":3: @@index: no column 'b' in 't'"),
         ("table t {\n  a integer\n", ":1: table 't' has no closing '}'"),
-        ("tabel t {}", ":1: expected 'table' or 'enum', found 'tabel'"),
+        ("tabel t {}", ":1: expected 'table', 'view', 'enum' or 'role', found 'tabel'"),
         ("table t {\n  a integer extra\n}", ":2: unexpected 'extra'"),
         ("table t {\n  a integer\n  @@index(lower(a))\n}", ":3: @@index on expressions needs"),
         (
@@ -147,13 +150,10 @@ def test_a_snapshot_written_as_mizzle_reads_back_the_same() -> None:
 
 
 def test_to_mizzle_names_what_it_cannot_write() -> None:
-    [t] = load("table t {\n  a integer\n}")
-    snapshot = build_snapshot([t], dialect)
-    snapshot["tables"]["public.t"]["checks"]["t_a_check"] = {
-        "name": "t_a_check",
-        "expression": "a > 0",
-    }
-    with pytest.raises(SchemaError, match=r"cannot write these yet: public.t: check t_a_check"):
+    # A foreign key to a table that was not pulled has nothing to point at.
+    snapshot = to_snapshot("table a {\n  id integer @id\n}\ntable b {\n  a integer -> a.id\n}")
+    del snapshot["tables"]["public.a"]
+    with pytest.raises(SchemaError, match=r"cannot write these yet: public\.b: foreign key"):
         to_mizzle(snapshot)
 
 
@@ -180,5 +180,88 @@ def test_to_mizzle_refuses_a_name_with_a_line_break() -> None:
     snapshot = build_snapshot([t], dialect)
     [u] = snapshot["tables"]["public.t"]["uniques"].values()
     u["name"] = "evil\n}\ntable x {"
-    with pytest.raises(SchemaError, match=r"cannot write these yet: public\.t: unique"):
+    with pytest.raises(SchemaError, match=r"cannot write these yet: name 'evil"):
         to_mizzle(snapshot)
+
+
+def views_of(snapshot: Snapshot) -> dict[str, dict[str, object]]:
+    views = snapshot.get("views", {})
+    return {k: {f: x for f, x in v.items() if f != "columns"} for k, v in views.items()}
+
+
+@settings(
+    max_examples=150,
+    deadline=None,
+    suppress_health_check=[HealthCheck.too_slow, HealthCheck.data_too_large],
+)
+@given(schemas())
+def test_random_schemas_round_trip(spec: Spec) -> None:
+    # Any schema mizzle can hold is written as .mizzle and read back the same: tables,
+    # enums, roles, views and schemas.
+    snapshot = snapshot_of(sanitize(spec))
+    back = to_snapshot(to_mizzle(snapshot))
+    for key in ("tables", "enums", "roles"):
+        assert back.get(key, {}) == snapshot.get(key, {}), key
+    assert sorted(back["schemas"]) == sorted(snapshot["schemas"])
+    assert views_of(back) == views_of(snapshot)
+
+
+def test_every_feature() -> None:
+    text = """
+    role app_user @login @no_inherit
+
+    enum shop.status { open, "on hold", closed }
+
+    table shop.`Odd Name` @comment("a \\"quoted\\" note") @unlogged @storage(fillfactor: 70) {
+      id      integer        @identity(by_default, start: 100, increment: 5, cycle)
+      price   numeric(10, 2)
+      qty     integer
+      total   numeric        @generated(price * qty) @virtual
+      code    text           @collate("C") @comment("SKU") @unique(nulls_not_distinct)
+      status  shop.status    @default(open)
+      `a b`   text?          @id(deferrable)
+      @@check(qty > 0)
+      @@check(price >= 0) @name("price_ok") @not_valid
+      @@index(lower(code)) @name("code_lower") @using(btree) @ops(text_pattern_ops)
+      @@index(price, qty) @with(fillfactor: 90) @nulls_not_distinct @unique
+      @@rls(force)
+      @@policy(own) @for(select) @to(app_user) @using(qty > 0)
+      @@policy("no deletes") @for(delete) @using(false) @restrictive
+    }
+
+    table lines {
+      a    integer @initially_deferred -> shop.`Odd Name`.id @deferrable
+      b    text
+      @@foreign_key(a, b) -> shop.`Odd Name`(id, `a b`) @name("lines_fk") @on_delete(cascade)
+    }
+
+    view busy @materialized {
+      id integer
+      @@index(id) @unique
+    } as (
+      SELECT id FROM shop."Odd Name" WHERE qty > 10
+    )
+    """
+    snapshot = to_snapshot(text)
+    table = snapshot["tables"]["shop.Odd Name"]
+    assert table.get("comment") == 'a "quoted" note' and table.get("unlogged")
+    assert table["columns"]["id"].get("identity") is not None
+    assert table["columns"]["total"].get("generated") == {
+        "expression": "price * qty",
+        "stored": False,
+    }
+    assert table["columns"]["code"].get("collation") == "C"
+    assert sorted(table["checks"]) == ["Odd Name_check", "price_ok"]
+    assert table.get("rls") == {"enabled": True, "force": True}
+    assert sorted(table.get("policies", {})) == ["no deletes", "own"]
+    assert snapshot["enums"]["shop.status"]["values"] == ["open", "on hold", "closed"]
+    assert snapshot.get("roles", {})["app_user"]["login"]
+    assert snapshot.get("views", {})["public.busy"]["materialized"]
+    assert snapshot["tables"]["public.lines"]["foreign_keys"]["lines_fk"]["ref_columns"] == [
+        "id",
+        "a b",
+    ]
+    back = to_snapshot(to_mizzle(snapshot))
+    for key in ("tables", "enums", "roles"):
+        assert back.get(key) == snapshot.get(key), key
+    assert views_of(back) == views_of(snapshot)
