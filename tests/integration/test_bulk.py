@@ -115,6 +115,15 @@ async def test_insert_many_on_conflict(db: Database) -> None:
         await db.insert_many(Rows, rows(1), on_conflict=db.insert(Users).on_conflict_do_nothing())  # pyright: ignore[reportArgumentType]
     with pytest.raises(QueryError, match="values"):
         await db.insert_many(Rows, rows(1), on_conflict=skip.values(n=1, label="x"))
+    # B07: a template with from_select() inserted its query's rows, not the given ones.
+    from_query = (
+        db.insert(Rows)
+        .from_select([Rows.n, Rows.label], db.select(Rows.n, Rows.label).from_(Rows).limit(1))
+        .on_conflict_do_nothing()
+    )
+    with pytest.raises(QueryError, match="from_select"):
+        await db.insert_many(Rows, rows(2, start=50_000), on_conflict=from_query)
+    assert await count(db) == 20_001
 
 
 async def test_insert_many_on_conflict_near_the_parameter_limit(db: Database) -> None:

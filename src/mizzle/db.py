@@ -549,6 +549,11 @@ class Session(QueryBuilder):
             raise QueryError(f"on_conflict must be an insert into {table.__name__}")
         if template.rows:
             raise QueryError("on_conflict must not have values(); pass the rows to insert_many()")
+        if template.source is not None:
+            # Its query's rows were inserted instead of the given ones (B07).
+            raise QueryError(
+                "on_conflict must not use from_select(); pass the rows to insert_many()"
+            )
         if self._conn is None:
             return await self._insert_rows(template, table, rows, batch_size, returning)
         # In a transaction, its hidden savepoint holds the statement lock from SAVEPOINT to
