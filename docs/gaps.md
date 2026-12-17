@@ -5,7 +5,7 @@ them, and leaves the rest to SQL you write.
 
 ## Only PostgreSQL, only async
 
-mizzle talks to PostgreSQL 14 to 18 through asyncpg. There is no MySQL or SQLite dialect,
+mizzle talks to PostgreSQL 14 to 19 through asyncpg. There is no MySQL or SQLite dialect,
 and no synchronous API. From synchronous code, run the query in an event loop:
 
 ```python

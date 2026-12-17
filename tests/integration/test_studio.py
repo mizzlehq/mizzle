@@ -1966,6 +1966,8 @@ def test_column_names_are_not_sql_with_backslash_escapes(pg_url: str, client: Te
         f'create table st_inj (id int primary key, "x\\" numeric, "{tail}" numeric); '
         "insert into st_inj values (1, 2, 3)",
     )
+    if int(_query(client, "show server_version_num")[0][0]) >= 190000:
+        pytest.skip("this server has no standard_conforming_strings = off (PostgreSQL 19+)")
     with make_client(_with_query(pg_url, "standard_conforming_strings=off")) as app:
         assert _query(app, "show standard_conforming_strings") == [["off"]]
         text = "a\\'b\\"

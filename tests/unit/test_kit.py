@@ -507,6 +507,8 @@ def test_pulled_role_variables_never_shadow_imported_names() -> None:
         ("integer", "pg_catalog.int4", True),
         ("int4", "public.int4", False),  # K7-7: public.int4 can be a domain
         ("jsonpath", "public.jsonpath", False),  # K9-4: a built-in missing from the list
+        ("oid8", "public.oid8", False),  # new built-ins in PostgreSQL 19
+        ("regdatabase", "public.regdatabase", False),
         ("int4multirange", "public.int4multirange", False),
         ("xid8", "public.xid8", False),
     ],

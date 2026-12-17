@@ -29,6 +29,14 @@ __all__ = ["kit_url", "project"]  # fixtures
 dialect = PostgresDialect()
 
 
+async def scs_off(url: str, database: str) -> None:
+    """standard_conforming_strings = off for the database; PostgreSQL 19 removed it."""
+    try:
+        await execute(url, f'ALTER DATABASE "{database}" SET standard_conforming_strings = off')
+    except asyncpg.FeatureNotSupportedError:
+        pytest.skip("this server has no standard_conforming_strings = off (PostgreSQL 19+)")
+
+
 async def execute(url: str, statement: str) -> None:
     conn = await asyncpg.connect(url)
     try:
@@ -433,7 +441,7 @@ async def test_backslashes_in_string_literals_with_standard_conforming_strings_o
     # K8-3: a default '...' lost its backslashes there, or one before the closing quote
     # escaped it and the migration failed (and so did a pulled baseline's text).
     database = kit_url.rpartition("/")[2]
-    await execute(kit_url, f'ALTER DATABASE "{database}" SET standard_conforming_strings = off')
+    await scs_off(kit_url, database)
     rewrite_schema(project, BACKSLASHES, monkeypatch)
     assert await cli("generate") == 0
     assert await cli("migrate") == 0
@@ -466,7 +474,7 @@ async def test_executed_strings_with_standard_conforming_strings_off(
     # K9-3: a changed generated column's expression is EXECUTEd in a DO block, where
     # '\d+' lost its backslash.
     database = kit_url.rpartition("/")[2]
-    await execute(kit_url, f'ALTER DATABASE "{database}" SET standard_conforming_strings = off')
+    await scs_off(kit_url, database)
     rewrite_schema(project, GENERATED_V1, monkeypatch)
     assert await cli("generate") == 0
     assert await cli("migrate") == 0

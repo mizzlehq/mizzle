@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- PostgreSQL 19 support: the whole test suite passes on it.
 - Faster queries: mizzle has its own connection pool. A single-row query is about 20% faster
   (inserts up to 75%) and close to raw asyncpg with the same pool settings.
 - Fixed: raw `sql()` with `OR` inside chained `.where()` changed extra rows.
