@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Security: mizzle no longer reads JSON with orjson. Its parser can give a value to the
+  wrong key (CVE-2026-111182), and no fixed version exists yet. `mizzle[speed]` now
+  installs nothing extra.
 - PostgreSQL 19 support. CI now tests 15 to 19; 14 still works but is no longer tested.
 - Faster queries: mizzle has its own connection pool. A single-row query is about 20% faster
   (inserts up to 75%) and close to raw asyncpg with the same pool settings.

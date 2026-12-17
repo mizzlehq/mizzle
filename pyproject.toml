@@ -33,9 +33,8 @@ studio = [
 pydantic = [
     "pydantic>=2.7",
 ]
-speed = [
-    "orjson>=3.10",
-]
+# Kept so "mizzle[speed]" still installs. orjson was removed (CVE-2026-111182).
+speed = []
 
 [project.scripts]
 mizzle = "mizzle.kit.cli:main"
