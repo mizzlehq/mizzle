@@ -337,6 +337,40 @@ async def test_a_source_and_its_generated_column_widened_together(kit_url: str) 
     assert diff(current, v2, compare_expressions=False) == []
 
 
+def coded(fillfactor: int) -> Snapshot:
+    from mizzle import unique_index
+
+    @final
+    class Codes(Table, name="codes"):
+        id = serial().primary_key()
+        code = integer().not_null()
+
+        @classmethod
+        @override
+        def config(cls) -> list[Constraint]:
+            return [unique_index("codes_code").on(cls.code).with_(fillfactor=fillfactor)]
+
+    @final
+    class Uses(Table, name="uses"):
+        id = serial().primary_key()
+        code = integer().references(lambda: Codes.code)
+
+    return build_snapshot([Codes, Uses], dialect)
+
+
+async def test_a_unique_index_a_foreign_key_uses_is_replaced(kit_url: str) -> None:
+    # B11: a foreign key can be backed by a standalone unique index. Changing that index
+    # (fillfactor 80 -> 90) drops and creates it, and DROP INDEX failed while the foreign
+    # key used it. The foreign key is dropped first and added back after.
+    v1, v2 = coded(80), coded(90)
+    await migrate(kit_url, empty_snapshot("postgresql"), v1)
+    await execute(kit_url, "INSERT INTO codes (code) VALUES (7)")
+    await execute(kit_url, "INSERT INTO uses (code) VALUES (7)")
+    await migrate(kit_url, v1, v2)
+    current = await live(kit_url, ["public"])
+    assert diff(current, v2, compare_expressions=False) == []
+
+
 def kinds(values: tuple[str, ...]) -> Snapshot:
     kind_enum = cast(type[enum.StrEnum], enum.StrEnum("Kind", {v.upper(): v for v in values}))
 

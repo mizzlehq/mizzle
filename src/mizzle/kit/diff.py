@@ -1015,6 +1015,21 @@ def _recreate_dependent_fks(old_tables: dict[str, TableSnap], new: Snapshot, pla
         if step.kind == "unique":
             cols = table["uniques"][step.name]["columns"]
         dropped.add((step.schema, step.table, frozenset(cols)))
+    # A standalone unique index can back a foreign key too: DROP INDEX fails while one
+    # uses it (B11). Partial and expression indexes cannot.
+    for step in plan.drop_indexes:
+        if not isinstance(step, DropIndex):
+            continue
+        for table in old_tables.values():
+            index = table["indexes"].get(step.name)
+            if (
+                table["schema"] == step.schema
+                and index is not None
+                and index["unique"]
+                and index["where"] is None
+                and "expression" not in index
+            ):
+                dropped.add((table["schema"], table["name"], frozenset(index["columns"])))
     # Columns dropped and added again (made generated...): DROP COLUMN fails while a foreign
     # key references them.
     rebuilt = {(s.schema, s.table, s.name) for s in plan.drop_rebuilt if isinstance(s, DropColumn)}
