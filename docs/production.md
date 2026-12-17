@@ -62,6 +62,6 @@ off. This is not a leak. To cap it, set `MALLOC_ARENA_MAX=2` or use jemalloc.
 
 ## What CI tests
 
-On every change: PostgreSQL 14 to 18, Python 3.12 to 3.14, a real streaming replica,
+On every change: PostgreSQL 15 to 19, Python 3.12 to 3.14, a real streaming replica,
 PgBouncer in transaction and session mode, a TLS-only server with unusual settings, server
 restarts, pgvector, and `examples/shop` under load.
