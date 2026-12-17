@@ -507,9 +507,10 @@ def _diff_table(
         and (
             _rebuilt(old["columns"][c], col)
             or (
+                # Also when its own type changes with the source's (B10): ALTER of the
+                # source fails while the generated column still uses it.
                 (generated := old["columns"][c].get("generated")) is not None
-                and c not in retyped
-                and _mentions(generated["expression"], retyped)
+                and _mentions(generated["expression"], [r for r in retyped if r != c])
             )
         )
     ]:

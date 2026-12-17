@@ -309,6 +309,34 @@ async def test_a_type_change_under_a_generated_column(kit_url: str) -> None:
     assert diff(current, v2, compare_expressions=False) == []
 
 
+def doubled(wide: bool) -> Snapshot:
+    from mizzle.pg import bigint
+
+    kind = bigint if wide else integer
+
+    @final
+    class Nums(Table, name="nums"):
+        id = serial().primary_key()
+        n = kind().not_null()
+        doubled = kind().generated_always_as(sql("n * 2"))
+
+    return build_snapshot([Nums], dialect)
+
+
+async def test_a_source_and_its_generated_column_widened_together(kit_url: str) -> None:
+    # B10: n and its generated doubled = n * 2 both go from integer to bigint. The
+    # generated column was left out of the rebuild (its own type changed), so ALTER of n
+    # failed: PostgreSQL does not change a column a generated column uses.
+    v1, v2 = doubled(False), doubled(True)
+    await migrate(kit_url, empty_snapshot("postgresql"), v1)
+    await execute(kit_url, "INSERT INTO nums (n) VALUES (21)")
+    await migrate(kit_url, v1, v2)
+    row = await fetch_one(kit_url, "SELECT n, doubled FROM nums")
+    assert (row["n"], row["doubled"]) == (21, 42)
+    current = await live(kit_url, ["public"])
+    assert diff(current, v2, compare_expressions=False) == []
+
+
 def kinds(values: tuple[str, ...]) -> Snapshot:
     kind_enum = cast(type[enum.StrEnum], enum.StrEnum("Kind", {v.upper(): v for v in values}))
 
