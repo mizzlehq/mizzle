@@ -275,3 +275,40 @@ async def test_copy_to_raw_sql_does_not_leak_settings(pg_url: str) -> None:
         assert await db.copy_to(query, io.BytesIO()) == 1
         [row] = await db.execute(sql("show application_name"))
         assert row["application_name"] != "copy_leak"
+
+
+async def test_copy_into_runs_python_defaults_once_per_row(
+    db: Database, driver: PostgresDriver
+) -> None:
+    # B08: the first row was prepared once to find the columns and again to send it: a
+    # counter default stored [2, 3] for two rows, not [1, 2]. The INSERT fallback too.
+    import itertools
+
+    counter = itertools.count(1)
+
+    class Counted(Table, name="copy_counted"):
+        id = serial().primary_key()
+        n = integer().not_null().default_fn(lambda: next(counter))
+
+    class CountedRange(Table, name="copy_counted_range"):
+        id = serial().primary_key()
+        n = integer().not_null().default_fn(lambda: next(counter))
+        span = custom("int4range")
+
+    async with driver.acquire() as conn:
+        await conn.execute(
+            "DROP TABLE IF EXISTS copy_counted, copy_counted_range;"
+            " CREATE TABLE copy_counted (id serial PRIMARY KEY, n int NOT NULL);"
+            " CREATE TABLE copy_counted_range (id serial PRIMARY KEY, n int NOT NULL,"
+            " span int4range)",
+            [],
+        )
+    try:
+        assert await db.copy_into(Counted, [{}, {}]) == 2
+        assert await db.select(Counted.n).from_(Counted).order_by(Counted.n) == [(1,), (2,)]
+        assert await db.copy_into(CountedRange, [{}, {}]) == 2  # the INSERT fallback
+        got = await db.select(CountedRange.n).from_(CountedRange).order_by(CountedRange.n)
+        assert got == [(3,), (4,)]
+    finally:
+        async with driver.acquire() as conn:
+            await conn.execute("DROP TABLE copy_counted, copy_counted_range", [])

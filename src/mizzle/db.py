@@ -449,18 +449,18 @@ class Session(QueryBuilder):
         first = next(it, None)
         if first is None:
             return 0
-        if columns is not None:
-            attrs = _copy_attrs(table, columns)
-        else:
-            attrs = tuple(prepare_row(table, as_mapping(first, table)))
-        if not attrs:
-            raise QueryError("copy_into() needs at least one column")
         info = table.__table__
         if any(_text_only(info.columns[a]) for a in info.columns):
             return await self.insert_many(table, itertools.chain((first,), it))
+        # The first row is prepared once: its Python defaults ran twice when it was
+        # prepared again to be sent (B08).
+        prepared = prepare_row(table, as_mapping(first, table))
+        attrs = _copy_attrs(table, columns) if columns is not None else tuple(prepared)
+        if not attrs:
+            raise QueryError("copy_into() needs at least one column")
         names = [info.columns[a].db_name(self._casing) for a in attrs]
         compiled = CompiledQuery(f"COPY {info.name} ({', '.join(names)}) FROM STDIN", (), ())
-        records = _copy_records(table, itertools.chain((first,), it), attrs)
+        records = _copy_records(table, first, prepared, it, attrs)
         with self._logged(compiled):
             try:
                 async with self._connection() as conn:
@@ -1124,13 +1124,19 @@ def _copy_attrs(table: type[Table], columns: Sequence[ColumnBase]) -> tuple[str,
 
 
 def _copy_records(
-    table: type[Table], rows: Iterable[RowLike], attrs: tuple[str, ...]
+    table: type[Table],
+    first: RowLike,
+    first_values: Mapping[str, object],
+    rest: Iterable[RowLike],
+    attrs: tuple[str, ...],
 ) -> Iterator[tuple[object, ...]]:
-    """Check and encode each row while COPY sends them (rows are never all in memory)."""
+    """Check and encode each row while COPY sends them (rows are never all in memory).
+    ``first_values`` is the first row already prepared."""
     columns = table.__table__.columns
-    for number, row in enumerate(rows):
+    for number, row in enumerate(itertools.chain((first,), rest)):
         given = as_mapping(row, table)
-        values = prepare_row(table, given)  # unknown columns, types, NOT NULL, defaults
+        # Unknown columns, types, NOT NULL, defaults.
+        values = first_values if number == 0 else prepare_row(table, given)
         if missing := [a for a in attrs if a not in values]:
             raise QueryError(
                 f"copy_into() row {number} has no value for {', '.join(missing)}; "
