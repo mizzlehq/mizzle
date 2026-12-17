@@ -4,6 +4,17 @@
 
 - Faster queries: mizzle has its own connection pool. A single-row query is about 20% faster
   (inserts up to 75%) and close to raw asyncpg with the same pool settings.
+- Fixed: raw `sql()` with `OR` inside chained `.where()` changed extra rows.
+- Fixed: migrations could cut enum values to a shorter `varchar` without `--allow-data-loss`.
+- Fixed: two constraints with the same generated name kept only one; now an error.
+- Fixed: Studio rounded big numbers in array cells.
+- Fixed: a failed squash adoption deleted migration history.
+- Fixed: `copy_to()` with raw SQL could leak session settings to the next query.
+- Fixed: `copy_into()` ran Python defaults twice for the first row.
+- Fixed: `insert_many()` ignored rows with a `from_select()` conflict template; now an error.
+- Fixed: `insert_many()` with `sql()` values could exceed the parameter limit.
+- Fixed: migrations that widen a column with its generated column, change a unique index a
+  foreign key uses, or change a collation under a view.
 
 ## 0.3.3
 
