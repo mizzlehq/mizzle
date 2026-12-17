@@ -147,10 +147,11 @@ async def measure(
 # Floors per scenario, as a fraction of asyncpg's ops/sec. Measured on a developer machine
 # at 1.06x (insert), 0.88x (get), 1.03x (update) and 0.57x (select many); each floor is about
 # 85% of that, which leaves room for CI noise but not for asyncpg's pool again (0.70-0.78x
-# for the single-row scenarios) or an extra round trip per statement (0.38-0.55x).
+# for the single-row scenarios) or an extra round trip per statement (0.38-0.55x). Insert
+# measured 0.90x on a CI runner, so its floor is 0.80x.
 # --min-ratio overrides every floor.
 FLOORS = {
-    "insert 1 row": 0.90,
+    "insert 1 row": 0.80,
     "get by primary key": 0.76,
     "update by primary key": 0.85,
     "select many rows": 0.47,
