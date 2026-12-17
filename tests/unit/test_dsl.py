@@ -155,3 +155,30 @@ def test_to_mizzle_names_what_it_cannot_write() -> None:
     }
     with pytest.raises(SchemaError, match=r"cannot write these yet: public.t: check t_a_check"):
         to_mizzle(snapshot)
+
+
+@pytest.mark.parametrize(
+    "default",
+    [
+        '"a\\" ) @unique //',  # SQL: the name a\ then ")"; the .mizzle reader: one string
+        "'line one\nline two'",  # a string over two lines
+        "1 ) @check(x",
+    ],
+)
+def test_to_mizzle_refuses_sql_that_would_not_read_back(default: str) -> None:
+    # A default or index from a pulled database is written as raw SQL. If the .mizzle
+    # reader would split it differently, the text could add attributes of its own.
+    [t] = load("table t {\n  a integer\n}")
+    snapshot = build_snapshot([t], dialect)
+    snapshot["tables"]["public.t"]["columns"]["a"]["default"] = default
+    with pytest.raises(SchemaError, match=r"cannot write these yet: public\.t\.a: default"):
+        to_mizzle(snapshot)
+
+
+def test_to_mizzle_refuses_a_name_with_a_line_break() -> None:
+    [t] = load("table t {\n  a integer\n  b integer\n  @@unique(a, b)\n}")
+    snapshot = build_snapshot([t], dialect)
+    [u] = snapshot["tables"]["public.t"]["uniques"].values()
+    u["name"] = "evil\n}\ntable x {"
+    with pytest.raises(SchemaError, match=r"cannot write these yet: public\.t: unique"):
+        to_mizzle(snapshot)

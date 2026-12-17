@@ -512,6 +512,23 @@ def _type_name(sql_type: str, enums: set[str]) -> str | None:
     return base + array if re.fullmatch(r"\w+(\(\d+(,\s*\d+)?\))?", base) else None
 
 
+def _fits(sql_text: str) -> bool:
+    """Whether SQL from the database reads back exactly from @attr(...). The .mizzle reader
+    splits text unlike PostgreSQL ("a\\" is a whole name there, a string may span lines), so
+    a crafted default or index in a pulled database could end early and add attributes."""
+    try:
+        parser = _Parser(f"({sql_text})", "")
+        parser.expect("(")
+        return parser.raw() == sql_text == sql_text.strip() and parser.peek().kind == "eof"
+    except SchemaError:
+        return False
+
+
+def _safe_text(value: str) -> bool:
+    """Whether _text(value) reads back as value: one line, printable."""
+    return value.isprintable()
+
+
 def _text(value: str) -> str:
     return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
@@ -532,6 +549,9 @@ def to_mizzle(snapshot: Snapshot) -> str:
             missing.append(f"enum {e['schema']}.{e['name']}")
             continue
         enums.add(e["name"])
+        if not all(_safe_text(v) for v in e["values"]):
+            missing.append(f"enum {e['name']} (a value with a line break)")
+            continue
         values = ", ".join(v if v.isidentifier() else _text(v) for v in e["values"])
         out += [f"enum {e['name']} {{ {values} }}", ""]
     for t in snapshot["tables"].values():
@@ -590,6 +610,9 @@ def _table(t: TableSnap, enums: set[str], out: list[str]) -> list[str]:
         if c["name"] in uniques:
             attrs.append("@unique")
         if c["default"] is not None:
+            if not _fits(c["default"]):
+                missing.append(f"{where}.{c['name']}: default {c['default']!r}")
+                continue
             attrs.append(f"@default({c['default']})")
         if c["name"] in refs:
             attrs.append(refs[c["name"]])
@@ -600,22 +623,25 @@ def _table(t: TableSnap, enums: set[str], out: list[str]) -> list[str]:
     lines += [f"  {n:<{width}} {ty:<{type_width}} {a}".rstrip() for n, ty, a in rows]
     if pk and single_pk is None:
         lines.append(_directive("id", pk["columns"], pk["name"], f"{name}_pkey"))
-        if len(pk) > 2:
-            missing.append(f"{where}: primary key options")
+        if len(pk) > 2 or not _safe_text(pk["name"]):
+            missing.append(f"{where}: primary key {pk['name']!r}")
     for u in t["uniques"].values():
         if u["columns"][0] in uniques and len(u["columns"]) == 1:
             continue
         lines.append(
             _directive("unique", u["columns"], u["name"], f"{name}_{'_'.join(u['columns'])}_key")
         )
-        if len(u) > 2:
-            missing.append(f"{where}: unique options")
+        if len(u) > 2 or not _safe_text(u["name"]):
+            missing.append(f"{where}: unique {u['name']!r}")
     for i in t["indexes"].values():
         if i.get("options") or i.get("nulls_not_distinct") or any(i.get("opclasses", [])):
             missing.append(f"{where}: index {i['name']}")
             continue
         suffix = "key" if i["unique"] else "idx"
         keys = i.get("expression") or ", ".join(i["columns"])
+        if not (_fits(keys) and _fits(i["where"] or "x") and _safe_text(i["name"])):
+            missing.append(f"{where}: index {i['name']!r}")
+            continue
         default = None if "expression" in i else f"{name}_{'_'.join(i['columns'])}_{suffix}"
         line = f"  @@index({keys})" + (" @unique" if i["unique"] else "")
         if i["name"] != default:
