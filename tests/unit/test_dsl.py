@@ -7,7 +7,7 @@ import pytest
 from mizzle import Table
 from mizzle.core.errors import SchemaError
 from mizzle.dialects.postgres import PostgresDialect
-from mizzle.kit.dsl import load, to_python
+from mizzle.kit.dsl import load, to_mizzle, to_python
 from mizzle.kit.snapshot import build_snapshot
 
 EXAMPLE = Path(__file__).parents[2] / "examples" / "schema-language"
@@ -101,10 +101,57 @@ def test_table_directives_and_schema() -> None:
         ("table t {\n  a integer\n", ":1: table 't' has no closing '}'"),
         ("tabel t {}", ":1: expected 'table' or 'enum', found 'tabel'"),
         ("table t {\n  a integer extra\n}", ":2: unexpected 'extra'"),
-        ("table t {\n  config integer\n}", ":2: 'config' cannot be a column name here"),
+        ("table t {\n  a integer\n  @@index(lower(a))\n}", ":3: @@index on expressions needs"),
+        (
+            "table t {\n  a integer\n  @@id(a) @using(gin)\n}",
+            ":3: unknown attribute @using on @@id",
+        ),
     ],
 )
 def test_errors_name_the_line(source: str, message: str) -> None:
     with pytest.raises(SchemaError) as error:
         load(source, "x.mizzle")
     assert f"x.mizzle{message}" in str(error.value)
+
+
+def test_a_snapshot_written_as_mizzle_reads_back_the_same() -> None:
+    # pull --out app.mizzle: every table, index and name survives the round trip.
+    text = """
+    enum mood { happy, "very sad" }
+
+    table users {
+      id     serial @id
+      email  text   @unique
+      config jsonb? @default('{}')
+      mood   mood   @default('happy'::mood)
+      tags   text[] @default(ARRAY[]::text[])
+      @@index(lower(email)) @unique @name("users_email_lower")
+      @@index(tags) @using(gin)
+      @@index(id) @where(id > 10) @name("big_ids")
+    }
+
+    table app.posts {
+      a    integer
+      b    integer
+      user integer? -> users.id @on_delete(set_null)
+      @@id(a, b) @name("posts_key")
+      @@unique(a, user)
+      @@index(a, b DESC) @name("posts_a_b")
+    }
+    """
+    before = build_snapshot(load(text), dialect)
+    after = build_snapshot(load(to_mizzle(before)), dialect)
+    assert after["tables"] == before["tables"]
+    assert after["enums"] == before["enums"]
+    assert "config_ = " in to_python(text)  # config is a Table method: the attribute gets _
+
+
+def test_to_mizzle_names_what_it_cannot_write() -> None:
+    [t] = load("table t {\n  a integer\n}")
+    snapshot = build_snapshot([t], dialect)
+    snapshot["tables"]["public.t"]["checks"]["t_a_check"] = {
+        "name": "t_a_check",
+        "expression": "a > 0",
+    }
+    with pytest.raises(SchemaError, match=r"cannot write these yet: public.t: check t_a_check"):
+        to_mizzle(snapshot)

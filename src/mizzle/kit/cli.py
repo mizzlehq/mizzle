@@ -690,7 +690,13 @@ def cmd_pull(config: Config, args: Args) -> int:
         migration = directory.write(args.name or "pull", [], snapshot, header)
         print(f"Recorded {migration.path} ({len(steps)} changes, already in the database)")
     out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(render_schema_module(snapshot), encoding="utf-8")
+    if out.suffix == ".mizzle":
+        from mizzle.kit.dsl import to_mizzle
+
+        text = to_mizzle(snapshot)
+    else:
+        text = render_schema_module(snapshot)
+    out.write_text(text, encoding="utf-8")
     print(f"Wrote {out} ({len(snapshot['tables'])} tables)")
     if not directory.migrations():
         # (K7) The baseline creates what was pulled: migrate only records it on a
@@ -1089,7 +1095,7 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--out",
         help="file to write (default: your schema module if it does not exist yet, "
-        "otherwise pulled_schema.py next to it)",
+        "otherwise pulled_schema.py next to it); a .mizzle file gets the schema language",
     )
     p.add_argument("--force", action="store_true", help="overwrite the output file")
     p.add_argument(
