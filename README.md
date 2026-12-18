@@ -116,32 +116,32 @@ latency each way (2.2 ms round trip, like a database on another server):
 
 | | mizzle | Tortoise | SQLAlchemy ORM | SQLAlchemy Core | Piccolo | Django |
 |---|---:|---:|---:|---:|---:|---:|
-| insert 1 row | **3,060** | 1,565 | 922 | 907 | 1,552 | 423 |
-| bulk insert 1000 rows | 328 | 180 | 224 | **456** | 75 | 115 |
-| get by primary key | **3,074** | 1,558 | 937 | 955 | 1,563 | 412 |
-| select 1000 rows | **1,726** | 297 | 263 | 677\* | 415 | 233 |
-| update by primary key | **3,041** | 1,563 | 916 | 911 | 1,570 | 424 |
-| 100 users with their posts | **1,327** | 384 | 238 | 540 | 373 | 106 |
+| insert 1 row | **3,064** | 1,574 | 913 | 919 | 1,559 | 423 |
+| bulk insert 1000 rows | 301 | 159 | 251 | **428** | 77 | 110 |
+| get by primary key | **2,965** | 1,557 | 943 | 938 | 1,565 | 412 |
+| select 1000 rows | **1,397** | 346 | 251 | 689\* | 324 | 233 |
+| update by primary key | **3,019** | 1,557 | 929 | 907 | 1,570 | 425 |
+| 100 users with their posts | **1,300** | 381 | 235 | 541 | 373 | 104 |
 
-**One client, database on the same machine** (0.05 ms round trip, 4 connections):
+**One client, database on the same machine** (0.04 ms round trip, 4 connections):
 
 | | mizzle | Tortoise | SQLAlchemy ORM | SQLAlchemy Core | Piccolo | Django |
 |---|---:|---:|---:|---:|---:|---:|
-| insert 1 row | **12,859** | 6,586 | 2,356 | 2,849 | 4,924 | 4,680 |
-| bulk insert 1000 rows | **214** | 125 | 165 | 207 | 62 | 140 |
-| get by primary key | **10,178** | 4,900 | 2,733 | 3,177 | 4,733 | 3,555 |
-| select 1000 rows | **1,072** | 319 | 311 | 837\* | 382 | 377 |
-| update by primary key | **9,278** | 4,301 | 2,127 | 2,771 | 5,168 | 3,972 |
-| 100 users with their posts | **650** | 320 | 219 | 453 | 302 | 212 |
+| insert 1 row | **13,127** | 5,955 | 2,145 | 2,677 | 5,270 | 4,652 |
+| bulk insert 1000 rows | **201** | 111 | 157 | 186 | 64 | 134 |
+| get by primary key | **12,148** | 4,314 | 2,561 | 3,063 | 4,857 | 3,505 |
+| select 1000 rows | **1,176** | 316 | 285 | 844\* | 367 | 370 |
+| update by primary key | **11,312** | 4,591 | 2,036 | 2,771 | 5,014 | 3,986 |
+| 100 users with their posts | **734** | 332 | 217 | 460 | 309 | 204 |
 
 \* SQLAlchemy Core returns plain tuples; the ORMs build full row objects.
 
 mizzle loads nested rows in one statement, so it pays one round trip where the others pay
 two (over the network that beats even hand-written asyncpg doing two queries). Against raw
-asyncpg, the driver under mizzle, it reaches 97–99% over the network (bulk insert: 54%) and
-71–93% on single rows on the same machine. Python 3.14, mizzle 0.2.4, Tortoise 1.1.9,
-SQLAlchemy 2.1.6, Piccolo 1.39.0, Django 6.1.3 (its async ORM runs queries in one thread, on
-psycopg). The script's docstring explains each library's setup and the latency proxy. Run
+asyncpg, the driver under mizzle, it reaches 93–97% on single rows over the network (1000
+rows: 79%, bulk insert: 35%) and 88–94% on the same machine. Python 3.14, mizzle 0.4.0,
+Tortoise 1.1.9, SQLAlchemy 2.1.10, Piccolo 1.40.0, Django 6.1.4 (its async ORM runs queries
+in one thread, on psycopg). The script's docstring explains each library's setup and the latency proxy. Run
 it yourself:
 
 ```bash
