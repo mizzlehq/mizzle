@@ -1295,3 +1295,100 @@ def to_mizzle(snapshot: Snapshot) -> str:
     """A ``.mizzle`` file for a snapshot (``mizzle pull --out app.mizzle``). Raises
     SchemaError naming what it cannot write."""
     return _Writer(snapshot).render()
+
+
+# -- formatter ------------------------------------------------------------------------
+
+
+def format_mizzle(text: str, path: str = "schema.mizzle") -> str:
+    """The file with one layout: two-space indents, one space between the parts of a line,
+    the columns of a table lined up, at most one blank line in a row. Text inside ( ) is
+    SQL and stays as written. A file that does not load is an error; the result is checked
+    to describe the same schema."""
+    before = to_snapshot(text, path)
+    out: list[tuple[str, bool]] = []  # (line, kept as written)
+    group: list[tuple[int, str, list[str]]] = []  # a run of column lines: (index, indent, parts)
+    braces, parens, block = 0, 0, ""
+
+    def flush() -> None:
+        widths = [max(len(parts[k]) for _, _, parts in group) for k in (0, 1)] if group else []
+        for i, indent, parts in group:
+            padded = [
+                w.ljust(widths[k]) if k < 2 and k + 1 < len(parts) else w
+                for k, w in enumerate(parts)
+            ]
+            out[i] = (indent + " ".join(padded), False)
+        group.clear()
+
+    for raw in text.split("\n"):
+        if parens > 0:  # inside ( ): SQL, as written
+            flush()
+            out.append((raw, True))
+            parens += _paren_change(raw)
+            continue
+        parts: list[str] = []  # the line's words; text inside ( ) stays in one word
+        depth, first, gap = braces, "", True
+        for m in _TOKEN.finditer(raw):
+            kind, tok = cast(str, m.lastgroup), m.group()
+            if kind == "comment":
+                tok = tok.rstrip()
+            if kind == "ws" and parens == 0:
+                gap = True
+                continue
+            if not first:
+                first = tok if kind in ("op", "name") else f"<{kind}>"
+                depth -= first == "}"
+            if gap:
+                parts.append(tok)
+            else:
+                parts[-1] += tok
+            gap = False
+            if kind == "op" and tok in "(){}":
+                if tok in "()":
+                    parens += 1 if tok == "(" else -1
+                elif parens == 0:
+                    braces += 1 if tok == "{" else -1
+        if not parts:
+            flush()
+            out.append(("", False))
+            continue
+        if depth == 0 and first in ("table", "view", "enum", "role"):
+            block = first
+        indent = "  " * max(depth, 0)
+        out.append((indent + " ".join(parts), False))
+        if (
+            depth == 1
+            and block in ("table", "view")
+            and first not in ("@", "@@", "}", "<comment>")
+            and len(parts) >= 2
+            and parens == 0
+        ):
+            group.append((len(out) - 1, indent, parts))
+        else:
+            flush()
+    flush()
+    lines: list[str] = []
+    for i, (line, kept) in enumerate(out):
+        nxt = next((n.lstrip() for n, _ in out[i + 1 :] if n), "")
+        if (
+            not kept
+            and line == ""
+            and (not lines or lines[-1] == "" or lines[-1].endswith("{") or nxt.startswith("}"))
+        ):
+            continue
+        lines.append(line)
+    while lines and lines[-1] == "":
+        lines.pop()
+    formatted = "\n".join(lines) + "\n"
+    after = to_snapshot(formatted, path)
+    if {**after, "id": ""} != {**before, "id": ""}:  # pragma: no cover - a formatter bug
+        raise SchemaError(f"{path}: formatting would change the schema; please report this")
+    return formatted
+
+
+def _paren_change(line: str) -> int:
+    change = 0
+    for m in _TOKEN.finditer(line):
+        if m.lastgroup == "op" and m.group() in "()":
+            change += 1 if m.group() == "(" else -1
+    return change

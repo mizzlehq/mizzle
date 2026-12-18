@@ -77,6 +77,7 @@ class Args(Protocol):
     to: str | None
     out: str | None
     file: str  # schema
+    files: list[str]  # format
     port: int
     host: str
     read_only: bool
@@ -987,6 +988,32 @@ def cmd_schema(args: Args) -> int:
     return 0
 
 
+def cmd_format(args: Args) -> int:
+    from mizzle.kit.dsl import format_mizzle
+
+    if args.files == ["-"]:  # stdin to stdout, for editors
+        sys.stdout.write(format_mizzle(sys.stdin.read(), "stdin.mizzle"))
+        return 0
+    changed: list[str] = []
+    for name in args.files:
+        path = Path(name)
+        text = path.read_text(encoding="utf-8")
+        formatted = format_mizzle(text, name)
+        if formatted != text:
+            changed.append(name)
+            if not args.check:
+                path.write_text(formatted, encoding="utf-8")
+    for name in changed:
+        print(f"{'Would format' if args.check else 'Formatted'} {name}")
+    return 1 if args.check and changed else 0
+
+
+def cmd_lsp(_args: Args) -> int:
+    from mizzle.kit.lsp import serve
+
+    return serve(sys.stdin.buffer, sys.stdout.buffer)
+
+
 def cmd_init(args: Args) -> int:
     root = Path.cwd()
     for line in init_project(
@@ -1137,6 +1164,14 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--out", help="where to write it (default: the same name, .py)")
     p.set_defaults(func=cmd_schema)
 
+    p = sub.add_parser("format", help="format .mizzle files")
+    p.add_argument("files", nargs="+", help="the .mizzle files; - reads stdin, writes stdout")
+    p.add_argument("--check", action="store_true", help="change nothing; exit 1 if one would")
+    p.set_defaults(func=cmd_format)
+
+    p = sub.add_parser("lsp", help="run the .mizzle language server (an editor starts it)")
+    p.set_defaults(func=cmd_lsp)
+
     p = sub.add_parser("studio", help="browse and edit data in the browser")
     p.add_argument("--port", type=int, default=4983)
     p.add_argument("--host", default="127.0.0.1", help="interface to bind (default: 127.0.0.1)")
@@ -1172,6 +1207,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             return cmd_init(args)
         if args.command == "schema":  # needs no config either
             return cmd_schema(args)
+        if args.command == "format":
+            return cmd_format(args)
+        if args.command == "lsp":
+            return cmd_lsp(args)
         config = load_config(args.config)
         return args.func(config, args)
     except (MizzleError, OSError) as exc:  # OSError: missing --config, unwritable --out (K10)

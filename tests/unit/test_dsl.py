@@ -1,15 +1,17 @@
 import importlib.util
 import inspect
+import io
 from pathlib import Path
 
 import pytest
 from hypothesis import HealthCheck, given, settings
+from hypothesis import strategies as st
 
 from mizzle import Table
 from mizzle.core.errors import SchemaError
 from mizzle.core.snapshot import Snapshot
 from mizzle.dialects.postgres import PostgresDialect
-from mizzle.kit.dsl import load, to_mizzle, to_python, to_snapshot
+from mizzle.kit.dsl import format_mizzle, load, to_mizzle, to_python, to_snapshot
 from mizzle.kit.snapshot import build_snapshot
 from tests.integration.test_fuzz_migrations import Spec, sanitize, schemas, snapshot_of
 
@@ -350,3 +352,124 @@ def test_an_index_cannot_share_a_unique_constraint_name() -> None:
     # 'relation "t_a_key" already exists'.
     with pytest.raises(SchemaError, match="t_a_key"):
         to_snapshot("table t {\n  a text @unique\n  @@index(a) @unique\n}")
+
+
+# -- formatter ------------------------------------------------------------------------
+
+MESSY = """
+
+
+// accounts
+enum   role{admin,member}
+table users   @comment("people") {
+      id serial @id
+   email     varchar(255)   @unique    // sign-in name
+  comment text?
+
+
+
+        role role @default(member)
+  @@index( email )   @name("by_email")
+}
+view active_users {
+id integer
+} as (
+  select id
+    from users   -- two spaces stay
+
+  where role = 'admin'
+)
+"""
+
+MESSY_FORMATTED = """// accounts
+enum role{admin,member}
+table users @comment("people") {
+  id      serial       @id
+  email   varchar(255) @unique // sign-in name
+  comment text?
+
+  role role @default(member)
+  @@index( email ) @name("by_email")
+}
+view active_users {
+  id integer
+} as (
+  select id
+    from users   -- two spaces stay
+
+  where role = 'admin'
+)
+"""
+
+
+def test_format_lays_out_a_file() -> None:
+    # Indents, spaces between parts, lined-up columns, blank lines. Text in ( ) is SQL
+    # and stays as written; so does a column named like a keyword.
+    assert format_mizzle(MESSY) == MESSY_FORMATTED
+    assert format_mizzle(MESSY_FORMATTED) == MESSY_FORMATTED
+
+
+def test_format_refuses_a_file_that_does_not_load() -> None:
+    with pytest.raises(SchemaError, match=r"x\.mizzle:2: "):
+        format_mizzle("table t {\n  a integer @nope\n}", "x.mizzle")
+
+
+def test_the_examples_are_formatted() -> None:
+    for path in ("examples/schema-language/app.mizzle",):
+        text = Path(path).read_text()
+        assert format_mizzle(text) == text, path
+
+
+@settings(
+    max_examples=100,
+    deadline=None,
+    suppress_health_check=[HealthCheck.too_slow, HealthCheck.data_too_large],
+)
+@given(schemas())
+def test_a_pulled_file_is_already_formatted(spec: Spec) -> None:
+    text = to_mizzle(snapshot_of(sanitize(spec)))
+    assert format_mizzle(text) == text
+
+
+@settings(max_examples=200, deadline=None)
+@given(st.data())
+def test_spaces_and_blank_lines_do_not_change_the_result(data: st.DataObject) -> None:
+    # Random spaces, tabs and blank lines between the parts of each line, outside ( ).
+    lines: list[str] = []
+    sql = False
+    for line in MESSY_FORMATTED.split("\n"):
+        sql = sql or line.endswith("as (")
+        if sql or "(" in line:
+            lines.append(line)
+            continue
+        spaces = st.sampled_from([" ", "  ", "\t", " \t "])
+        gaps = data.draw(st.lists(spaces, min_size=8, max_size=8))
+        code, slashes, comment = line.partition("//")  # a comment's text is the user's
+        words = [*code.split(), *([slashes + comment] if slashes else [])]
+        lines.append(gaps[0] + "".join(w + gaps[(i + 1) % 8] for i, w in enumerate(words)))
+        if line.endswith("{"):  # blank lines the formatter removes
+            lines.extend([""] * data.draw(st.integers(0, 2)))
+    assert format_mizzle("\n".join(lines)) == MESSY_FORMATTED
+
+
+def test_the_format_command(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from mizzle.kit.cli import main
+
+    messy, tidy = tmp_path / "a.mizzle", tmp_path / "b.mizzle"
+    messy.write_text(MESSY)
+    tidy.write_text(MESSY_FORMATTED)
+    assert main(["format", "--check", str(messy), str(tidy)]) == 1
+    assert capsys.readouterr().out == f"Would format {messy}\n"
+    assert messy.read_text() == MESSY
+    assert main(["format", str(messy), str(tidy)]) == 0
+    assert messy.read_text() == MESSY_FORMATTED
+    assert main(["format", "--check", str(messy)]) == 0
+    monkeypatch.setattr("sys.stdin", io.StringIO(MESSY))
+    capsys.readouterr()
+    assert main(["format", "-"]) == 0
+    assert capsys.readouterr().out == MESSY_FORMATTED
+    messy.write_text("table t {\n  a integer @nope\n}\n")
+    assert main(["format", str(messy)]) == 1
+    assert f"{messy}:2: unknown attribute @nope" in capsys.readouterr().err
