@@ -332,12 +332,12 @@ export function DataGrid({ table, readOnly }: { table: TableInfo; readOnly: bool
       </div>
 
       {error && (
-        <div role="alert" className="border-b bg-destructive/10 px-4 py-2 text-destructive text-sm">
+        <div role="alert" className="bg-destructive/10 text-destructive border-b px-4 py-2 text-sm">
           {error}
         </div>
       )}
       {!readOnly && table.primary_key === null && (
-        <div className="border-b bg-muted px-4 py-2 text-muted-foreground text-xs">
+        <div className="bg-muted text-muted-foreground border-b px-4 py-2 text-xs">
           This table has no primary key, so rows cannot be edited or deleted here. Use the SQL
           console.
         </div>
@@ -345,7 +345,7 @@ export function DataGrid({ table, readOnly }: { table: TableInfo; readOnly: bool
 
       <div className="min-h-0 flex-1 overflow-auto">
         <Table className="font-mono text-xs">
-          <TableHeader className="sticky top-0 z-10 bg-background">
+          <TableHeader className="bg-background sticky top-0 z-10">
             <TableRow>
               {editable && (
                 <TableHead className="w-8">
@@ -364,11 +364,11 @@ export function DataGrid({ table, readOnly }: { table: TableInfo; readOnly: bool
                     type="button"
                     onClick={() => sortBy(c.name)}
                     disabled={table.unsortable?.includes(c.name)}
-                    className="inline-flex items-center gap-1 font-medium font-sans disabled:cursor-default"
+                    className="inline-flex items-center gap-1 font-sans font-medium disabled:cursor-default"
                     title={c.type}
                   >
                     {c.name}
-                    <span className="font-normal text-muted-foreground">{c.type}</span>
+                    <span className="text-muted-foreground font-normal">{c.type}</span>
                     {order?.column === c.name &&
                       (order.dir === "asc" ? (
                         <ArrowUpIcon className="size-3" />
@@ -451,7 +451,7 @@ export function DataGrid({ table, readOnly }: { table: TableInfo; readOnly: bool
               <TableRow>
                 <TableCell
                   colSpan={columns.length + (editable ? 1 : 0)}
-                  className="py-10 text-center font-sans text-muted-foreground"
+                  className="text-muted-foreground py-10 text-center font-sans"
                 >
                   No rows.
                 </TableCell>
@@ -461,7 +461,7 @@ export function DataGrid({ table, readOnly }: { table: TableInfo; readOnly: bool
         </Table>
       </div>
 
-      <div className="flex items-center gap-2 border-t px-4 py-2 text-muted-foreground text-sm">
+      <div className="text-muted-foreground flex items-center gap-2 border-t px-4 py-2 text-sm">
         {editable && <span>Double-click a cell to edit it.</span>}
         <span className="ml-auto">
           {total === 0 ? "0 rows" : `${offset + 1}–${offset + rows.length} of ${total}`}

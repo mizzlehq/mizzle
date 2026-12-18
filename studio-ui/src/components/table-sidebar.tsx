@@ -53,9 +53,9 @@ export function TableSidebar({
   }, [tables, search])
 
   return (
-    <aside className="flex w-64 shrink-0 flex-col border-r bg-sidebar text-sidebar-foreground">
+    <aside className="bg-sidebar text-sidebar-foreground flex w-64 shrink-0 flex-col border-r">
       <div className="flex items-center gap-2 px-4 py-3">
-        <DatabaseIcon className="size-4 text-muted-foreground" />
+        <DatabaseIcon className="text-muted-foreground size-4" />
         <span className="font-heading font-semibold">mizzle studio</span>
         {readOnly && (
           <Badge variant="secondary" className="ml-auto">
@@ -65,7 +65,7 @@ export function TableSidebar({
       </div>
       <div className="flex gap-1 px-3 pb-2">
         <div className="relative flex-1">
-          <SearchIcon className="pointer-events-none absolute top-1/2 left-2 size-3.5 -translate-y-1/2 text-muted-foreground" />
+          <SearchIcon className="text-muted-foreground pointer-events-none absolute top-1/2 left-2 size-3.5 -translate-y-1/2" />
           <Input
             value={search}
             onChange={(e) => setSearch(e.target.value)}
@@ -82,7 +82,7 @@ export function TableSidebar({
         <nav className="px-2 pb-2">
           {groups.map(([schema, items]) => (
             <div key={schema} className="mb-2">
-              <div className="px-2 py-1 font-medium text-muted-foreground text-xs uppercase tracking-wide">
+              <div className="text-muted-foreground px-2 py-1 text-xs font-medium tracking-wide uppercase">
                 {schema}
               </div>
               {items.map((table) => {
@@ -95,11 +95,11 @@ export function TableSidebar({
                     onClick={() => onSelect(key)}
                     aria-current={active ? "page" : undefined}
                     className={cn(
-                      "flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-sm hover:bg-sidebar-accent",
-                      active && "bg-sidebar-accent font-medium text-sidebar-accent-foreground"
+                      "hover:bg-sidebar-accent flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-sm",
+                      active && "bg-sidebar-accent text-sidebar-accent-foreground font-medium"
                     )}
                   >
-                    <TableIcon className="size-3.5 shrink-0 text-muted-foreground" />
+                    <TableIcon className="text-muted-foreground size-3.5 shrink-0" />
                     <span className="truncate">{table.name}</span>
                   </button>
                 )
@@ -107,7 +107,7 @@ export function TableSidebar({
             </div>
           ))}
           {groups.length === 0 && (
-            <p className="px-2 py-4 text-muted-foreground text-sm">No tables found.</p>
+            <p className="text-muted-foreground px-2 py-4 text-sm">No tables found.</p>
           )}
         </nav>
       </ScrollArea>

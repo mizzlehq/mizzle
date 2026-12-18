@@ -36,16 +36,7 @@ export type TableInfo = {
 export type Meta = { read_only: boolean; dialect: string }
 export type Row = Record<string, unknown>
 export type FilterOp =
-  | "eq"
-  | "ne"
-  | "lt"
-  | "lte"
-  | "gt"
-  | "gte"
-  | "like"
-  | "ilike"
-  | "is_null"
-  | "is_not_null"
+  "eq" | "ne" | "lt" | "lte" | "gt" | "gte" | "like" | "ilike" | "is_null" | "is_not_null"
 export type Filter = { column: string; op: FilterOp; value?: string }
 export type SqlResult = {
   columns: string[]

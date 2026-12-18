@@ -50,16 +50,16 @@ export function RelationshipDiagram() {
     }
   }, [nodes])
 
-  if (error) return <p className="p-4 text-destructive text-sm">{error}</p>
+  if (error) return <p className="text-destructive p-4 text-sm">{error}</p>
   if (nodes.length === 0) {
-    return <p className="p-4 text-muted-foreground text-sm">No tables in this database yet.</p>
+    return <p className="text-muted-foreground p-4 text-sm">No tables in this database yet.</p>
   }
 
   return (
     <div className="min-h-0 flex-1 overflow-auto p-6">
       <div className="relative" style={{ width: layout.width, height: layout.height }}>
         <svg
-          className="pointer-events-none absolute inset-0 text-muted-foreground"
+          className="text-muted-foreground pointer-events-none absolute inset-0"
           width={layout.width}
           height={layout.height}
         >
@@ -121,10 +121,10 @@ export function RelationshipDiagram() {
           return (
             <div
               key={nodeKey(node.schema, node.name)}
-              className="absolute overflow-hidden rounded-lg border bg-card shadow-sm"
+              className="bg-card absolute overflow-hidden rounded-lg border shadow-sm"
               style={{ left: pos.x, top: pos.y, width: CARD_W, height: pos.h }}
             >
-              <div className="truncate border-b px-3 py-2 font-medium text-sm">
+              <div className="truncate border-b px-3 py-2 text-sm font-medium">
                 <span className="text-muted-foreground">{node.schema}.</span>
                 {node.name}
               </div>

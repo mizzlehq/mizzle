@@ -46,10 +46,10 @@ export function App() {
 
   if (error && !meta) {
     return (
-      <div className="flex h-svh items-center justify-center bg-background p-6 text-foreground">
+      <div className="bg-background text-foreground flex h-svh items-center justify-center p-6">
         <div className="max-w-md space-y-2 text-center">
-          <DatabaseIcon className="mx-auto size-8 text-muted-foreground" />
-          <h1 className="font-heading font-semibold text-lg">mizzle studio</h1>
+          <DatabaseIcon className="text-muted-foreground mx-auto size-8" />
+          <h1 className="font-heading text-lg font-semibold">mizzle studio</h1>
           <p className="text-muted-foreground text-sm">{error}</p>
         </div>
       </div>
@@ -57,7 +57,7 @@ export function App() {
   }
 
   return (
-    <div className="flex h-svh bg-background text-foreground">
+    <div className="bg-background text-foreground flex h-svh">
       <TableSidebar
         tables={tables}
         selected={selected}
@@ -111,7 +111,7 @@ export function App() {
             </TabsContent>
           </Tabs>
         ) : (
-          <div className="flex flex-1 items-center justify-center text-muted-foreground text-sm">
+          <div className="text-muted-foreground flex flex-1 items-center justify-center text-sm">
             No tables in this database yet. Run `mizzle push` or `mizzle migrate`.
           </div>
         )}

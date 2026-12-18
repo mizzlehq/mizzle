@@ -46,14 +46,14 @@ function summarize(sql: string): string {
 function ResultTable({ result }: { result: SqlStatementResult }) {
   if (result.columns.length === 0) {
     return (
-      <p className="px-4 py-2 text-muted-foreground text-sm">
+      <p className="text-muted-foreground px-4 py-2 text-sm">
         Done. The statement returned no rows.
       </p>
     )
   }
   return (
     <Table className="font-mono text-xs">
-      <TableHeader className="sticky top-0 bg-background">
+      <TableHeader className="bg-background sticky top-0">
         <TableRow>
           {result.columns.map((c) => (
             <TableHead key={c} className="font-sans">
@@ -176,7 +176,7 @@ export function SqlConsole({ readOnly, onRan }: { readOnly: boolean; onRan: () =
             aria-label="SQL"
             className="min-h-32 font-mono text-sm"
           />
-          <div className="flex flex-wrap items-center gap-2 text-muted-foreground text-sm">
+          <div className="text-muted-foreground flex flex-wrap items-center gap-2 text-sm">
             <Button onClick={run} disabled={running}>
               <PlayIcon />
               {running ? "Running…" : "Run"}
@@ -216,7 +216,7 @@ export function SqlConsole({ readOnly, onRan }: { readOnly: boolean; onRan: () =
         {error && (
           <div
             role="alert"
-            className="border-b bg-destructive/10 px-4 py-2 text-destructive text-sm"
+            className="bg-destructive/10 text-destructive border-b px-4 py-2 text-sm"
           >
             {error}
           </div>
@@ -224,7 +224,7 @@ export function SqlConsole({ readOnly, onRan }: { readOnly: boolean; onRan: () =
         <div className="min-h-0 flex-1 divide-y overflow-auto">
           {results.map((result, i) => (
             <section key={i}>
-              <div className="sticky top-0 z-10 border-b bg-muted px-4 py-1.5 font-mono text-muted-foreground text-xs">
+              <div className="bg-muted text-muted-foreground sticky top-0 z-10 border-b px-4 py-1.5 font-mono text-xs">
                 {results.length > 1 ? `${i + 1}. ` : ""}
                 {summarize(result.statement)}
               </div>
@@ -232,7 +232,7 @@ export function SqlConsole({ readOnly, onRan }: { readOnly: boolean; onRan: () =
             </section>
           ))}
           {results.length === 0 && !error && (
-            <p className="p-4 text-muted-foreground text-sm">
+            <p className="text-muted-foreground p-4 text-sm">
               Run a query to see results. Several statements run in order.
             </p>
           )}
@@ -242,7 +242,7 @@ export function SqlConsole({ readOnly, onRan }: { readOnly: boolean; onRan: () =
       {panel && (
         <aside className="flex w-72 min-w-0 shrink-0 flex-col border-l">
           <header className="flex items-center justify-between border-b px-3 py-2">
-            <h2 className="font-medium text-sm">{panel === "history" ? "History" : "Saved"}</h2>
+            <h2 className="text-sm font-medium">{panel === "history" ? "History" : "Saved"}</h2>
             {panel === "history" && history.length > 0 && (
               <Button
                 size="xs"
@@ -266,7 +266,7 @@ export function SqlConsole({ readOnly, onRan }: { readOnly: boolean; onRan: () =
                     type="button"
                     key={i}
                     onClick={() => setText(entry.sql)}
-                    className="block w-full truncate rounded px-2 py-1.5 text-left font-mono text-xs hover:bg-muted"
+                    className="hover:bg-muted block w-full truncate rounded px-2 py-1.5 text-left font-mono text-xs"
                     title={entry.sql}
                   >
                     {!entry.ok && <span className="text-destructive">● </span>}
@@ -274,7 +274,7 @@ export function SqlConsole({ readOnly, onRan }: { readOnly: boolean; onRan: () =
                   </button>
                 ))}
             {panel === "history" && history.length === 0 && (
-              <p className="p-2 text-muted-foreground text-xs">No queries run yet.</p>
+              <p className="text-muted-foreground p-2 text-xs">No queries run yet.</p>
             )}
             {panel === "saved" &&
               saved.map((query) => (
@@ -282,7 +282,7 @@ export function SqlConsole({ readOnly, onRan }: { readOnly: boolean; onRan: () =
                   <button
                     type="button"
                     onClick={() => setText(query.sql)}
-                    className="min-w-0 flex-1 truncate rounded px-2 py-1.5 text-left text-xs hover:bg-muted"
+                    className="hover:bg-muted min-w-0 flex-1 truncate rounded px-2 py-1.5 text-left text-xs"
                     title={query.sql}
                   >
                     {query.name}
@@ -300,7 +300,7 @@ export function SqlConsole({ readOnly, onRan }: { readOnly: boolean; onRan: () =
                 </div>
               ))}
             {panel === "saved" && saved.length === 0 && (
-              <p className="p-2 text-muted-foreground text-xs">
+              <p className="text-muted-foreground p-2 text-xs">
                 {readOnly ? "No saved queries." : "No saved queries. Name one with Save."}
               </p>
             )}

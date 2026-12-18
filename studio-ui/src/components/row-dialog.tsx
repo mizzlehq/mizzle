@@ -61,7 +61,7 @@ export function RowDialog({ table, open, onOpenChange, onCreated }: Props) {
               <label key={column.name} className="grid gap-1 text-sm">
                 <span className="flex items-baseline gap-2">
                   <span className="font-medium">{column.name}</span>
-                  <span className="font-mono text-muted-foreground text-xs">{column.type}</span>
+                  <span className="text-muted-foreground font-mono text-xs">{column.type}</span>
                   {column.not_null &&
                     column.default === null &&
                     !column.type.endsWith("serial") && (

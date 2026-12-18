@@ -217,11 +217,11 @@ export function DdlDialog({ kind, schema, table, column, open, onOpenChange, onA
           {statements ? (
             statements.map((statement) => (
               <div key={statement.sql} className="rounded-md border p-2">
-                <div className="mb-1 flex items-center gap-2 text-muted-foreground text-xs">
+                <div className="text-muted-foreground mb-1 flex items-center gap-2 text-xs">
                   <span>{statement.description}</span>
                   {statement.data_loss && <Badge variant="destructive">loses data</Badge>}
                 </div>
-                <pre className="overflow-x-auto whitespace-pre-wrap font-mono text-xs">
+                <pre className="overflow-x-auto font-mono text-xs whitespace-pre-wrap">
                   {statement.sql}
                 </pre>
               </div>
@@ -240,7 +240,7 @@ export function DdlDialog({ kind, schema, table, column, open, onOpenChange, onA
               {columns.map((c, i) => (
                 <div key={i} className="rounded-md border p-3">
                   <div className="mb-2 flex items-center justify-between">
-                    <span className="font-medium text-sm">Column {i + 1}</span>
+                    <span className="text-sm font-medium">Column {i + 1}</span>
                     {columns.length > 1 && (
                       <Button
                         variant="ghost"

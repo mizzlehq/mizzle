@@ -1,5 +1,5 @@
 {
-  "$schema": "https://biomejs.dev/schemas/2.5.15/schema.json",
+  "$schema": "https://biomejs.dev/schemas/2.6.11/schema.json",
   "vcs": { "enabled": true, "clientKind": "git", "useIgnoreFile": true },
   "files": {
     "includes": ["**", "!node_modules", "!dist"]
@@ -21,26 +21,32 @@
   "css": {
     "parser": { "tailwindDirectives": true }
   },
-  "assist": { "enabled": true, "actions": { "source": { "organizeImports": "on" } } },
+  "assist": {
+    "enabled": true,
+    "actions": { "source": { "organizeImports": "on" } }
+  },
   "linter": {
     "enabled": true,
     "rules": {
       "preset": "recommended",
       "a11y": {
         // <label> wraps the shadcn <Input> (a styled <input>) in row-dialog.tsx.
-        "noLabelWithoutControl": { "level": "error", "options": { "inputComponents": ["Input"] } }
+        "noLabelWithoutControl": {
+          "level": "error",
+          "options": { "inputComponents": ["Input"] }
+        }
       },
       "suspicious": {
         // Query results and table pages have no row identity; lists are replaced wholesale.
         "noArrayIndexKey": "off"
       },
       "nursery": {
-        "useSortedClasses": {
+        "useTailwindSortedClasses": {
           "level": "error",
-          "fix": "safe",
-          "options": { "functions": ["cn", "cva"] }
+          "fix": "safe"
         }
       }
     }
-  }
+  },
+  "tailwind": { "mergeFunctions": ["cn"], "variantFunctions": ["cva"] }
 }

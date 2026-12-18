@@ -77,7 +77,7 @@ export function StructureView({
     <div className="space-y-6 p-4">
       <section>
         <div className="mb-2 flex items-center justify-between">
-          <h2 className="font-medium text-sm">Columns</h2>
+          <h2 className="text-sm font-medium">Columns</h2>
           {!readOnly && (
             <div className="flex gap-2">
               <Button variant="outline" size="sm" onClick={() => setDialog({ kind: "add_column" })}>
@@ -127,7 +127,7 @@ export function StructureView({
                     </TableCell>
                     <TableCell className="font-mono text-xs">{c.type}</TableCell>
                     <TableCell>{c.not_null ? "no" : "yes"}</TableCell>
-                    <TableCell className="font-mono text-muted-foreground text-xs">
+                    <TableCell className="text-muted-foreground font-mono text-xs">
                       {c.default ?? "—"}
                     </TableCell>
                     {!readOnly && (
@@ -160,7 +160,7 @@ export function StructureView({
         </div>
       </section>
       <section>
-        <h2 className="mb-2 font-medium text-sm">Constraints and indexes</h2>
+        <h2 className="mb-2 text-sm font-medium">Constraints and indexes</h2>
         {constraints.length === 0 ? (
           <p className="text-muted-foreground text-sm">None.</p>
         ) : (
