@@ -30,30 +30,50 @@ url_env = "DATABASE_URL"
 ## Describe tables
 
 A table is a class. Columns come from `mizzle.pg`. Relations (`one`, `many`) are for
-relational queries; they add no columns.
+relational queries; they add no columns. You can also write the schema in a `.mizzle` file
+([Schema language](guide/schema-language.md)): `mizzle schema db/schema.mizzle` writes the
+Python module from it, relations included.
 
-```python
-from typing import final
+=== "Python"
 
-from mizzle import Table, many, one, sql
-from mizzle.pg import integer, serial, text, timestamp, varchar
+    ```python
+    from typing import final
 
-
-@final
-class Users(Table, name="users"):
-    id = serial().primary_key()
-    email = varchar(255).not_null().unique()
-    created_at = timestamp(tz=True).not_null().default(sql("now()"))
-    posts = many(lambda: Posts)
+    from mizzle import Table, many, one, sql
+    from mizzle.pg import integer, serial, text, timestamp, varchar
 
 
-@final
-class Posts(Table, name="posts"):
-    id = serial().primary_key()
-    author_id = integer().not_null().references(lambda: Users.id, on_delete="cascade")
-    body = text().not_null()
-    author = one(lambda: Users, fields=lambda: [Posts.author_id], references=lambda: [Users.id])
-```
+    @final
+    class Users(Table, name="users"):
+        id = serial().primary_key()
+        email = varchar(255).not_null().unique()
+        created_at = timestamp(tz=True).not_null().default(sql("now()"))
+        posts = many(lambda: Posts)
+
+
+    @final
+    class Posts(Table, name="posts"):
+        id = serial().primary_key()
+        author_id = integer().not_null().references(lambda: Users.id, on_delete="cascade")
+        body = text().not_null()
+        author = one(lambda: Users, fields=lambda: [Posts.author_id], references=lambda: [Users.id])
+    ```
+
+=== ".mizzle"
+
+    ```
+    table users {
+      id         serial       @id
+      email      varchar(255) @unique
+      created_at timestamptz  @default(now())
+    }
+
+    table posts {
+      id        serial  @id
+      author_id integer -> users.id @on_delete(cascade)
+      body      text
+    }
+    ```
 
 ## Create the tables
 

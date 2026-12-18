@@ -17,6 +17,17 @@ class Users(Table, name="users"):
     bio = text()
 ```
 
+The same table in the [schema language](schema-language.md), which `mizzle schema` turns
+into this class:
+
+```
+table users {
+  id    serial       @id
+  email varchar(255) @unique
+  bio   text?
+}
+```
+
 - `name=` is the table name. Without it, mizzle uses the class name in snake_case.
 - Mark tables `@final`: a table cannot inherit from another table.
 - `Users.email` is the column (use it in queries). `user.email` on a row is the value: a

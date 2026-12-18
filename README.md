@@ -34,7 +34,10 @@ SQL statement, typed all the way down.
 
 **mizzle CLI** generates SQL migrations from your schema, applies them safely (even with
 many app servers starting at once), pushes changes straight to a dev database, and pulls an
-existing database into Python code.
+existing database into Python code or a `.mizzle` file.
+
+**The `.mizzle` schema language** is a shorter way to write the same schema. `mizzle schema`
+turns it into the Python module, so queries stay typed.
 
 **mizzle studio** opens your database in the browser to browse, filter and edit data.
 
@@ -65,7 +68,19 @@ async with await Database.connect("postgresql://...", schema=[Users]) as db:
     users = await db.select().from_(Users).where(eq(Users.id, ann.id))  # list[Users]
 ```
 
+Or write the same table in a `.mizzle` file, and let `mizzle schema` write the Python:
+
+```
+table users {
+  id         serial       @id
+  email      varchar(255) @unique
+  bio        text?                      // ? = may be NULL
+  created_at timestamptz  @default(now())
+}
+```
+
 ```bash
+mizzle schema db/schema.mizzle   # writes db/schema.py
 mizzle generate    # write a migration from your schema
 mizzle migrate     # apply it
 mizzle studio      # browse the data
@@ -141,7 +156,8 @@ BENCH_CLIENTS=50 BENCH_POOL=8 uv run ...  # the concurrent run
 Joins, subqueries, CTEs, window functions, `UNION`, `CASE` and typed SQL functions;
 identity, generated and auto-updated columns; pgvector and full-text search; views, row-level
 security, policies and roles in migrations (custom migrations for the rest); streaming and batched inserts;
-read replicas, timeouts and retries. See the
+read replicas, timeouts and retries; and the [`.mizzle` schema
+language](https://mizzle.readthedocs.io/en/latest/guide/schema-language/). See the
 [changelog](https://github.com/mizzlehq/mizzle/blob/main/CHANGELOG.md) for examples.
 
 ## Learn more
