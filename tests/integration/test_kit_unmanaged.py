@@ -478,7 +478,7 @@ async def test_executed_strings_with_standard_conforming_strings_off(
     rewrite_schema(project, GENERATED_V1, monkeypatch)
     assert await cli("generate") == 0
     assert await cli("migrate") == 0
-    v2 = GENERATED_V1.replace('sql("lower(a)")', r"""sql("regexp_replace(a, '\d+', 'Y')")""")
+    v2 = GENERATED_V1.replace('sql("lower(a)")', r"""sql("regexp_replace(a, '\\d+', 'Y')")""")
     rewrite_schema(project, v2, monkeypatch)
     assert await cli("generate") == 0
     assert await cli("migrate") == 0
