@@ -63,7 +63,8 @@ export function jsonArrayToPg(text: string): string | null {
         const token = /^(?:-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?|true|false|null)/.exec(text.slice(i))
         if (token === null) throw new SyntaxError("not a JSON value")
         i += token[0].length
-        return token[0] === "null" ? "NULL" : pgQuote(token[0])
+        if (token[0] === "null") return "NULL"
+        return pgQuote(/\d/.test(token[0]) ? wholeNumber(token[0]) : token[0])
       }
     }
   }
@@ -74,6 +75,25 @@ export function jsonArrayToPg(text: string): string | null {
   } catch {
     return null
   }
+}
+
+/**
+ * A number whose exact value is whole ("2.0", "1e3") as plain digits ("2", "1000"), so an
+ * integer array takes it; any other number as typed, every digit kept (B04).
+ */
+function wholeNumber(token: string): string {
+  const m = /^(-?)(\d+)(?:\.(\d+))?(?:[eE]([+-]?\d+))?$/.exec(token)
+  if (m === null || (m[3] === undefined && m[4] === undefined)) return token
+  const fraction = m[3] ?? ""
+  let digits = (m[2] + fraction).replace(/^0+(?=\d)/, "")
+  let exponent = Number(m[4] ?? "0") - fraction.length
+  while (exponent < 0 && digits.length > 1 && digits.endsWith("0")) {
+    digits = digits.slice(0, -1)
+    exponent++
+  }
+  if (digits === "0") return "0"
+  if (exponent < 0 || exponent > 100) return token
+  return m[1] + digits + "0".repeat(exponent)
 }
 
 /** Convert what the user typed into the text form the server casts to the column type. */

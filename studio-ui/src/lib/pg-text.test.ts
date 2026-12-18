@@ -29,3 +29,8 @@ test("not JSON: the text goes to the server as typed", () => {
   assert.equal(jsonArrayToPg('["open]'), null)
   assert.equal(toDbText(column("text"), "[1]"), "[1]")
 })
+
+test("a whole number typed as 2.0 or 1e3 goes to an integer array as digits", () => {
+  assert.equal(toDbText(column("int[]"), "[1e3, 2.0, -5E+1, 0.0]"), '{"1000","2","-50","0"}')
+  assert.equal(toDbText(column("numeric[]"), "[2.50, 1.5e1, 1e-2]"), '{"2.50","15","1e-2"}')
+})
