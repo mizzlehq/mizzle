@@ -1900,3 +1900,25 @@ async def test_enum_values_renamed_removed_and_reordered(
     assert await rows() == [("finished", ["draft", "finished"]), ("draft", None)]
     await no_drift()
     await conn.close()
+
+
+async def test_pull_update_records_nothing_when_the_mizzle_file_cannot_be_written(
+    project: Path, kit_url: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The migration was recorded before the .mizzle text was made. When that failed, the
+    # file stayed old, and the next pull said "Up to date with the database." for good.
+    assert await cli("generate") == 0
+    assert await cli("migrate") == 0
+    follower = project / "follower"
+    follower.mkdir()
+    (follower / "mizzle.toml").write_text('schema = "follower_schema"\nout = "migrations"\n')
+    monkeypatch.chdir(follower)
+    assert await cli("pull", "--update", "--out", "app.mizzle") == 0
+    assert len(list(follower.glob("migrations/0*"))) == 1
+    conn = await asyncpg.connect(kit_url)
+    try:  # a comment the .mizzle language cannot write: it has a line break
+        await conn.execute("COMMENT ON TABLE users IS e'two\\nlines'")
+    finally:
+        await conn.close()
+    assert await cli("pull", "--update", "--out", "app.mizzle") == 1
+    assert len(list(follower.glob("migrations/0*"))) == 1

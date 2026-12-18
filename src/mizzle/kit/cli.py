@@ -677,6 +677,14 @@ def cmd_pull(config: Config, args: Args) -> int:
             return live, previous
 
     snapshot, previous = asyncio.run(_with_driver(config, run))
+    # The file's text first: a .mizzle file that cannot be written must not leave a recorded
+    # migration behind (the next pull --update would then see nothing to do).
+    if out.suffix == ".mizzle":
+        from mizzle.kit.dsl import to_mizzle
+
+        text = to_mizzle(snapshot)
+    else:
+        text = render_schema_module(snapshot)
     if update:
         steps = diff(previous, snapshot, no_renames, compare_expressions=False, normalized=True)
         if not steps:
@@ -690,12 +698,6 @@ def cmd_pull(config: Config, args: Args) -> int:
         migration = directory.write(args.name or "pull", [], snapshot, header)
         print(f"Recorded {migration.path} ({len(steps)} changes, already in the database)")
     out.parent.mkdir(parents=True, exist_ok=True)
-    if out.suffix == ".mizzle":
-        from mizzle.kit.dsl import to_mizzle
-
-        text = to_mizzle(snapshot)
-    else:
-        text = render_schema_module(snapshot)
     out.write_text(text, encoding="utf-8")
     print(f"Wrote {out} ({len(snapshot['tables'])} tables)")
     if not directory.migrations():
