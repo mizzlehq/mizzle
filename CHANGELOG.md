@@ -1,12 +1,13 @@
 # Changelog
 
-## Unreleased
+## 0.4.0
 
 - New: the `.mizzle` schema language, a short way to write a schema. `mizzle schema app.mizzle`
   writes the Python module from it, and `mizzle pull --out app.mizzle` writes one from a
   database. It covers everything a Python schema can hold.
 - New: `mizzle format` lays out `.mizzle` files, and `mizzle lsp` gives editors errors as you
   type and formatting. Extensions for VS Code and Zed use it.
+- Docs: a FastAPI guide.
 - Fixed: a column default of an empty array (`ARRAY[]::text[]`) lost its type, and the table
   could not be created.
 - Security: mizzle no longer reads JSON with orjson. Its parser can give a value to the
