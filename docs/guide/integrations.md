@@ -85,6 +85,12 @@ except pydantic.ValidationError:
     pass  # owner_id is not in include=: extra fields are rejected
 ```
 
+In FastAPI, return rows through a response model (`response_model=`, or the route's
+return type), as [examples/social](https://github.com/mizzlehq/mizzle/tree/main/examples/social)
+does. Without one, FastAPI encodes a row's attributes itself: it sends every column,
+secrets included, and fails with a 500 error on a `bit` or `varbit` value
+(`asyncpg.BitString`).
+
 `values(model)` and `set(model)` use only the fields the client sent
 (`model_fields_set`), so the others keep their database defaults or current values. Each
 value is the dumped one: serializers run, and a nested model keeps its defaults. (`as_user` is defined [below](#supabase).)

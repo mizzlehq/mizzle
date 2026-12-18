@@ -52,13 +52,22 @@ _NUMERIC = re.compile(r"numeric\((\d+)(?:,\s*(\d+))?\)")
 _VECTOR = re.compile(r"(?:vector|halfvec)\((\d+)\)")
 
 
-def _nan_only(value: Decimal) -> Decimal:
-    if not value.is_nan():
-        raise ValueError("expected NaN")
-    return value
+_ANY_DECIMAL = pydantic.TypeAdapter(Annotated[Decimal, pydantic.Field(allow_inf_nan=True)])
 
 
-_NAN = Annotated[Decimal, pydantic.Field(allow_inf_nan=True), pydantic.AfterValidator(_nan_only)]
+def _or_nan(value: object, handler: pydantic.ValidatorFunctionWrapHandler) -> object:
+    """NaN fits any numeric (Q4-13). A wrap, not a union with a NaN type: a union reported
+    a second, internal error ("expected NaN") for every value that did not fit."""
+    try:
+        return cast(object, handler(value))
+    except pydantic.ValidationError as exc:
+        try:
+            nan = _ANY_DECIMAL.validate_python(value)
+        except pydantic.ValidationError:
+            raise exc from None
+        if nan.is_nan():
+            return nan
+        raise
 
 
 def column_type(column: ColumnBase) -> object:
@@ -81,8 +90,12 @@ def column_type(column: ColumnBase) -> object:
         return Annotated[str, pydantic.Field(max_length=int(m.group(1)))]
     if base is Decimal and (m := _NUMERIC.fullmatch(column.sql_type)):
         digits, places = int(m.group(1)), int(m.group(2) or 0)
-        fits = Annotated[Decimal, pydantic.Field(max_digits=digits, decimal_places=places)]
-        return fits | _NAN  # NaN fits any numeric; Infinity only an unbounded one (Q4-13)
+        # NaN fits any numeric; Infinity only an unbounded one (Q4-13)
+        return Annotated[
+            Decimal,
+            pydantic.Field(max_digits=digits, decimal_places=places),
+            pydantic.WrapValidator(_or_nan),
+        ]
     if base is Decimal:
         return Annotated[Decimal, pydantic.Field(allow_inf_nan=True)]  # NaN, Infinity (Q4-13)
     if base is float:
@@ -107,11 +120,16 @@ def _json_form(value: object) -> object:
             return cast(object, to_jsonable_python(value))
 
 
-# The JSON type each special value dumps to, which its field parses back (Q14, Q4-13).
-_JSON_FORMS: dict[type, type] = {
-    BitString: str,
-    Point: list,
-    Line: list,
+def _numbers(count: int) -> dict[str, object]:
+    return {"type": "array", "items": {"type": "number"}, "minItems": count, "maxItems": count}
+
+
+# The JSON type each special value dumps to, which its field parses back (Q14, Q4-13),
+# and its JSON schema, so OpenAPI shows the real shape instead of "any value".
+_JSON_FORMS: dict[type, tuple[type, dict[str, object]]] = {
+    BitString: (str, {"type": "string", "pattern": "^[01]*$"}),
+    Point: (list, _numbers(2)),  # [x, y]
+    Line: (list, _numbers(3)),  # [A, B, C] of Ax + By + C = 0
 }
 
 
@@ -122,7 +140,7 @@ def _pydantic_type(kind: type, parse: Callable[[object], object] | None) -> obje
     try:
         pydantic.TypeAdapter(kind)
     except pydantic.PydanticSchemaGenerationError:
-        form = _JSON_FORMS.get(kind) if parse is not None else None
+        form, schema = _JSON_FORMS.get(kind, (None, None)) if parse is not None else (None, None)
 
         def check(value: object) -> object:
             if isinstance(value, kind):
@@ -135,7 +153,11 @@ def _pydantic_type(kind: type, parse: Callable[[object], object] | None) -> obje
             raise ValueError(f"expected {kind.__module__}.{kind.__qualname__}")
 
         dump = pydantic.PlainSerializer(_json_form, when_used="json")
-        return Annotated[object, pydantic.PlainValidator(check), dump]
+        if schema is None:
+            return Annotated[object, pydantic.PlainValidator(check), dump]
+        return Annotated[
+            object, pydantic.PlainValidator(check), dump, pydantic.WithJsonSchema(schema)
+        ]
     return kind
 
 

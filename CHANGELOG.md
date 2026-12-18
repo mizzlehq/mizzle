@@ -14,6 +14,10 @@
 - Faster queries: mizzle has its own connection pool. A single-row query is about 20% faster
   (inserts up to 75%) and close to raw asyncpg with the same pool settings.
 - Fixed: raw `sql()` with `OR` inside chained `.where()` changed extra rows.
+- Fixed: a `numeric(p, s)` model field gave two errors for a value that did not fit, one of
+  them an internal "expected NaN". It now gives one.
+- Fixed: OpenAPI showed `bit`, `varbit`, `point` and `line` fields as any value. They now show
+  their JSON form: a string of 0s and 1s, `[x, y]` and `[A, B, C]`.
 - Fixed: migrations could cut enum values to a shorter `varchar` without `--allow-data-loss`.
 - Fixed: two constraints with the same generated name kept only one; now an error.
 - Fixed: Studio rounded big numbers in array cells.

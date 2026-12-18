@@ -283,3 +283,38 @@ async def test_models_dump_values_but_only_set_fields(qb: QueryBuilder) -> None:
     assert params == ("hello-w", {"theme": "dark", "lang": "en"}, [Range(1, 3)])
     patch = qb.update(Account).set(Body(settings=Settings(theme="x"))).all_rows()
     assert patch.to_sql()[1] == ({"theme": "x", "lang": "en"},)
+
+
+def test_numeric_too_big_is_one_error_and_nan_still_fits() -> None:
+    # The NaN branch of a union added a second error, "expected NaN", to every value
+    # that did not fit; API clients saw it with an internal location.
+    Model = insert_model(Price)
+    [error] = _errors(Model, {"amount": "1234.5"})
+    assert error["loc"] == ("amount",)
+    assert error["type"] == "decimal_whole_digits"
+    assert Model(amount="NaN").model_dump()["amount"].is_nan()
+    assert Model.model_validate_json('{"amount": "NaN"}').model_dump()["amount"].is_nan()
+    assert _errors(Model, {"amount": "Infinity"})  # only an unbounded numeric holds it
+    assert _errors(Model, {"amount": "abc"})[0]["type"] == "decimal_parsing"
+
+
+def test_geometry_and_bit_strings_have_json_schemas() -> None:
+    # They showed as "any value" in OpenAPI; the schema is the JSON form they read back.
+    from mizzle.pg import line, varbit
+
+    class Shapes(Table, name="shapes"):
+        id = serial().primary_key()
+        at = point()
+        edge = line()
+        bits = varbit()
+
+    for mode in ("validation", "serialization"):
+        props = select_model(Shapes).model_json_schema(mode=mode)["properties"]
+        assert props["at"]["anyOf"][0] == {
+            "type": "array",
+            "items": {"type": "number"},
+            "minItems": 2,
+            "maxItems": 2,
+        }
+        assert props["edge"]["anyOf"][0]["minItems"] == 3
+        assert props["bits"]["anyOf"][0] == {"type": "string", "pattern": "^[01]*$"}
