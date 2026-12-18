@@ -61,7 +61,11 @@ def _handle(method: object, params: Json, docs: dict[str, str], send: _Send) -> 
     match method:
         case "initialize":
             return {
-                "capabilities": {"textDocumentSync": 1, "documentFormattingProvider": True},
+                "capabilities": {
+                    "textDocumentSync": 1,
+                    "documentFormattingProvider": True,
+                    "definitionProvider": True,
+                },
                 "serverInfo": {"name": "mizzle", "version": version("mizzle")},
             }
         case "textDocument/didOpen":
@@ -76,6 +80,10 @@ def _handle(method: object, params: Json, docs: dict[str, str], send: _Send) -> 
             send(_publish(uri, []))
         case "textDocument/formatting":
             return _format(uri, docs.get(uri))
+        case "textDocument/definition":
+            position = cast(dict[str, int], params["position"])
+            found = _definition(docs.get(uri, ""), position["line"], position["character"])
+            return None if found is None else {"uri": uri, "range": found}
         case "shutdown":
             return None
         case _:
@@ -145,3 +153,137 @@ def _format(uri: str, text: str | None) -> list[Json] | None:
 def _utf16(text: str) -> int:
     """A length in UTF-16 code units, which LSP positions count."""
     return len(text.encode("utf-16-le")) // 2
+
+
+# -- go to definition -------------------------------------------------------------------
+
+type _Span = tuple[int, int, int]  # line, start, end (code points)
+type _Tok = tuple[str, str, int, int]  # kind, text, start, end
+
+
+def _tokens(line: str) -> list[_Tok]:
+    from mizzle.kit.dsl import _TOKEN  # pyright: ignore[reportPrivateUsage]
+
+    return [
+        (kind, m.group(), m.start(), m.end())
+        for m in _TOKEN.finditer(line)
+        if (kind := cast(str, m.lastgroup)) not in ("ws", "comment")
+    ]
+
+
+def _word(tok: _Tok) -> str:
+    return tok[1][1:-1].replace("``", "`") if tok[0] == "quoted" else tok[1]
+
+
+def _key(parts: list[str]) -> str:
+    """A table or enum name as one key; public is the default schema."""
+    return ".".join(parts[1:] if len(parts) == 2 and parts[0] == "public" else parts)
+
+
+def _chain(toks: list[_Tok], i: int) -> tuple[int, int]:
+    """The first and last token of the dotted name (a.b.c) around token i."""
+    first = last = i
+    while first >= 2 and toks[first - 1][1] == "." and toks[first - 2][0] in ("name", "quoted"):
+        first -= 2
+    while (
+        last + 2 < len(toks)
+        and toks[last + 1][1] == "."
+        and toks[last + 2][0] in ("name", "quoted")
+    ):
+        last += 2
+    return first, last
+
+
+def _symbols(lines: list[str]) -> tuple[dict[str, _Span], dict[tuple[str, str], _Span], list[str]]:
+    """Where each table, view, enum and role is named, where each column is, and the table
+    each line is in."""
+    names: dict[str, _Span] = {}
+    columns: dict[tuple[str, str], _Span] = {}
+    owner: list[str] = []
+    braces = parens = 0
+    table = ""
+    for n, line in enumerate(lines):
+        toks = _tokens(line)
+        starts_in_sql = parens > 0
+        if (
+            not starts_in_sql
+            and braces == 0
+            and len(toks) > 1
+            and toks[0][1] in ("table", "view", "enum", "role")
+        ):
+            first, last = _chain(toks, 1)
+            names[_key([_word(t) for t in toks[first : last + 1 : 2]])] = (
+                n,
+                toks[first][2],
+                toks[last][3],
+            )
+            table = _key([_word(t) for t in toks[first : last + 1 : 2]])
+            table = table if toks[0][1] in ("table", "view") else ""
+        elif (
+            not starts_in_sql
+            and braces == 1
+            and table
+            and toks
+            and toks[0][0] in ("name", "quoted")
+        ):
+            columns.setdefault((table, _word(toks[0])), (n, toks[0][2], toks[0][3]))
+        owner.append(table)
+        for kind, text, _, _ in toks:
+            if kind == "op" and text in "()":
+                parens += 1 if text == "(" else -1
+            elif kind == "op" and text in "{}" and parens == 0:
+                braces += 1 if text == "{" else -1
+                table = table if braces else ""
+    return names, columns, owner
+
+
+def _definition(text: str, line: int, character: int) -> Json | None:
+    lines = text.split("\n")
+    if not 0 <= line < len(lines):
+        return None
+    src = lines[line]
+    col = len(src.encode("utf-16-le")[: character * 2].decode("utf-16-le", errors="ignore"))
+    toks = _tokens(src)
+    at = next(
+        (i for i, t in enumerate(toks) if t[0] in ("name", "quoted") and t[2] <= col <= t[3]), None
+    )
+    if at is None:
+        return None
+    names, columns, owner = _symbols(lines)
+    first, last = _chain(toks, at)
+    parts = [_word(t) for t in toks[first : last + 1 : 2]]
+    word = _word(toks[at])
+    table = owner[line]
+    found: _Span | None = None
+    if first > 0 and toks[first - 1][1] == "->":  # -> users.id, -> users(id)
+        calls = last + 1 < len(toks) and toks[last + 1][1] == "("
+        if calls or len(parts) == 1:
+            found = names.get(_key(parts))
+        elif at == last:
+            found = columns.get((_key(parts[:-1]), word))
+        else:
+            found = names.get(_key(parts[:-1]))
+    else:
+        depth, opened = 0, None  # the ( the cursor is inside, on this line
+        for i in range(at - 1, -1, -1):
+            depth += (toks[i][1] == ")") - (toks[i][1] == "(")
+            if depth < 0:
+                opened = i
+                break
+        if opened is not None and opened >= 1 and toks[opened - 1][0] in ("name", "quoted"):
+            ref_first, ref_last = _chain(toks, opened - 1)
+            if ref_first > 0 and toks[ref_first - 1][1] == "->":  # -> users(id, ...)
+                ref = [_word(t) for t in toks[ref_first : ref_last + 1 : 2]]
+                table = _key(ref)
+        in_type = opened is None and at > 0  # a column's type: an enum (or a table)
+        if in_type:
+            found = names.get(_key(parts)) or columns.get((table, word))
+        else:  # in ( ), or a column's own name
+            found = columns.get((table, word)) or names.get(_key(parts))
+    if found is None:
+        return None
+    n, start, end = found
+    return {
+        "start": {"line": n, "character": _utf16(lines[n][:start])},
+        "end": {"line": n, "character": _utf16(lines[n][:end])},
+    }

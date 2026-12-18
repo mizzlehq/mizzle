@@ -1,5 +1,6 @@
 import io
 import json
+import re
 import subprocess
 import sys
 from typing import cast
@@ -56,6 +57,7 @@ def test_an_editor_session() -> None:
     assert cast(dict[str, object], init["result"])["capabilities"] == {
         "textDocumentSync": 1,
         "documentFormattingProvider": True,
+        "definitionProvider": True,
     }
     # The error, on its line, without the file name in front.
     [diagnostic] = cast(
@@ -105,3 +107,65 @@ def test_the_cli_runs_the_server() -> None:
     )
     assert done.returncode == 0, done.stderr
     assert [r["id"] for r in replies(done.stdout)] == [1, 2]
+
+
+BLOG = """enum role { admin, editor, reader }
+enum shop.`Kind` { a }
+
+table users {
+  id    serial @id
+  role  role   @default(reader)
+  kind  shop.`Kind`?
+}
+
+table posts {
+  id        serial  @id
+  author_id integer -> users.id @on_delete(cascade)
+  editor_id integer -> public.users.id
+  @@index(author_id)
+  @@foreign_key(author_id, editor_id) -> users(id, id)
+}
+"""
+
+
+def definition(line: int, word: str, nth: int = 0) -> tuple[int, str] | None:
+    """Ctrl+click on the nth `word` of a line: the line and text of where it goes."""
+    lines = BLOG.split("\n")
+    words = [m.start() for m in re.finditer(rf"(?<![\w`]){re.escape(word)}(?![\w`])", lines[line])]
+    at = words[nth]
+    request = {"textDocument": {"uri": URI}, "position": {"line": line, "character": at + 1}}
+    _, got = session(
+        opened(BLOG), {"id": 1, "method": "textDocument/definition", "params": request}
+    )
+    found = cast(dict[str, object] | None, got[-1]["result"])
+    if found is None:
+        return None
+    assert found["uri"] == URI
+    span = cast(dict[str, dict[str, int]], found["range"])
+    start, end = span["start"], span["end"]
+    assert start["line"] == end["line"]
+    return start["line"], lines[start["line"]][start["character"] : end["character"]]
+
+
+def test_go_to_definition() -> None:
+    assert definition(11, "users") == (3, "users")  # -> users.id: the table
+    assert definition(11, "id") == (4, "id")  # -> users.id: the column
+    assert definition(12, "users") == (3, "users")  # public.users is users
+    assert definition(12, "id") == (4, "id")
+    assert definition(5, "role", 1) == (0, "role")  # a column's type: the enum
+    assert definition(6, "`Kind`") == (1, "shop.`Kind`")
+    assert definition(13, "author_id") == (11, "author_id")  # @@index(author_id)
+    assert definition(14, "editor_id") == (12, "editor_id")  # @@foreign_key's own columns
+    assert definition(14, "users") == (3, "users")
+    assert definition(14, "id", 0) == (4, "id")  # -> users(id, ...): a column of users
+    assert definition(11, "cascade") is None
+    assert definition(4, "serial") is None
+    assert definition(5, "role") == (5, "role")  # a column's own name: itself
+
+
+def test_the_server_says_it_can_go_to_definitions() -> None:
+    _, got = session({"id": 1, "method": "initialize", "params": {}})
+    capabilities = cast(
+        dict[str, object], cast(dict[str, object], got[0]["result"])["capabilities"]
+    )
+    assert capabilities["definitionProvider"] is True

@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- New: go to definition in `.mizzle` files. In VS Code and Zed, Ctrl+click a table, column
+  or enum name to jump to where it is defined.
+
 ## 0.4.0
 
 - New: the `.mizzle` schema language, a short way to write a schema. `mizzle schema app.mizzle`
