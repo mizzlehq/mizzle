@@ -16,6 +16,7 @@ Install: `pip install mizzle`. Import everything from `mizzle`; column types fro
 - [Bulk and streaming](https://mizzle.readthedocs.io/en/latest/guide/bulk/): insert_many, stream
 - [pgvector](https://mizzle.readthedocs.io/en/latest/guide/extensions/): vector types, distance operators, indexes
 - [Pydantic, Supabase, Studio](https://mizzle.readthedocs.io/en/latest/guide/integrations/): Pydantic models, Supabase roles and policies, mizzle studio, typegen
+- [FastAPI](https://mizzle.readthedocs.io/en/latest/guide/fastapi/): lifespan, a database dependency, request and response models, a transaction per request, database errors as HTTP errors
 - [CLI](https://mizzle.readthedocs.io/en/latest/cli/): every `mizzle` command and option
 - [Production](https://mizzle.readthedocs.io/en/latest/production/): pools, read replicas, timeouts, retries, PgBouncer
 

@@ -85,6 +85,7 @@ nav:
       - Bulk, COPY and LISTEN: guide/bulk.md
       - pgvector: guide/extensions.md
       - Pydantic, Supabase, Studio: guide/integrations.md
+      - FastAPI: guide/fastapi.md
   - CLI: cli.md
   - Production: production.md
   - Known gaps: gaps.md

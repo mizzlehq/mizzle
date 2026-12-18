@@ -120,6 +120,7 @@ Every row is typed: your editor knows `author` is `Users | None` and `author.ema
 
 - [CLI](cli.md): every `mizzle` command.
 - [Production](production.md): pools, replicas, timeouts, PgBouncer.
+- [FastAPI](guide/fastapi.md): use mizzle in a FastAPI app.
 - [Changelog](changelog.md): examples for every feature.
 - [examples/social](https://github.com/mizzlehq/mizzle/tree/main/examples/social): a full
   FastAPI app. [examples/shop](https://github.com/mizzlehq/mizzle/tree/main/examples/shop)
