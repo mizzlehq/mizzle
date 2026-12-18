@@ -4,6 +4,10 @@
 
 - New: go to definition in `.mizzle` files. In VS Code and Zed, Ctrl+click a table, column
   or enum name to jump to where it is defined.
+- New: completion in `.mizzle` files: column types, `@` attributes, `@@` rules, table and
+  column names after `->`, and the values `@on_delete(...)` and other attributes take.
+- Fixed: a column typed `cosine_distance` (or another vector operator) ended in a
+  traceback; it is now a type as written, like `citext`.
 
 ## 0.4.0
 

@@ -6,12 +6,13 @@ editor starts it; it needs nothing beyond the standard library.
 
 from __future__ import annotations
 
+import functools
 import json
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from importlib.metadata import version
 from pathlib import PurePosixPath
-from typing import BinaryIO, cast
+from typing import BinaryIO, NamedTuple, cast
 from urllib.parse import unquote, urlparse
 
 from mizzle.core.errors import MizzleError
@@ -21,6 +22,7 @@ type _Send = Callable[[Json], None]
 
 _LINE = re.compile(r"^.*?:(\d+): (.*)$", re.S)
 _UNKNOWN = object()  # a method this server does not answer
+_KEYWORDS = ("table", "view", "enum", "role")
 
 
 def serve(inp: BinaryIO, out: BinaryIO) -> int:
@@ -65,6 +67,7 @@ def _handle(method: object, params: Json, docs: dict[str, str], send: _Send) -> 
                     "textDocumentSync": 1,
                     "documentFormattingProvider": True,
                     "definitionProvider": True,
+                    "completionProvider": {"triggerCharacters": ["@", ".", "(", ">", " "]},
                 },
                 "serverInfo": {"name": "mizzle", "version": version("mizzle")},
             }
@@ -80,6 +83,9 @@ def _handle(method: object, params: Json, docs: dict[str, str], send: _Send) -> 
             send(_publish(uri, []))
         case "textDocument/formatting":
             return _format(uri, docs.get(uri))
+        case "textDocument/completion":
+            position = cast(dict[str, int], params["position"])
+            return _completion(docs.get(uri, ""), position["line"], position["character"])
         case "textDocument/definition":
             position = cast(dict[str, int], params["position"])
             found = _definition(docs.get(uri, ""), position["line"], position["character"])
@@ -194,31 +200,31 @@ def _chain(toks: list[_Tok], i: int) -> tuple[int, int]:
     return first, last
 
 
-def _symbols(lines: list[str]) -> tuple[dict[str, _Span], dict[tuple[str, str], _Span], list[str]]:
-    """Where each table, view, enum and role is named, where each column is, and the table
-    each line is in."""
-    names: dict[str, _Span] = {}
-    columns: dict[tuple[str, str], _Span] = {}
-    owner: list[str] = []
+class _Outline(NamedTuple):
+    names: dict[str, _Span]  # table, view, enum and role names: where they are defined
+    kinds: dict[str, str]  # name: "table", "view", "enum" or "role"
+    columns: dict[tuple[str, str], _Span]  # (table, column): where the column is
+    owner: list[str]  # per line: the table or view it is in ("" outside one)
+    depth: list[int]  # per line: how many { } it starts inside
+    statement: list[str]  # per line: the keyword of the definition it belongs to
+
+
+def _outline(lines: list[str]) -> _Outline:
+    found = _Outline({}, {}, {}, [], [], [])
     braces = parens = 0
-    table = ""
+    table = statement = ""
     for n, line in enumerate(lines):
         toks = _tokens(line)
         starts_in_sql = parens > 0
-        if (
-            not starts_in_sql
-            and braces == 0
-            and len(toks) > 1
-            and toks[0][1] in ("table", "view", "enum", "role")
-        ):
-            first, last = _chain(toks, 1)
-            names[_key([_word(t) for t in toks[first : last + 1 : 2]])] = (
-                n,
-                toks[first][2],
-                toks[last][3],
-            )
-            table = _key([_word(t) for t in toks[first : last + 1 : 2]])
-            table = table if toks[0][1] in ("table", "view") else ""
+        if not starts_in_sql and braces == 0 and toks and toks[0][1] in _KEYWORDS:
+            statement = toks[0][1]
+            table = ""
+            if len(toks) > 1 and toks[1][0] in ("name", "quoted"):
+                first, last = _chain(toks, 1)
+                key = _key([_word(t) for t in toks[first : last + 1 : 2]])
+                found.names[key] = (n, toks[first][2], toks[last][3])
+                found.kinds[key] = statement
+                table = key if statement in ("table", "view") else ""
         elif (
             not starts_in_sql
             and braces == 1
@@ -226,15 +232,17 @@ def _symbols(lines: list[str]) -> tuple[dict[str, _Span], dict[tuple[str, str], 
             and toks
             and toks[0][0] in ("name", "quoted")
         ):
-            columns.setdefault((table, _word(toks[0])), (n, toks[0][2], toks[0][3]))
-        owner.append(table)
+            found.columns.setdefault((table, _word(toks[0])), (n, toks[0][2], toks[0][3]))
+        found.owner.append(table)
+        found.depth.append(braces)
+        found.statement.append(statement)
         for kind, text, _, _ in toks:
             if kind == "op" and text in "()":
                 parens += 1 if text == "(" else -1
             elif kind == "op" and text in "{}" and parens == 0:
                 braces += 1 if text == "{" else -1
                 table = table if braces else ""
-    return names, columns, owner
+    return found
 
 
 def _definition(text: str, line: int, character: int) -> Json | None:
@@ -249,7 +257,8 @@ def _definition(text: str, line: int, character: int) -> Json | None:
     )
     if at is None:
         return None
-    names, columns, owner = _symbols(lines)
+    outline = _outline(lines)
+    names, columns, owner = outline.names, outline.columns, outline.owner
     first, last = _chain(toks, at)
     parts = [_word(t) for t in toks[first : last + 1 : 2]]
     word = _word(toks[at])
@@ -287,3 +296,122 @@ def _definition(text: str, line: int, character: int) -> Json | None:
         "start": {"line": n, "character": _utf16(lines[n][:start])},
         "end": {"line": n, "character": _utf16(lines[n][:end])},
     }
+
+
+# -- completion ---------------------------------------------------------------------------
+
+# CompletionItemKind numbers from the LSP spec.
+_FIELD, _CLASS, _PROPERTY, _VALUE, _ENUM, _KEYWORD, _ENUM_MEMBER, _TYPE = (
+    5,
+    7,
+    10,
+    12,
+    13,
+    14,
+    20,
+    25,
+)
+_INDEX_METHODS = ("btree", "hash", "gist", "spgist", "gin", "brin")
+
+
+@functools.cache
+def _types() -> tuple[str, ...]:
+    """Every type name the reader builds a mizzle.pg column for."""
+    from mizzle import pg
+    from mizzle.kit.dsl import _ALIASES, _builtin  # pyright: ignore[reportPrivateUsage]
+
+    names = {*pg.__all__, *_ALIASES, "timestamptz", "timetz"}
+    return tuple(sorted(n for n in names if _builtin(n, [], None) is not None))
+
+
+def _items(labels: Iterable[str], kind: int) -> list[Json]:
+    return [{"label": label, "kind": kind} for label in sorted(set(labels))]
+
+
+def _completion(text: str, line: int, character: int) -> list[Json]:
+    from mizzle.kit import dsl
+
+    lines = text.split("\n")
+    if not 0 <= line < len(lines):
+        return []
+    src = lines[line]
+    prefix = src[
+        : len(src.encode("utf-16-le")[: character * 2].decode("utf-16-le", errors="ignore"))
+    ]
+    before = prefix.rstrip("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_")
+    outline = _outline(lines)
+    depth, table, statement = outline.depth[line], outline.owner[line], outline.statement[line]
+    toks = _tokens(before)
+
+    def columns_of(key: str) -> list[Json]:
+        return _items((c for t, c in outline.columns if t == key), _FIELD)
+
+    def chain_before(i: int) -> tuple[str, bool]:
+        """The dotted name ending at token i, and whether -> comes before it."""
+        first, _ = _chain(toks, i)
+        name = _key([_word(t) for t in toks[first : i + 1 : 2]])
+        return name, first > 0 and toks[first - 1][1] == "->"
+
+    depth_in, opened = 0, None  # the ( the cursor is inside, on this line
+    for i in range(len(toks) - 1, -1, -1):
+        depth_in += (toks[i][1] == ")") - (toks[i][1] == "(")
+        if depth_in < 0:
+            opened = i
+            break
+    if opened is not None:
+        head = toks[:opened]
+        if len(head) >= 2 and head[-2][1] in ("@", "@@"):
+            marker, attr = head[-2][1], head[-1][1]
+            if marker == "@@" and attr in ("id", "unique", "index", "foreign_key"):
+                return columns_of(table)
+            choices: dict[str, Iterable[str]] = {
+                "on_delete": dsl._ACTIONS,  # pyright: ignore[reportPrivateUsage]
+                "on_update": dsl._ACTIONS,  # pyright: ignore[reportPrivateUsage]
+                "using": _INDEX_METHODS,
+                "for": dsl._COMMANDS,  # pyright: ignore[reportPrivateUsage]
+                "check_option": ("local", "cascaded"),
+                "identity": ("always", "by_default"),
+            }
+            return _items(choices.get(attr, ()), _VALUE)
+        if head and head[-1][0] in ("name", "quoted"):
+            name, referenced = chain_before(len(head) - 1)
+            return columns_of(name) if referenced else []
+        return []
+    last = toks[-1][1] if toks else ""
+    if last == "->":
+        return _items((k for k, v in outline.kinds.items() if v in ("table", "view")), _CLASS)
+    if last == "." and len(toks) >= 2 and toks[-2][0] in ("name", "quoted"):
+        name, referenced = chain_before(len(toks) - 2)
+        if not referenced:
+            return []
+        schema_tables = (k[len(name) + 1 :] for k in outline.kinds if k.startswith(name + "."))
+        return columns_of(name) + _items(schema_tables, _CLASS)
+    if last == "@@" and statement in ("table", "view") and depth == 1:
+        rules = dsl._DIRECTIVES if statement == "table" else dsl._VIEW_DIRECTIVES  # pyright: ignore[reportPrivateUsage]
+        return _items(rules, _PROPERTY)
+    if last == "@":
+        line_toks = _tokens(src)
+        if len(line_toks) > 1 and line_toks[0][1] == "@@":
+            return _items(dsl._DIRECTIVES.get(line_toks[1][1], ()), _PROPERTY)  # pyright: ignore[reportPrivateUsage]
+        if depth == 0:
+            attrs = {
+                "table": dsl._TABLE_ATTRS,  # pyright: ignore[reportPrivateUsage]
+                "view": dsl._VIEW_ATTRS,  # pyright: ignore[reportPrivateUsage]
+                "role": dsl._ROLE_ATTRS,  # pyright: ignore[reportPrivateUsage]
+            }
+            return _items(attrs.get(statement, ()), _PROPERTY)
+        if depth == 1 and statement in ("table", "view"):
+            return _items(dsl._COLUMN_ATTRS, _PROPERTY)  # pyright: ignore[reportPrivateUsage]
+        return []
+    if depth == 0 and not toks:
+        return _items(_KEYWORDS, _KEYWORD)
+    if (
+        depth == 1
+        and statement in ("table", "view")
+        and len(toks) == 1
+        and toks[0][0] in ("name", "quoted")
+        and before.endswith((" ", "\t"))
+    ):  # a column's type
+        enums = (k for k, v in outline.kinds.items() if v == "enum")
+        return _items(_types(), _TYPE) + _items(enums, _ENUM)
+    return []

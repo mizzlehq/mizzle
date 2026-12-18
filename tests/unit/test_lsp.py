@@ -58,6 +58,7 @@ def test_an_editor_session() -> None:
         "textDocumentSync": 1,
         "documentFormattingProvider": True,
         "definitionProvider": True,
+        "completionProvider": {"triggerCharacters": ["@", ".", "(", ">", " "]},
     }
     # The error, on its line, without the file name in front.
     [diagnostic] = cast(
@@ -169,3 +170,62 @@ def test_the_server_says_it_can_go_to_definitions() -> None:
         dict[str, object], cast(dict[str, object], got[0]["result"])["capabilities"]
     )
     assert capabilities["definitionProvider"] is True
+
+
+SHOP = """enum role { admin, member }
+
+table users @comment("people") {
+  id   serial @id
+  role role
+}
+
+table posts {
+  id integer @id
+  author_id integer -> users.id
+CURSOR
+}
+"""
+
+
+def complete(line: str) -> set[str]:
+    """The suggestions where | is, with line in place of CURSOR."""
+    text = SHOP.replace("CURSOR", line.replace("|", ""))
+    n = SHOP.split("\n").index("CURSOR")
+    if line.startswith("|top"):  # a new line at the top level instead
+        text = SHOP.replace("CURSOR\n}", "}\n" + line[4:].replace("|", ""))
+        n += 1
+    at = line.replace("|top", "").index("|")
+    request = {"textDocument": {"uri": URI}, "position": {"line": n, "character": at}}
+    _, got = session(
+        opened(text), {"id": 1, "method": "textDocument/completion", "params": request}
+    )
+    items = cast(list[dict[str, object]], got[-1]["result"])
+    return {cast(str, item["label"]) for item in items}
+
+
+def test_completion() -> None:
+    types = complete("  title |")
+    assert {"bigint", "integer", "text", "timestamptz", "jsonb", "uuid", "role"} <= types
+    assert "cosine_distance" not in types and "users" not in types
+    assert complete("  title big|") == types  # the editor filters by what is typed
+    assert {"default", "unique", "id", "on_delete"} <= complete("  title text @|")
+    assert "index" not in complete("  title text @|")
+    assert {"index", "unique", "foreign_key", "check", "policy"} <= complete("  @@|")
+    assert {"name", "using", "where"} <= complete("  @@index(id) @|")
+    assert complete("  editor_id integer -> |") == {"users", "posts"}
+    assert complete("  editor_id integer -> users.|") == {"id", "role"}
+    assert {"cascade", "set_null", "restrict"} <= complete("  x integer -> users.id @on_delete(|)")
+    assert complete("  @@index(|)") == {"id", "author_id"}
+    assert complete("  @@foreign_key(author_id) -> users(|)") == {"id", "role"}
+    assert {"btree", "gin"} <= complete("  @@index(id) @using(|)")
+    assert complete("|top|") == {"table", "view", "enum", "role"}
+    assert {"comment", "unlogged"} <= complete("|toptable t @|")
+    assert complete("  title text @default(|)") == set()  # SQL: no guesses
+
+
+def test_the_server_says_it_can_complete() -> None:
+    _, got = session({"id": 1, "method": "initialize", "params": {}})
+    capabilities = cast(
+        dict[str, object], cast(dict[str, object], got[0]["result"])["capabilities"]
+    )
+    assert capabilities["completionProvider"] == {"triggerCharacters": ["@", ".", "(", ">", " "]}

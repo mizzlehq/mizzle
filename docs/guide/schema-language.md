@@ -140,11 +140,12 @@ columns of a table lined up, at most one blank line in a row. Text inside `( )` 
 you wrote it. `mizzle format --check` changes nothing and exits with 1 if a file would
 change, for CI.
 
-Editor extensions add colors, errors as you type, formatting, and go to definition
-(Ctrl+click a table, column or enum name):
+Editor extensions add colors, errors as you type, formatting, completion (types,
+`@` attributes, `@@` rules, tables and columns) and go to definition (Ctrl+click a
+table, column or enum name):
 
 - VS Code: [mizzle-vscode](https://github.com/mizzlehq/mizzle-vscode)
 - Zed: [mizzle-zed](https://github.com/mizzlehq/mizzle-zed)
 - Other editors: the [tree-sitter grammar](https://github.com/mizzlehq/tree-sitter-mizzle)
   for colors, and `mizzle lsp` (a language server over stdin and stdout) for errors,
-  formatting and go to definition.
+  formatting, completion and go to definition.
