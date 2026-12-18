@@ -132,3 +132,18 @@ and `@no_inherit`.
 `mizzle pull --out app.mizzle` writes a `.mizzle` file. If a default, index or policy
 holds SQL that would not read back exactly, pull stops and names it, and writes nothing:
 SQL in a `.mizzle` file goes into your migrations as it is.
+
+## Formatting and editors
+
+`mizzle format app.mizzle` gives every file the same layout: two-space indents, the
+columns of a table lined up, at most one blank line in a row. Text inside `( )` stays as
+you wrote it. `mizzle format --check` changes nothing and exits with 1 if a file would
+change, for CI.
+
+Editor extensions add colors, errors as you type and formatting:
+
+- VS Code: [mizzle-vscode](https://github.com/mizzlehq/mizzle-vscode)
+- Zed: [mizzle-zed](https://github.com/mizzlehq/mizzle-zed)
+- Other editors: the [tree-sitter grammar](https://github.com/mizzlehq/tree-sitter-mizzle)
+  for colors, and `mizzle lsp` (a language server over stdin and stdout) for errors and
+  formatting.

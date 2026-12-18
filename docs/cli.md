@@ -20,6 +20,8 @@ Run `mizzle <command> --help` for all options. Every command reads `mizzle.toml`
 | `mizzle drop` | Delete the latest (unapplied) migration. |
 | `mizzle typegen` | Write row/insert/update TypedDicts. |
 | `mizzle schema` | Write a Python schema module from a `.mizzle` file. |
+| `mizzle format` | Format `.mizzle` files (`--check` changes nothing; `-` reads stdin). |
+| `mizzle lsp` | The `.mizzle` language server; an editor starts it. |
 | `mizzle studio` | Browse and edit data in the browser. |
 
 ## generate
