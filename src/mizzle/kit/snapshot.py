@@ -236,6 +236,13 @@ def build_snapshot(
             snap["uniques"] = {
                 n: u for n, u in snap["uniques"].items() if u["columns"] != pk["columns"]
             }
+        # A primary key or unique constraint makes an index of its own name.
+        keys = [*snap["uniques"], *([pk["name"]] if (pk := snap["primary_key"]) else [])]
+        if taken := [n for n in snap["indexes"] if n in keys]:
+            raise SchemaError(
+                f"{tname}: an index and a key are both named {taken[0]!r}; "
+                "give the index a name of its own"
+            )
         add_schema(schema)
         snapshot["tables"][key(schema, tname)] = snap
 

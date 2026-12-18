@@ -88,8 +88,9 @@ Lines that start with `@@` apply to the whole table.
 | `@@rls` | row-level security on; `@@rls(force)`, `@@rls(disabled)` |
 | `@@policy` | `@@policy(own_rows) @for(select) @to(app_user) @using(owner = current_user)` |
 
-Every rule takes `@name("...")`. `@@id`, `@@unique` and `@@foreign_key` also take
-`@deferrable` and `@initially_deferred`.
+`@@id`, `@@unique`, `@@foreign_key`, `@@check` and `@@index` take `@name("...")`; a policy
+takes its name in the parentheses, and `@@rls` has none. `@@id`, `@@unique` and
+`@@foreign_key` also take `@deferrable` and `@initially_deferred`.
 
 Index options: `@unique`, `@using(gin)`, `@ops(text_pattern_ops)` (one per key:
 `@ops(default, text_pattern_ops)`), `@with(fillfactor: 90)`, `@where(active)` and

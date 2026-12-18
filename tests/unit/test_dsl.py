@@ -277,3 +277,76 @@ def test_a_file_name_cannot_add_code_to_the_python_module() -> None:
     assert not [n for n in module.body if isinstance(n, ast.Import) and n.names[0].name == "os"]
     first = module.body[0]
     assert isinstance(first, ast.Expr) and isinstance(first.value, ast.Constant)
+
+
+# -- review findings ------------------------------------------------------------------
+
+
+def round_trip(snapshot: Snapshot) -> Snapshot:
+    back = to_snapshot(to_mizzle(snapshot))
+    assert back["tables"] == snapshot["tables"]
+    assert back["enums"] == snapshot["enums"]
+    return back
+
+
+def test_an_enum_whose_name_needs_quotes_is_still_an_enum() -> None:
+    # `My Role` and shop.`My Role` were read as custom types, not the enum.
+    snapshot = to_snapshot(
+        "enum `My Role` { a, b }\nenum shop.`Kind` { x }\n"
+        "table t {\n  r `My Role` @default(a)\n  k shop.`Kind`?\n}"
+    )
+    columns = snapshot["tables"]["public.t"]["columns"]
+    assert columns["r"]["type"] == '"My Role"' and columns["k"]["type"] == 'shop."Kind"'
+    round_trip(snapshot)
+
+
+def test_two_unique_constraints_on_one_column_are_both_written() -> None:
+    snapshot = to_snapshot(
+        'table t {\n  email text @unique\n  @@unique(email) @name("t_email_uq")\n}'
+    )
+    assert sorted(snapshot["tables"]["public.t"]["uniques"]) == ["t_email_key", "t_email_uq"]
+    round_trip(snapshot)
+
+
+def test_types_a_builder_would_refuse_are_written_as_sql() -> None:
+    # interval(3) and a vector without dimensions: written as plain words, they failed to
+    # read back (one with a TypeError traceback).
+    snapshot = to_snapshot("table t {\n  a integer\n}")
+    columns = snapshot["tables"]["public.t"]["columns"]
+    for name, sql_type in (("d", "interval(3)"), ("v", "vector"), ("h", "halfvec")):
+        columns[name] = {"name": name, "type": sql_type, "not_null": False, "default": None}
+    round_trip(snapshot)
+
+
+def test_a_bare_vector_is_a_clear_error() -> None:
+    with pytest.raises(SchemaError, match=r"x\.mizzle:2: vector needs a size"):
+        load("table t {\n  v vector\n}", "x.mizzle")
+
+
+def test_an_enum_without_its_closing_brace_is_an_error() -> None:
+    with pytest.raises(SchemaError, match=r"x\.mizzle:1: enum 'role' has no closing '\}'"):
+        load("enum role { admin, member", "x.mizzle")
+
+
+def test_ops_default_alone_means_no_operator_class() -> None:
+    snapshot = to_snapshot("table t {\n  a text\n  @@index(a) @using(gin) @ops(default)\n}")
+    [index_snap] = snapshot["tables"]["public.t"]["indexes"].values()
+    assert not any(index_snap.get("opclasses", []))
+
+
+def test_made_up_names_fit_in_63_bytes() -> None:
+    long_a, long_b = "a" * 30, "b" * 30
+    snapshot = to_snapshot(
+        f"table {'t' * 20} {{\n  {long_a} integer\n  {long_b} integer\n"
+        f"  @@index({long_a}, {long_b})\n  @@check({long_a} > 0)\n}}"
+    )
+    table = snapshot["tables"][f"public.{'t' * 20}"]
+    assert all(len(n.encode()) <= 63 for n in [*table["indexes"], *table["checks"]])
+    round_trip(snapshot)
+
+
+def test_an_index_cannot_share_a_unique_constraint_name() -> None:
+    # A unique constraint creates an index of its own name: CREATE failed with
+    # 'relation "t_a_key" already exists'.
+    with pytest.raises(SchemaError, match="t_a_key"):
+        to_snapshot("table t {\n  a text @unique\n  @@index(a) @unique\n}")

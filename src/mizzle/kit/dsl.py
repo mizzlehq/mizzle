@@ -74,9 +74,10 @@ from mizzle.core.sql.raw import sql
 from mizzle.dialects.postgres import PostgresDialect
 from mizzle.dialects.postgres.ddl import type_ident
 from mizzle.kit.codegen import _identifier, render_schema_module  # pyright: ignore[reportPrivateUsage]
-from mizzle.kit.snapshot import build_snapshot
+from mizzle.kit.snapshot import _truncate, build_snapshot  # pyright: ignore[reportPrivateUsage]
 
 type SchemaObject = Role | ColumnBase
+_DIALECT = PostgresDialect()
 
 _TOKEN = re.compile(
     r"""(?P<nl>\n)|(?P<ws>[ \t\r]+)|(?P<comment>//[^\n]*)
@@ -283,7 +284,7 @@ class _Parser:
                 key = _key(schema, name)
                 if key in found.enums:
                     raise self.error(tok.line, f"enum {key!r} is defined twice")
-                found.enums[key] = (schema, name, self.enum_values(), tok.line)
+                found.enums[key] = (schema, name, self.enum_values(name, tok.line), tok.line)
             elif tok.text == "table":
                 found.tables.append(self.table("table", tok.line))
             elif tok.text == "view":
@@ -299,12 +300,14 @@ class _Parser:
                 )
             self.end_of_line()
 
-    def enum_values(self) -> list[str]:
+    def enum_values(self, name: str, line: int) -> list[str]:
         self.expect("{")
         values: list[str] = []
         while True:
             tok = self.next()
-            if tok.text == "}" or tok.kind == "eof":
+            if tok.kind == "eof":
+                raise self.error(line, f"enum {name!r} has no closing '}}'")
+            if tok.text == "}":
                 if not values:
                     raise self.error(tok.line, "an enum needs at least one value")
                 return values
@@ -364,17 +367,14 @@ class _Parser:
     def column(self) -> _Column:
         line = self.peek().line
         name = self.ident("a column name")
-        type_tok = self.peek()
-        if type_tok.kind == "quoted":
-            column = _Column(name, line, _unquote(self.next().text), [], quoted_type=True)
-        else:
-            schema, type_name = self.qname("a type")
-            column = _Column(name, line, _key(schema, type_name), [])
-            if self.accept("("):
+        quoted = self.peek().kind == "quoted"
+        schema, type_name = self.qname("a type")
+        column = _Column(name, line, _key(schema, type_name), [], quoted_type=quoted and not schema)
+        if not column.quoted_type and self.accept("("):
+            column.args.append(self.number())
+            while self.accept(","):
                 column.args.append(self.number())
-                while self.accept(","):
-                    column.args.append(self.number())
-                self.expect(")")
+            self.expect(")")
         while self.accept("["):
             self.expect("]")
             column.array = True
@@ -525,8 +525,8 @@ class _Builder:
         unnamed_checks = 0
         for d, maker in zip(spec.directives, makers, strict=True):
             if d.kind == "check" and "name" not in d.attrs:
-                maker.check_name = f"{spec.name}_check" + (
-                    str(unnamed_checks) if unnamed_checks else ""
+                maker.check_name = _made_name(
+                    f"{spec.name}_check" + (str(unnamed_checks) if unnamed_checks else "")
                 )
                 unnamed_checks += 1
 
@@ -714,29 +714,20 @@ class _Builder:
         return col
 
     def base_type(self, c: _Column, name: str | None) -> Column[object]:
-        if c.quoted_type:
-            return cast(Column[object], pg.custom(c.type, name))  # as SQL prints it
         if c.type in self.enums:
             if c.args:
                 raise self.error(c.line, f"enum {c.type!r} takes no size")
             cls, schema, type_name = self.enums[c.type]
             return cast(Column[object], pg.pg_enum(cls, name, type_name=type_name, schema=schema))
-        tz = c.type in ("timestamptz", "timetz")
-        kind = {"timestamptz": "timestamp", "timetz": "time"}.get(c.type, c.type)
-        kind = _ALIASES.get(kind, kind)
-        builder = cast(object, getattr(pg, kind, None)) if kind in pg.__all__ else None
-        if builder is None or kind in ("array", "custom", "pg_enum") or not callable(builder):
+        if c.quoted_type:
+            return cast(Column[object], pg.custom(c.type, name))  # as SQL prints it
+        col = _builtin(c.type, c.args, name)
+        if isinstance(col, str):
+            raise self.error(c.line, col)
+        if col is None:
             sized = f"{c.type}({', '.join(map(str, c.args))})" if c.args else c.type
             return cast(Column[object], pg.custom(sized, name))  # citext, a domain: as given
-        make = cast(Callable[..., Column[object]], builder)
-        if kind in ("timestamp", "time"):
-            if len(c.args) > 1:
-                raise self.error(c.line, f"{c.type} takes one size (the precision)")
-            return make(name, tz=tz, precision=c.args[0] if c.args else None)
-        first = next(iter(inspect.signature(make).parameters), "name")
-        if c.args and first == "name":
-            raise self.error(c.line, f"{c.type} takes no size")
-        return make(*c.args, name=name)
+        return col
 
     def default(self, c: _Column, raw: str) -> ExprBase | enum.StrEnum:
         if c.type in self.enums and not c.array and re.fullmatch(r"\w+", raw):
@@ -765,6 +756,40 @@ class _Builder:
             raise self.error(c.line, f"-> {key}.{column}: no column {column!r} in {key!r}")
         attr = self.attr_of[key][column]
         return lambda: cast(ColumnBase, getattr(self.classes[key], attr))
+
+
+def _made_name(name: str) -> str:
+    """A name the reader makes up, shortened as mizzle shortens its own (63 bytes)."""
+    return _truncate(name, _DIALECT)
+
+
+def _builtin(type_name: str, args: list[int], name: str | None) -> Column[object] | str | None:
+    """The mizzle.pg column for a type name and its sizes; None when it names none, or what
+    is wrong with the sizes."""
+    tz = type_name in ("timestamptz", "timetz")
+    kind = {"timestamptz": "timestamp", "timetz": "time"}.get(type_name, type_name)
+    kind = _ALIASES.get(kind, kind)
+    builder = cast(object, getattr(pg, kind, None)) if kind in pg.__all__ else None
+    if builder is None or kind in ("array", "custom", "pg_enum") or not callable(builder):
+        return None
+    make = cast(Callable[..., Column[object]], builder)
+    if kind in ("timestamp", "time"):
+        if len(args) > 1:
+            return f"{type_name} takes one size (the precision)"
+        return make(name, tz=tz, precision=args[0] if args else None)
+    sizes = [
+        p
+        for p in inspect.signature(make).parameters.values()
+        if p.name != "name" and p.kind is p.POSITIONAL_OR_KEYWORD
+    ]
+    needed = [p for p in sizes if cast(object, p.default) is p.empty]
+    if not sizes and args:
+        return f"{type_name} takes no size"
+    if len(args) < len(needed):
+        return f"{type_name} needs a size: {type_name}({', '.join(p.name for p in needed)})"
+    if len(args) > len(sizes):
+        return f"{type_name} takes at most {len(sizes)} sizes"
+    return make(*args, name=name)
 
 
 def _value(text: str) -> str | int | bool:
@@ -833,7 +858,7 @@ class _Maker:
         name = self.name()
         if name is None:
             suffix = "key" if "unique" in d.attrs else "idx"
-            name = f"{self.spec.name}_{'_'.join(self.columns)}_{suffix}"
+            name = _made_name(f"{self.spec.name}_{'_'.join(self.columns)}_{suffix}")
         nulls = self.flags(("nulls_not_distinct",))
         item = (unique_index if self.flags(("unique",))["unique"] else index)(name, **nulls)
         ops = _items(d.attrs.get("ops"), b.path, d.line)
@@ -841,7 +866,7 @@ class _Maker:
             raise b.error(d.line, "@ops takes operator class names (default for none)")
         opclass: str | list[str | None] | None = None
         if len(ops) == 1:
-            opclass = ops[0][0]
+            opclass = None if ops[0][0] == "default" else ops[0][0]
         elif ops:
             opclass = [None if k == "default" else k for k, _v in ops]
         if "using" in d.attrs or opclass is not None:
@@ -1001,8 +1026,12 @@ class _Writer:
             if m := re.fullmatch(pattern, base):
                 base = m.expand(short)
                 break
-        if re.fullmatch(r"\w+(\(\d+(,\s*\d+)*\))?", base) and base not in self.enum_names():
-            return base + array
+        if (m := re.fullmatch(r"(\w+)(?:\((\d+(?:,\s*\d+)*)\))?", base)) and (
+            base not in self.enum_names()
+        ):
+            args = [int(a) for a in m.group(2).split(",")] if m.group(2) else []
+            if not isinstance(_builtin(m.group(1), args, None), str):
+                return base + array
         # Anything else (a domain in a schema, interval day to second): as SQL prints it.
         if not _safe_text(sql_type):
             self.missing.append(f"type {sql_type!r}")
@@ -1060,8 +1089,8 @@ class _Writer:
             line = f"  @@id({_names(pk['columns'])})" + self.named(pk["name"], f"{name}_pkey")
             lines.append(line + _defer(pk))
         for u in t["uniques"].values():
-            if u["columns"][0] in uniques and len(u["columns"]) == 1:
-                continue
+            if len(u["columns"]) == 1 and uniques.get(u["columns"][0]) is u:
+                continue  # written as @unique on the column
             default = f"{name}_{'_'.join(u['columns'])}_key"
             line = f"  @@unique({_names(u['columns'])})" + self.named(u["name"], default)
             lines.append(
@@ -1075,7 +1104,7 @@ class _Writer:
             lines.append(line + self.named(fk["name"], None) + self.fk_options(fk))
         unnamed = 0
         for ck in t["checks"].values():
-            default = f"{name}_check" + (str(unnamed) if unnamed else "")
+            default = _made_name(f"{name}_check" + (str(unnamed) if unnamed else ""))
             named = self.named(ck["name"], default)
             unnamed += not named
             expr = self.sql(ck["expression"], f"{where}: check")
@@ -1163,7 +1192,7 @@ class _Writer:
         else:
             keys = _names(i["columns"])
             suffix = "key" if i["unique"] else "idx"
-            default = f"{table}_{'_'.join(i['columns'])}_{suffix}"
+            default = _made_name(f"{table}_{'_'.join(i['columns'])}_{suffix}")
         line = f"  @@index({keys})" + (" @unique" if i["unique"] else "")
         line += self.named(i["name"], default)
         opclasses = i.get("opclasses", [])
