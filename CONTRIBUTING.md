@@ -15,11 +15,12 @@ uv run pytest                             # integration tests skip when MIZZLE_T
 uv run basedpyright                       # strict; also run with --pythonversion 3.14
 uv run mypy
 uv run ruff check && uv run ruff format --check
-uv run python benchmarks/regression.py    # mizzle-vs-asyncpg gate (needs Postgres)
+uv run python benchmarks/regression.py    # mizzle vs asyncpg speed check (needs Postgres)
 ```
 
 `benchmarks/bench.py` is the full comparison table across libraries; `benchmarks/regression.py`
-is the fast, relative gate CI runs (fails when mizzle drops below a fraction of asyncpg).
+is a quick speed check to run by hand (fails when mizzle drops below a fraction of
+asyncpg). CI does not run it: shared CI machines are too noisy for it.
 
 ### Mutation testing
 
