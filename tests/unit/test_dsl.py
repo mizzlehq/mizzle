@@ -473,3 +473,12 @@ def test_the_format_command(
     messy.write_text("table t {\n  a integer @nope\n}\n")
     assert main(["format", str(messy)]) == 1
     assert f"{messy}:2: unknown attribute @nope" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("type_text", ["cosine_distance", "l2_distance(1, 2)", "inner_product"])
+def test_a_function_in_mizzle_pg_is_not_a_type(type_text: str) -> None:
+    # cosine_distance and friends are vector operators, not column types. They were read as
+    # types: "needs a size", then a TypeError traceback. Like citext, an unknown name is a
+    # type as written.
+    snapshot = to_snapshot(f"table t {{\n  a {type_text}\n}}", "x.mizzle")
+    assert snapshot["tables"]["public.t"]["columns"]["a"]["type"] == type_text.replace(" ", "")

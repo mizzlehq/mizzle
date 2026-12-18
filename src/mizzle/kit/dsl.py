@@ -773,6 +773,8 @@ def _builtin(type_name: str, args: list[int], name: str | None) -> Column[object
     if builder is None or kind in ("array", "custom", "pg_enum") or not callable(builder):
         return None
     make = cast(Callable[..., Column[object]], builder)
+    if "name" not in inspect.signature(make).parameters:
+        return None  # not a column builder: cosine_distance() and other vector operators
     if kind in ("timestamp", "time"):
         if len(args) > 1:
             return f"{type_name} takes one size (the precision)"
