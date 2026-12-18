@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.4.1
 
 - New: go to definition in `.mizzle` files. In VS Code and Zed, Ctrl+click a table, column
   or enum name to jump to where it is defined.
