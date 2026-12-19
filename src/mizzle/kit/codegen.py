@@ -337,8 +337,13 @@ class _SchemaWriter:
         default = column["default"]
         assert default is not None
         cls = self.enum_classes.get(column["type"])
-        match = re.fullmatch(r"'((?:[^']|'')*)'(?:::.+)?", default)
-        if cls is not None and match is not None:
+        match = re.fullmatch(r"'((?:[^']|'')*)'(?:::(.+))?", default)
+        # A label alone or cast right to this enum; 'abc'::varchar(1)::status is 'a' (S23).
+        direct = match is not None and (
+            match.group(2) is None
+            or match.group(2).replace('"', "") == column["type"].replace('"', "")
+        )
+        if cls is not None and match is not None and direct:
             value = match.group(1).replace("''", "'")
             if value in self.enum_values[column["type"]]:
                 return f"{cls}.{self.enum_members[column['type']][value]}"

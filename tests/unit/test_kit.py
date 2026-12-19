@@ -97,6 +97,10 @@ def test_normalize_default(raw: str | None, expected: str | None) -> None:
         ("'123'", "jsonb", "'123'"),
         ("'101'", "bit(3)", "'101'"),
         ("'123'", "text", "123"),
+        ("'1.9'", "integer", "'1.9'"),  # S24: no integer, and without quotes it rounds
+        ("'32768'::smallint", "integer", "'32768'::smallint"),  # too big for smallint
+        ("'1.5'::numeric", "integer", "'1.5'::numeric"),  # rounds to 2; '1.5' is an error
+        ("'7'::smallint", "integer", "7"),
         ("'-1'::integer", "smallint", "-1"),  # how PostgreSQL prints -1 in a smallint column
         ("'0101'::varbit", "bit(4)", "'0101'"),
         ("'ab '::bpchar", "text", "'ab '::bpchar"),  # bpchar drops the trailing space

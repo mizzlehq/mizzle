@@ -297,7 +297,13 @@ def normalize_default(text: str | None, column_type: str | None = None) -> str |
     in a text column is ``'123'``."""
     if text is None:
         return None
-    text = _TIMESTAMPTZ_DEFAULT.sub(_utc_timestamptz, text.strip())
+    text = text.strip()
+    # A whole timestamptz literal, printed in the session's time zone, compares in UTC. Not
+    # one inside an expression, with a precision, or for another column type (S21).
+    if (column_type is None or _base_type(column_type) == "timestamp with time zone") and (
+        whole := _TIMESTAMPTZ_DEFAULT.fullmatch(text)
+    ):
+        text = _utc_timestamptz(whole)
     keep_quotes = _QUOTED_CAST.search(text) is not None  # (Q10, Q12)
     while True:
         cast = _TRAILING_CAST.search(text)
@@ -326,8 +332,11 @@ def normalize_default(text: str | None, column_type: str | None = None) -> str |
     # Only a number that reads back as the same text (S01): '00123' as a bare 00123 is 123.
     # And only for a column a number goes into (S20): jsonb and bit need their quotes, and
     # this runs again on the snapshot's own text, without the cast that said so.
-    numeric = column_type is None or _base_type(column_type) in _TAKES_NUMBERS
-    if quoted and numeric and not keep_quotes and _CANONICAL_NUMBER.fullmatch(text[1:-1]):
+    target = None if column_type is None else _base_type(column_type)
+    numeric = target is None or target in _TAKES_NUMBERS
+    # '1.9' is no integer: without its quotes it rounds (S24).
+    fits = quoted and (target is None or _fits(text[1:-1], target))
+    if fits and numeric and not keep_quotes and _CANONICAL_NUMBER.fullmatch(text[1:-1]):
         return text[1:-1]
     return keyword_default(text)  # PostgreSQL prints current_user as CURRENT_USER
 
@@ -370,17 +379,32 @@ def _keeps_value(cast_type: str, column_type: str, literal: str) -> bool:
     ``'-1'::integer`` in smallint, as PostgreSQL prints them; not ``'00123'::int`` in text."""
     # char and bit without a size are one wide (S19); PostgreSQL prints no width as bpchar
     # and "bit".
-    if cast_type.strip().lower() in ("char", "character", "bit"):
-        return False
+    if cast_type.strip().lower().removesuffix("[]") in ("char", "character", "bit"):
+        return False  # and char[] and bit[] hold one-wide elements (S22)
     cast, column = _base_type(cast_type), _base_type(column_type)
     if cast == column or any({cast, column} <= family for family in _SAME_VALUE):
         return True
     quoted = _QUOTED_LITERAL.fullmatch(literal.strip())
     number = quoted is not None and _CANONICAL_NUMBER.fullmatch(literal.strip()[1:-1])
-    fraction = "." in literal  # '1.9'::integer is an error, not 1.9
-    return (
-        bool(number) and cast in _WHOLE and column in _WHOLE and (cast == "numeric" or not fraction)
-    )
+    if not (number and cast in _WHOLE and column in _WHOLE):
+        return False
+    # '1.9'::integer and '32768'::smallint are errors, not 1.9 and 32768 (S24), and
+    # '1.5'::numeric rounds to 2 in an integer column, where a bare '1.5' is an error.
+    number_text = literal.strip()[1:-1]
+    return _fits(number_text, cast) and _fits(number_text, column)
+
+
+_INT_RANGE = {"smallint": 2**15, "integer": 2**31, "bigint": 2**63}
+
+
+def _fits(number: str, sql_type: str) -> bool:
+    """Whether ``number`` is valid input for ``sql_type``: an integer type takes a whole
+    number in its range (S24)."""
+    if sql_type not in _INT_RANGE:
+        return True
+    if not re.fullmatch(r"-?\d+", number):
+        return False
+    return -_INT_RANGE[sql_type] <= int(number) < _INT_RANGE[sql_type]
 
 
 def _bare_literal(text: str) -> bool:
@@ -419,7 +443,7 @@ def column_default(column: ColumnBase, casing: Casing | None = None) -> str | No
 
 
 # '2024-01-02 08:49:05+05:45'::timestamp with time zone: printed in the session time zone.
-_TIMESTAMPTZ_DEFAULT = re.compile(r"'([^']+)'::timestamp(?:\(\d\))? with time zone")
+_TIMESTAMPTZ_DEFAULT = re.compile(r"'([^']+)'::timestamp with time zone")
 
 
 def _utc_timestamptz(match: re.Match[str]) -> str:

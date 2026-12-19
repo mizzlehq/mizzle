@@ -35,7 +35,7 @@ from mizzle.core.schema.column import ColumnBase, Computed
 from mizzle.core.snapshot import Snapshot, empty_snapshot
 from mizzle.core.steps import Statement, Step
 from mizzle.dialects.postgres import PostgresDialect, ddl
-from mizzle.dialects.postgres.driver import PostgresDriver
+from mizzle.dialects.postgres.driver import PostgresConnection, PostgresDriver
 from mizzle.kit.codegen import render_schema_module
 from mizzle.kit.diff import StrictRenames, diff
 from mizzle.kit.migrate import apply_statements
@@ -1205,6 +1205,25 @@ async def test_a_cast_that_changes_the_value_stays_in_the_default(driver: Postgr
         ("text", "'00123'::int"),
         ("smallint", "-1"),
         ("text", "'123'"),
+        # S21: the UTC rewrite of a timestamptz literal ran inside expressions and dropped
+        # its precision; the session here is in Asia/Dhaka.
+        ("date", "'2026-06-01 21:30:00+00'::timestamp with time zone::date"),
+        ("timestamptz", "'2026-06-01 09:30:00.789+00'::timestamp(0) with time zone"),
+        ("timestamptz", "'2026-06-01 21:30:00+00'::timestamp with time zone + interval '1 hour'"),
+        ("timestamptz", "'2026-06-01 21:30:00+00'::timestamp with time zone"),
+        ("timestamp", "'2026-06-01 21:30:00+00'::timestamp with time zone"),
+        # S22: so are the elements of char[] and bit[].
+        ("char(5)[]", "'{abc,def}'::char[]"),
+        ("bit(4)[]", "'{0101,1110}'::bit[]"),
+        # S23: the generated Python took any cast after an enum label for the label.
+        ("status", "'abc'::varchar(1)::status"),
+        ("status", "'0001'::integer::text::status"),
+        ("status", "'abc'::status"),
+        # S24: '1.9' is no integer and 32768 no smallint; without quotes or cast they were.
+        ("integer", "'1.9'"),
+        ("integer", "'32768'::smallint"),
+        ("bigint", "'2147483648'::integer"),
+        ("integer", "'1.5'::numeric"),
     ],
 )
 async def test_a_default_stores_what_postgres_stores(
@@ -1213,20 +1232,36 @@ async def test_a_default_stores_what_postgres_stores(
     from mizzle.kit.dsl import to_snapshot
     from tests.unit.test_dsl import python_snapshot
 
-    source = f"table demo {{ value {kind} @default({expression}) }}"
-    await execute(driver, "DROP TABLE IF EXISTS public.demo, public.control")
-    await execute(driver, f"CREATE TABLE public.control (value {kind} DEFAULT {expression})")
-    [expected] = await execute(
-        driver, "INSERT INTO public.control DEFAULT VALUES RETURNING value::text AS v"
-    )
-    for desired in (to_snapshot(source), python_snapshot(tmp_path, source)):
-        await execute(driver, "DROP TABLE IF EXISTS public.demo")
-        async with driver.acquire() as conn:
-            await apply_statements(
-                conn, dialect.render(diff(empty_snapshot("postgresql"), desired))
+    enum = 'enum status { a, abc, "1", "0001" }\n' if kind == "status" else ""
+    source = f"{enum}table demo {{ value {kind} @default({expression}) }}"
+
+    async def stored(conn: PostgresConnection, statements: Sequence[str]) -> str:
+        """The default the table stores, or the error that stops it."""
+        await conn.execute("BEGIN", [])
+        try:
+            if enum:
+                await conn.execute("CREATE TYPE status AS ENUM ('a', 'abc', '1', '0001')", [])
+            for statement in statements:
+                await conn.execute(statement, [])
+            [row] = await conn.fetch_dicts(
+                "INSERT INTO demo DEFAULT VALUES RETURNING value::text AS v", []
             )
-        [got] = await execute(
-            driver, "INSERT INTO public.demo DEFAULT VALUES RETURNING value::text AS v"
-        )
-        assert got == expected, desired["tables"]["public.demo"]["columns"]["value"]["default"]
-    await execute(driver, "DROP TABLE public.demo, public.control")
+            return cast(str, row["v"])
+        except DatabaseError as e:
+            return f"error: {e.sqlstate}"
+        finally:
+            await conn.execute("ROLLBACK", [])
+
+    async with driver.acquire() as conn:
+        await conn.execute("SET TimeZone = 'Asia/Dhaka'", [])
+        try:
+            control = f"CREATE TABLE demo (value {kind} DEFAULT {expression})"
+            expected = await stored(conn, [control])
+            for desired in (to_snapshot(source), python_snapshot(tmp_path, source)):
+                steps = diff(empty_snapshot("postgresql"), desired)
+                ddl_sql = [s.sql for s in dialect.render(steps) if "CREATE TYPE" not in s.sql]
+                got = await stored(conn, ddl_sql)
+                value = desired["tables"]["public.demo"]["columns"]["value"]["default"]
+                assert got == expected, (value, ddl_sql)
+        finally:
+            await conn.execute("RESET TimeZone", [])
