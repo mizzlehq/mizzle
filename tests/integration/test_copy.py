@@ -155,6 +155,31 @@ async def test_copy_into_custom_columns_falls_back_to_insert(
             await conn.execute("DROP TABLE copy_stays", [])
 
 
+async def test_copy_into_checks_columns_before_falling_back_to_insert(
+    db: Database, driver: PostgresDriver
+) -> None:
+    # B13: with a custom() column, insert_many() ran before columns= was checked, so a
+    # row went in with columns the list left out, or with a column of another table.
+    async with driver.acquire() as conn:
+        await conn.execute(
+            "DROP TABLE IF EXISTS copy_stays;"
+            " CREATE TABLE copy_stays (id serial PRIMARY KEY, n int NOT NULL, nights int4range)",
+            [],
+        )
+    try:
+        with pytest.raises(QueryError, match=r"Stays\.n is required"):
+            await db.copy_into(Stays, [{"n": 1}], columns=[Stays.nights])
+        with pytest.raises(QueryError, match="not a column"):
+            await db.copy_into(Stays, [{"n": 1}], columns=[Rows.n])
+        with pytest.raises(QueryError, match="sets nights, which the first row"):
+            await db.copy_into(Stays, [{"n": 1, "nights": Range(1, 3)}], columns=[Stays.n])
+        assert await db.select(Stays.n).from_(Stays) == []
+        assert await db.copy_into(Stays, [{"n": 1}, {"n": 2}], columns=[Stays.n]) == 2
+    finally:
+        async with driver.acquire() as conn:
+            await conn.execute("DROP TABLE copy_stays", [])
+
+
 @settings(
     max_examples=30,
     deadline=None,

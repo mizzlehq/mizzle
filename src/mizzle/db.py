@@ -451,7 +451,11 @@ class Session(QueryBuilder):
             return 0
         info = table.__table__
         if any(_text_only(info.columns[a]) for a in info.columns):
-            return await self.insert_many(table, itertools.chain((first,), it))
+            # columns= is checked first, and holds for every row, as with COPY (B13).
+            if columns is None:
+                return await self.insert_many(table, itertools.chain((first,), it))
+            attrs = _copy_attrs(table, columns)
+            return await self.insert_many(table, _only(table, itertools.chain((first,), it), attrs))
         # The first row is prepared once: its Python defaults ran twice when it was
         # prepared again to be sent (B08).
         prepared = prepare_row(table, as_mapping(first, table))
@@ -1131,6 +1135,17 @@ def _copy_attrs(table: type[Table], columns: Sequence[ColumnBase]) -> tuple[str,
         if column.default_factory is not None:
             wanted.add(attr)  # its default_fn runs for each row, as in insert()
     return tuple(attr for attr in table.__table__.columns if attr in wanted)
+
+
+def _only(table: type[Table], rows: Iterable[RowLike], attrs: tuple[str, ...]) -> Iterator[RowLike]:
+    """``rows``, refusing one that sets a column ``copy_into(columns=...)`` leaves out."""
+    for number, row in enumerate(rows):
+        if extra := [a for a in as_mapping(row, table) if a not in attrs]:
+            raise QueryError(
+                f"copy_into() row {number} sets {', '.join(extra)}, which the first row "
+                "(or columns=) does not"
+            )
+        yield row
 
 
 def _copy_records(
