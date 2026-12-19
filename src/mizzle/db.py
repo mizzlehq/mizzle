@@ -451,11 +451,13 @@ class Session(QueryBuilder):
             return 0
         info = table.__table__
         if any(_text_only(info.columns[a]) for a in info.columns):
-            # columns= is checked first, and holds for every row, as with COPY (B13).
+            # columns= is checked first, and holds for every row, as with COPY (B13, B14).
             if columns is None:
-                return await self.insert_many(table, itertools.chain((first,), it))
-            attrs = _copy_attrs(table, columns)
-            return await self.insert_many(table, _only(table, itertools.chain((first,), it), attrs))
+                needed = attrs = tuple(as_mapping(first, table))
+            else:
+                attrs, needed = _copy_attrs(table, columns), tuple(c.attr for c in columns)
+            rows = _same_columns(table, itertools.chain((first,), it), attrs, needed)
+            return await self.insert_many(table, rows)
         # The first row is prepared once: its Python defaults ran twice when it was
         # prepared again to be sent (B08).
         prepared = prepare_row(table, as_mapping(first, table))
@@ -1137,10 +1139,22 @@ def _copy_attrs(table: type[Table], columns: Sequence[ColumnBase]) -> tuple[str,
     return tuple(attr for attr in table.__table__.columns if attr in wanted)
 
 
-def _only(table: type[Table], rows: Iterable[RowLike], attrs: tuple[str, ...]) -> Iterator[RowLike]:
-    """``rows``, refusing one that sets a column ``copy_into(columns=...)`` leaves out."""
+def _same_columns(
+    table: type[Table],
+    rows: Iterable[RowLike],
+    attrs: tuple[str, ...],
+    needed: tuple[str, ...],
+) -> Iterator[RowLike]:
+    """``rows``, refused as COPY refuses them: one that sets a column outside ``attrs``, or
+    lacks one of ``needed`` (the columns given, or those the first row sets)."""
     for number, row in enumerate(rows):
-        if extra := [a for a in as_mapping(row, table) if a not in attrs]:
+        given = as_mapping(row, table)
+        if missing := [a for a in needed if a not in given]:
+            raise QueryError(
+                f"copy_into() row {number} has no value for {', '.join(missing)}; "
+                "every row must set the same columns"
+            )
+        if extra := [a for a in given if a not in attrs]:
             raise QueryError(
                 f"copy_into() row {number} sets {', '.join(extra)}, which the first row "
                 "(or columns=) does not"

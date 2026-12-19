@@ -147,7 +147,8 @@ async def test_copy_into_custom_columns_falls_back_to_insert(
             [],
         )
     try:
-        assert await db.copy_into(Stays, [{"n": 1, "nights": Range(1, 3)}, {"n": 2}]) == 2
+        rows = [{"n": 1, "nights": Range(1, 3)}, {"n": 2, "nights": None}]
+        assert await db.copy_into(Stays, rows) == 2
         got = await db.select(Stays.n).from_(Stays).order_by(Stays.n)
         assert got == [(1,), (2,)]
     finally:
@@ -173,6 +174,14 @@ async def test_copy_into_checks_columns_before_falling_back_to_insert(
             await db.copy_into(Stays, [{"n": 1}], columns=[Rows.n])
         with pytest.raises(QueryError, match="sets nights, which the first row"):
             await db.copy_into(Stays, [{"n": 1, "nights": Range(1, 3)}], columns=[Stays.n])
+        assert await db.select(Stays.n).from_(Stays) == []
+        # B14: a row without a column columns= names went in with NULL.
+        with pytest.raises(QueryError, match="row 1 has no value for nights"):
+            await db.copy_into(
+                Stays, [{"n": 1, "nights": Range(1, 3)}, {"n": 2}], columns=[Stays.n, Stays.nights]
+            )
+        with pytest.raises(QueryError, match="row 1 has no value for nights"):
+            await db.copy_into(Stays, [{"n": 1, "nights": Range(1, 3)}, {"n": 2}])
         assert await db.select(Stays.n).from_(Stays) == []
         assert await db.copy_into(Stays, [{"n": 1}, {"n": 2}], columns=[Stays.n]) == 2
     finally:
