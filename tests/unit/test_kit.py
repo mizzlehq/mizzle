@@ -76,6 +76,33 @@ def test_normalize_default(raw: str | None, expected: str | None) -> None:
 
 
 @pytest.mark.parametrize(
+    ("raw", "column_type", "expected"),
+    [
+        ("'x'::text", "text", "'x'"),
+        ("'x'::character varying", "character varying(5)", "'x'"),
+        ("'ab'::bpchar", "character(2)", "'ab'"),
+        ("'user'::role", "role", "'user'"),
+        ("'{}'::text[]", "text[]", "'{}'"),
+        ("'-1'::integer", "integer", "-1"),
+        ("'1 day'::interval", "interval", "'1 day'"),
+        # S17: a cast to another type converts: '00123'::int is 123 in a text column.
+        ("'00123'::integer", "text", "'00123'::integer"),
+        ("'1.9'::numeric::integer", "numeric", "'1.9'::numeric::integer"),
+        ("'x'::text::character varying", "character varying(9)", "'x'"),
+        ("'-1'::integer", "smallint", "-1"),  # how PostgreSQL prints -1 in a smallint column
+        ("'0101'::varbit", "bit(4)", "'0101'"),
+        ("'ab '::bpchar", "text", "'ab '::bpchar"),  # bpchar drops the trailing space
+        ("'0.1'::real", "numeric", "'0.1'::real"),  # real is not exactly 0.1
+        ("'1.9'::integer", "numeric", "'1.9'::integer"),  # not a whole number
+    ],
+)
+def test_normalize_default_keeps_a_cast_to_another_type(
+    raw: str, column_type: str, expected: str
+) -> None:
+    assert normalize_default(raw, column_type) == expected
+
+
+@pytest.mark.parametrize(
     ("raw", "expected"),
     [
         (

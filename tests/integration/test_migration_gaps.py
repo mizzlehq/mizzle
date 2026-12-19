@@ -1174,9 +1174,12 @@ async def test_a_cast_that_changes_the_value_stays_in_the_default(driver: Postgr
         short = text().default(sql("'abc'::varchar(1)"))
         whole = numeric().default(sql("1.9::int"))
         day = text().default(sql("now()::date::text"))
+        code = text().default(sql("'00123'::int"))  # S17: a cast on a literal converts too
+        rounded = numeric().default(sql("'1.9'::numeric::int"))
 
     desired = snap([Casts])
     await migrate(driver, empty_snapshot("postgresql"), desired)
     [row] = await execute(driver, "INSERT INTO mg.casts (id) VALUES (1) RETURNING *")
     assert (row["short"], row["whole"]) == ("a", Decimal("2"))
+    assert (row["code"], row["rounded"]) == ("123", Decimal("2"))
     assert len(cast(str, row["day"])) == 10  # 2026-12-20, not a full timestamp

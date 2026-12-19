@@ -291,8 +291,10 @@ def column_type(column: ColumnBase) -> str:
     return normalize_type(column.sql_type)
 
 
-def normalize_default(text: str | None) -> str | None:
-    """Make a default comparable: ``'user'::role`` -> ``'user'``, ``'-1'::integer`` -> ``-1``."""
+def normalize_default(text: str | None, column_type: str | None = None) -> str | None:
+    """Make a default comparable: ``'user'::role`` -> ``'user'``, ``'-1'::integer`` -> ``-1``.
+    With ``column_type``, only a cast to the column's own type goes (S17): ``'00123'::int``
+    in a text column is ``'123'``."""
     if text is None:
         return None
     text = _TIMESTAMPTZ_DEFAULT.sub(_utc_timestamptz, text.strip())
@@ -303,7 +305,15 @@ def normalize_default(text: str | None) -> str | None:
         # on the 2 alone, 1.9::int rounds and 'abc'::varchar(1) cuts. 'x'::type is how the
         # database prints a plain default, and the column's own type reads it the same.
         stripped = text
-        if cast and "(" not in cast.group() and _literal(text[: cast.start()]):
+        if (
+            cast
+            and "(" not in cast.group()
+            and _literal(text[: cast.start()])
+            and (
+                column_type is None
+                or _keeps_value(cast.group()[2:], column_type, text[: cast.start()])
+            )
+        ):
             stripped = text[: cast.start()]
         if stripped.startswith("(") and stripped.endswith(")") and stripped.count("(") == 1:
             stripped = stripped[1:-1]
@@ -334,6 +344,32 @@ def _closes_at_end(text: str, start: int) -> bool:
             if depth == 0:
                 return i == len(text) - 1
     return False
+
+
+# Types a literal can be cast between on its way to the column without changing: varchar
+# without a size is text, and varbit holds the same bits as bit.
+_SAME_VALUE = ({"text", "character varying"}, {"bit", "bit varying"})
+_WHOLE = {"smallint", "integer", "bigint", "numeric"}
+
+
+def _keeps_value(cast_type: str, column_type: str, literal: str) -> bool:
+    """Whether ``literal::cast_type`` stores the same as ``literal`` in a column of
+    ``column_type`` (no sizes on the cast): ``'x'::text`` in text or varchar(5), and
+    ``'-1'::integer`` in smallint, as PostgreSQL prints them; not ``'00123'::int`` in text."""
+
+    def base(sql_type: str) -> str:
+        sql_type = normalize_type(sql_type).replace('"', "")
+        return re.sub(r"\(\d+(?:,\s*\d+)?\)", "", sql_type)
+
+    cast, column = base(cast_type), base(column_type)
+    if cast == column or any({cast, column} <= family for family in _SAME_VALUE):
+        return True
+    quoted = _QUOTED_LITERAL.fullmatch(literal.strip())
+    number = quoted is not None and _CANONICAL_NUMBER.fullmatch(literal.strip()[1:-1])
+    fraction = "." in literal  # '1.9'::integer is an error, not 1.9
+    return (
+        bool(number) and cast in _WHOLE and column in _WHOLE and (cast == "numeric" or not fraction)
+    )
 
 
 def _literal(text: str) -> bool:
@@ -368,9 +404,10 @@ def column_default(column: ColumnBase, casing: Casing | None = None) -> str | No
         return None
     value = column.default_value
     c = compiler(casing)
+    sql_type = column_type(column)
     if isinstance(value, Node):
-        return normalize_default(c.visit(value))
-    return normalize_default(c.column_literal(column, column.encode(value)))
+        return normalize_default(c.visit(value), sql_type)
+    return normalize_default(c.column_literal(column, column.encode(value)), sql_type)
 
 
 # '2024-01-02 08:49:05+05:45'::timestamp with time zone: printed in the session time zone.

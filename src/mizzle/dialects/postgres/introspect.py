@@ -373,7 +373,7 @@ def _column(row: _Row) -> ColumnSnap:
         name=name,
         type=sql_type,
         not_null=not_null,
-        default=normalize_default(default),
+        default=normalize_default(default, sql_type),
     )
     if (collation := _collation(row)) is not None:
         column["collation"] = collation
@@ -796,7 +796,9 @@ async def _normalize_column_expressions(snapshot: Snapshot, read_back: _ReadBack
             if generated is not None:
                 generated["expression"] = str(row["e"])
             else:
-                column["default"] = normalize_default(str(row["e"]))  # as introspect does
+                column["default"] = normalize_default(
+                    str(row["e"]), column["type"]
+                )  # as introspect
 
 
 async def normalize_snapshot(conn: Connection, snapshot: Snapshot) -> Snapshot:

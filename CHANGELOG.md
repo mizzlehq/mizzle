@@ -3,7 +3,8 @@
 ## Unreleased
 
 - Fixed: a text default like `"00123"` lost its leading zeros, and a cast in a SQL
-  default (`5 / 2::numeric`, `1.9::int`, `'abc'::varchar(1)`) was dropped.
+  default (`5 / 2::numeric`, `1.9::int`, `'abc'::varchar(1)`, `'00123'::int`) was
+  dropped.
 - Fixed: `pull` wrote a domain named `double` as the built-in type.
 - Fixed: `pull --update` could record a change and then fail to write the file; the
   retry then said it was up to date.
@@ -15,7 +16,8 @@
 - Fixed: the editor finds columns of a one-line table, and completes names that
   need backticks with them.
 - Fixed: `copy_into()` on a table with a `custom()` column checks `columns=` and
-  every row before it inserts, as COPY does.
+  every row before it inserts, as COPY does. `copy_into()` reads each Pydantic
+  model once.
 - Docs: `.mizzle` code is colored. mizzle adds a `mizzle` language to Pygments.
 
 ## 0.4.1

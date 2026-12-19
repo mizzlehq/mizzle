@@ -194,8 +194,9 @@ class Dialect(Protocol):
     # -- schema snapshots (normalized so a schema and its database compare equal) -----
     def column_type(self, column: ColumnBase) -> str: ...
     def column_default(self, column: ColumnBase, casing: Casing | None) -> str | None: ...
-    def normalize_default(self, text: str | None) -> str | None:
-        """A SQL default expression as it compares in snapshots (casts normalized)."""
+    def normalize_default(self, text: str | None, column_type: str | None = None) -> str | None:
+        """A SQL default expression as it compares in snapshots (casts normalized; with
+        ``column_type``, only a cast to that type is dropped)."""
         ...
 
     def normalize_type(self, sql_type: str) -> str:
