@@ -213,11 +213,25 @@ class ColumnBase(ExprBase):
         element through the column. ``mizzle.pg.array`` delegates here."""
         item = self
 
+        def nested(value: object) -> bool:
+            # PostgreSQL arrays can have extra dimensions. A list that the
+            # element itself accepts (e.g. a vector) is still one value (B24).
+            return (
+                item.accepts is not None
+                and isinstance(value, list | tuple)
+                and not isinstance(value, item.accepts)
+            )
+
+        def convert(values: object, leaf: Callable[[object], object]) -> list[object]:
+            return [
+                convert(v, leaf) if nested(v) else leaf(v) for v in cast(Iterable[object], values)
+            ]
+
         def encode(values: object) -> object:
-            return [item.encode(v) for v in cast(Iterable[object], values)]
+            return convert(values, item.encode)
 
         def decode(values: object) -> object:
-            return [item.decode(v) for v in cast(Iterable[object], values)]
+            return convert(values, item.decode)
 
         column: ColumnBase = Column[list[object] | None](
             f"{self.sql_type}[]",

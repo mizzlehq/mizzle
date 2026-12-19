@@ -91,6 +91,15 @@ def column_type(column: ColumnBase) -> object:
         return Annotated[str, pydantic.Field(max_length=int(m.group(1)))]
     if base is Decimal and (m := _NUMERIC.fullmatch(column.sql_type)):
         digits, places = int(m.group(1)), int(m.group(2) or 0)
+        if places > digits:
+            # numeric(2,4) allows -0.0099 through 0.0099. Pydantic's max_digits
+            # also counts the leading fractional zeroes (B28).
+            bound = Decimal(1).scaleb(digits - places)
+            return Annotated[
+                Decimal,
+                pydantic.Field(decimal_places=places, gt=-bound, lt=bound),
+                pydantic.WrapValidator(_or_nan),
+            ]
         # NaN fits any numeric; Infinity only an unbounded one (Q4-13)
         return Annotated[
             Decimal,

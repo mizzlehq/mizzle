@@ -584,3 +584,48 @@ def test_rename_hints_and_flags_in_another_schema() -> None:
     same = StrictRenames({"app.posts": "app.articles"})
     assert same("table", "app", ["posts"], ["articles"]) == {"posts": "articles"}
     assert same.unused() == []
+
+
+def test_default_schema_cannot_shadow_table() -> None:
+    class First(Table, name="items"):
+        id = serial().primary_key()
+
+    class Second(Table, name="items", schema="public"):
+        other = serial()
+
+    with pytest.raises(SchemaError, match="items"):
+        build_snapshot([First, Second], dialect)
+
+
+@pytest.mark.parametrize("quote", ["'", '"', "$body$", "$$", "/*"])
+def test_migration_markers_inside_sql(quote: str) -> None:
+    end = "*/" if quote == "/*" else quote
+    body = f"SELECT {quote}first\n-- mizzle:no-transaction\n{BREAKPOINT}\nlast{end}"
+    first, second = parse_sql(format_sql([Statement(body), Statement("SELECT 2", False)]))
+    assert first.transactional and first.sql == body + ";"
+    assert not second.transactional
+
+
+def test_typegen_readonly_table() -> None:
+    from mizzle.kit.codegen import render_types_module
+    from mizzle.pg import integer
+
+    class Job(Table):
+        id = integer().generated_always_as_identity().primary_key()
+
+    source = render_types_module([Job])
+    compile(source, "job_types.py", "exec")
+
+
+def test_typegen_duplicate_class_names() -> None:
+    from mizzle.kit.codegen import render_types_module
+
+    def item(schema: str) -> type[Table]:
+        class Item(Table, schema=schema):
+            id = serial()
+
+        return Item
+
+    source = render_types_module([item("shop"), item("archive")])
+    for suffix in ("Row", "Insert", "Update"):
+        assert len(set(re.findall(rf"class (\w+{suffix})\(", source))) == 2

@@ -103,11 +103,12 @@ function wholeNumber(token: string): string {
 
 /** Convert what the user typed into the text form the server casts to the column type. */
 export function toDbText(column: Column, text: string): string {
-  if (column.type.endsWith("[]")) {
+  const type = column.base_type ?? column.type
+  if (type.endsWith("[]")) {
     const trimmed = text.trim()
     if (trimmed.startsWith("[")) {
       // Not JSON: the array's own text, "[0:1]={5,6}" with its bounds (S6-4).
-      return jsonArrayToPg(trimmed, column.type === "json[]" || column.type === "jsonb[]") ?? text
+      return jsonArrayToPg(trimmed, type === "json[]" || type === "jsonb[]") ?? text
     }
   }
   return text

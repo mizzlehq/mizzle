@@ -100,3 +100,17 @@ def test_enum_codec() -> None:
     assert Thing.colors.encode([Color.RED]) == ["red"]
     assert Thing.colors.decode(["red", "dark_blue"]) == [Color.RED, Color.DARK_BLUE]
     assert Thing.color.decode(None) is None
+
+
+def test_array_codecs_apply_at_matrix_leaves() -> None:
+    from datetime import UTC, datetime
+
+    from mizzle.pg import timestamp
+
+    colors = array(pg_enum(Color))
+    matrix = [[Color.RED, None], [Color.DARK_BLUE, Color.RED]]
+    labels = [["red", None], ["dark_blue", "red"]]
+    assert colors.encode(matrix) == labels
+    assert colors.decode(labels) == matrix
+    stamps = array(timestamp(tz=True))
+    assert stamps.decode([[datetime.max, None]]) == [[datetime.max.replace(tzinfo=UTC), None]]

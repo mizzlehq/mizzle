@@ -132,13 +132,18 @@ def _check_generated(column: ColumnBase) -> None:
         raise SchemaError(f"{column.qualified_name} is {what}; it cannot have on_update")
 
 
-def validate_tables(tables: Sequence[type[Table]], casing: Casing | None = None) -> None:
+def validate_tables(
+    tables: Sequence[type[Table]],
+    casing: Casing | None = None,
+    *,
+    default_schema: str | None = None,
+) -> None:
     """Check a schema for mistakes that would otherwise surface as confusing SQL errors."""
     registered = set(tables)
     seen: dict[tuple[str | None, str], type[Table]] = {}
     for table in tables:
         info = table.__table__
-        key = (info.schema, info.name)
+        key = (info.schema or default_schema, info.name)
         if key in seen:
             raise SchemaError(
                 f"{seen[key].__name__} and {table.__name__} both use table name {info.name!r}"

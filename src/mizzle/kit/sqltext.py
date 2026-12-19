@@ -5,6 +5,7 @@ hand-written migrations."""
 from __future__ import annotations
 
 import re
+from collections.abc import Iterator
 
 # PostgreSQL's dolq_start / dolq_cont: any non-ASCII character counts as a letter.
 _DOLLAR = re.compile(r"\$[A-Za-z_\x80-\U0010ffff][A-Za-z0-9_\x80-\U0010ffff]*\$|\$\$")
@@ -91,6 +92,21 @@ def _skip(text: str, i: int) -> int | None:
         close = text.find(tag.group(0), i + len(tag.group(0)))
         return len(text) if close == -1 else close + len(tag.group(0))
     return _comment_end(text, i)
+
+
+def standalone_comments(text: str) -> Iterator[tuple[int, int]]:
+    """Offsets of whole-line -- comments outside strings, identifiers and block comments."""
+    i = 0
+    while i < len(text):
+        end = _skip(text, i)
+        if end is None:
+            i += 1
+            continue
+        if text.startswith("--", i):
+            start = max(text.rfind("\n", 0, i), text.rfind("\r", 0, i)) + 1
+            if not text[start:i].strip():
+                yield start, end
+        i = end
 
 
 def split_statements(text: str) -> list[str]:

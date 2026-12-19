@@ -331,6 +331,9 @@ class Compiler:
         """``node`` next to ``other`` in an operator. PostgreSQL types the parameters of
         raw SQL from ``other``, so one ``sql("{}", x)`` used next to an integer and next
         to text gets a parameter for each."""
+        if isinstance(node, BinaryOp | Between | InList | Postfix):
+            # Comparisons do not associate: (a = b) = false needs the parentheses.
+            return f"({self.visit(node)})"
         if not isinstance(node, Raw):
             return self.operand(node)
         if isinstance(other, Cast):
@@ -475,11 +478,11 @@ class Compiler:
         args = ", ".join(self.visit(a) for a in node.args)
         text = f"{node.name}({'DISTINCT ' if node.distinct else ''}{args})"
         if isinstance(node, Aggregate):
-            if node.filter_ is not None:
-                text += f" FILTER (WHERE {self.visit(node.filter_)})"
             if node.within_group_:
                 ordered = ", ".join(self.visit(item) for item in node.within_group_)
                 text += f" WITHIN GROUP (ORDER BY {ordered})"
+            if node.filter_ is not None:
+                text += f" FILTER (WHERE {self.visit(node.filter_)})"
         return text
 
     def visit_Star(self, _node: Star) -> str:

@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+- COPY resolves table aliases to the physical table and schema. Bulk upserts
+  run Python update hooks only for actual batches. Cancelling a pool shutdown
+  no longer leaves idle connections open.
+- Migration directives inside SQL literals and block comments stay inert.
+  Schema validation catches duplicate default-schema tables. Migrations handle
+  enum name collisions, views of replaced enums and generated columns whose
+  source changes type or collation.
+- Queries support filtered ordered-set aggregates and nested comparisons.
+  Direct array reads and writes apply scalar converters across dimensions.
+  Pydantic accepts numeric scales larger than the precision.
+- Studio preserves plain JSON documents that PostgreSQL cannot convert to
+  JSONB and keeps JSON strings intact in arrays of domains.
+- Schema files distinguish dotted enum names from qualified references.
+  Type generation handles read-only tables and duplicate class names.
+
 - Related rows preserve multidimensional arrays and return time zone aware
   timestamps in UTC. Relations reject keys from unrelated tables, and default
   Pydantic update models omit every column in a composite primary key.

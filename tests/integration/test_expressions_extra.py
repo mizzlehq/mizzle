@@ -293,3 +293,15 @@ async def test_string_keys_are_rejected(db: Database) -> None:
     ):
         with pytest.raises(QueryError, match="not a single string"):
             call()
+
+
+async def test_filtered_percentile(db: Database) -> None:
+    await seed(db)
+    expr = percentile_cont(0.5, Users.id).filter(eq(Users.id, 1))
+    assert await db.select(expr).from_(Users) == [(1.0,)]
+
+
+async def test_nested_boolean_comparison(db: Database) -> None:
+    await seed(db)
+    query = db.select(Users.id).from_(Users).where(eq(eq(Users.id, 1), False))
+    assert await query.order_by(Users.id) == [(2,), (3,)]

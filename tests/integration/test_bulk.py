@@ -169,3 +169,37 @@ async def test_timestamptz_infinity_is_aware_everywhere(db: Database) -> None:
         await db.select({"at": Users.created_at}).from_(Users).where(eq(Users.created_at, top))
     )
     assert len(selected) == 3  # stored as infinity, so equal to the infinity read back
+
+
+async def test_copy_alias_uses_physical_table(db: Database) -> None:
+    from mizzle import alias
+
+    async with db.transaction() as tx:
+        await tx.execute(sql("CREATE TEMP TABLE archive (n int, label text) ON COMMIT DROP"))
+        target = alias(Rows, "archive")
+        assert (
+            await tx.copy_into(target, [{"n": 1, "label": "a"}], columns=[target.n, target.label])
+            == 1
+        )
+        assert await tx.execute(sql("SELECT n FROM archive")) == []
+        assert await tx.select(Rows.n).from_(Rows) == [(1,)]
+
+
+async def test_upsert_hook_only_runs_for_real_batches(db: Database) -> None:
+    calls: list[int] = []
+
+    def revision() -> str:
+        calls.append(len(calls) + 1)
+        return str(calls[-1])
+
+    class Item(Table, name="bulk_rows"):
+        n = integer().not_null()
+        label = text().on_update(revision)
+
+    template = db.insert(Item).on_conflict_do_update(target=Item.n, set_={"n": excluded(Item.n)})
+    await db.insert_many(Item, [], on_conflict=template)
+    assert calls == []
+    values = [{"n": 1, "label": "a"}, {"n": 2, "label": "b"}]
+    await db.insert_many(Item, values)
+    result = await db.insert_many(Item, values, on_conflict=template, returning=True, batch_size=1)
+    assert [item.label for item in result] == ["1", "2"]

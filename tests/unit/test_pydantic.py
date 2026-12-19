@@ -335,3 +335,15 @@ def test_update_excludes_table_primary_key() -> None:
     assert set(update_model(Member).model_fields) == {"bio"}
     assert set(update_model(Member, include=["org"]).model_fields) == {"org"}
     assert set(insert_model(Member).model_fields) == {"org", "user_id", "bio"}
+
+
+def test_scale_larger_than_precision() -> None:
+    class PriceFraction(Table):
+        n = numeric(2, 4).not_null()
+
+    model = select_model(PriceFraction)
+    for value in ("0.0012", "-0.0099", "0.0000", "0.00120"):
+        assert model(n=value).model_dump()["n"] == Decimal(value)
+    for value in ("0.01", "-0.0100", "0.00001"):
+        with pytest.raises(pydantic.ValidationError):
+            model(n=value)

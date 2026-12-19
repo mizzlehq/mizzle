@@ -67,7 +67,7 @@ from mizzle.core.steps import (
     SetTableSchema,
     Step,
 )
-from mizzle.dialects.postgres.ddl import enum_type
+from mizzle.dialects.postgres.ddl import MAX_IDENTIFIER, enum_type
 
 type RenameKind = Literal["table", "column", "value"]
 
@@ -233,6 +233,12 @@ def _diff_enums(
     """Enum steps. Returns the enums that are created again (values removed or reordered),
     as {type name as columns spell it: the name the old type is renamed to}."""
     replaced: dict[str, str] = {}
+    taken = {
+        k
+        for snapshot in (old, new)
+        for group in (snapshot["enums"], snapshot["tables"], snapshot.get("views", {}))
+        for k in group
+    }
     for k, enum in new["enums"].items():
         before = old["enums"].get(k)
         if before is None:
@@ -250,7 +256,8 @@ def _diff_enums(
         if removed or [v for v in new_values if v in old_values] != old_values:
             # PostgreSQL cannot drop or move an enum value: the type is made again and its
             # columns converted through text.
-            old_name = f"{name}__mizzle_old"[:MAX_ENUM_NAME]
+            old_name = _temporary_enum_name(schema, name, taken)
+            taken.add(key(schema, old_name))
             plan.enums.append(ReplaceEnum(enum, old_name, tuple(removed)))
             plan.drop_enums.append(DropEnum(schema, old_name))
             replaced[enum_type(schema, name)] = enum_type(schema, old_name)
@@ -272,7 +279,16 @@ def _diff_enums(
     return replaced
 
 
-MAX_ENUM_NAME = 63
+def _temporary_enum_name(schema: str, name: str, taken: set[str]) -> str:
+    """Leave space for the suffix in PostgreSQL's byte limit (S45)."""
+    suffix = "__mizzle_old"
+    n = 1
+    while True:
+        prefix = name.encode()[: MAX_IDENTIFIER - len(suffix)].decode(errors="ignore")
+        if key(schema, prefix + suffix) not in taken:
+            return prefix + suffix
+        n += 1
+        suffix = f"__mizzle_old_{n}"
 
 
 def _retype_replaced(
@@ -498,7 +514,11 @@ def _diff_table(
     retyped = [
         c
         for c, col in new["columns"].items()
-        if c in old["columns"] and old["columns"][c]["type"] != col["type"]
+        if c in old["columns"]
+        and (
+            old["columns"][c]["type"] != col["type"]
+            or old["columns"][c].get("collation") != col.get("collation")
+        )
     ]
     if rebuilt := [
         c
@@ -552,9 +572,12 @@ def _diff_table(
     for cname, column in new["columns"].items():
         before = old["columns"].get(cname)
         if before is None:
-            (plan.add_rebuilt if cname in rebuilt else plan.add_columns).append(
-                AddColumn(schema, name, column)
+            # A newly generated column can block the same ALTER as an existing one.
+            generated = column.get("generated")
+            late = cname in rebuilt or (
+                generated is not None and _mentions(generated["expression"], retyped)
             )
+            (plan.add_rebuilt if late else plan.add_columns).append(AddColumn(schema, name, column))
             continue
         old_default = before["default"]
         old_identity, new_identity = before.get("identity"), column.get("identity")
@@ -602,9 +625,13 @@ def _diff_table(
             plan.alter_columns.append(
                 AlterColumnIdentity(schema, name, cname, old_identity, new_identity, column["type"])
             )
-    for cname in old["columns"]:
+    for cname, previous in old["columns"].items():
         if cname not in new["columns"]:
-            plan.drop_columns.append(DropColumn(schema, name, cname))
+            generated = previous.get("generated")
+            early = generated is not None and _mentions(generated["expression"], retyped)
+            (plan.drop_rebuilt if early else plan.drop_columns).append(
+                DropColumn(schema, name, cname)
+            )
 
     if bool(old.get("unlogged")) != bool(new.get("unlogged")):
         plan.table_options.append(SetTableLogged(schema, name, bool(new.get("unlogged"))))
@@ -910,6 +937,16 @@ def _diff_views(old: Snapshot, new: Snapshot, plan: _Plan, touched: set[str]) ->
     before, after = old.get("views", {}), new.get("views", {})
     redo = {k for k, v in before.items() if k not in after or _view_key(after[k]) != _view_key(v)}
     names = set(touched)
+    # A view can depend on a replaced enum directly, without reading a table (S46).
+    for step in plan.enums:
+        if isinstance(step, ReplaceEnum):
+            names.add(step.enum["name"])
+            replaced = enum_type(step.enum["schema"], step.enum["name"])
+            redo.update(
+                k
+                for k, view in before.items()
+                if any(c["type"].removesuffix("[]") == replaced for c in view["columns"].values())
+            )
     while True:  # views using what changes, and views using those
         names |= {before[k]["name"] for k in redo}
         more = {k for k, v in before.items() if k not in redo and _mentions(v["definition"], names)}

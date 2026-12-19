@@ -93,3 +93,16 @@ async def test_a_cancelled_waiter_passes_its_connection_on() -> None:
     waiting.cancel()  # ...which is cancelled before it runs
     await asyncio.gather(waiting, return_exceptions=True)
     assert pool.idle_size() == 1 and pool.in_use() == 0
+
+
+async def test_cancelled_close_can_be_awaited_again() -> None:
+    pool, opened = fake_pool(max_size=2)
+    held = await pool.acquire(None)
+    await pool.release(*await pool.acquire(None))
+    closing = asyncio.create_task(pool.close())
+    await asyncio.sleep(0)
+    closing.cancel()
+    await asyncio.gather(closing, return_exceptions=True)
+    await pool.release(*held)
+    await pool.close()
+    assert pool.size() == 0 and all(c.closed for c in opened)

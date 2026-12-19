@@ -28,7 +28,7 @@ from contextlib import (
     contextmanager,
     nullcontext,
 )
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Literal, Self, final, overload
 
 from mizzle.core.compiler import CompiledQuery
@@ -50,6 +50,7 @@ from mizzle.core.query.select import SelectBase
 from mizzle.core.schema.column import ColumnBase
 from mizzle.core.schema.table import Table, validate_tables
 from mizzle.core.schema.view import View
+from mizzle.core.sql.alias import real_table
 from mizzle.core.sql.nodes import Identifier, Node, Raw
 from mizzle.core.sql.raw import sql as sql_raw
 from mizzle.dialects.base import (
@@ -449,7 +450,8 @@ class Session(QueryBuilder):
         first = next(it, None)
         if first is None:
             return 0
-        info = table.__table__
+        # COPY has no AS clause. Keep the alias for column validation only (B27).
+        info = real_table(table).__table__
         # Each row becomes a dict once: a model's serializers run once, and one that
         # drains an iterator gave [] the second time (B16).
         first_values = as_mapping(first, table)
@@ -594,7 +596,17 @@ class Session(QueryBuilder):
             template = evolve(template, runner=tx)
             # Bind parameters the conflict clause takes (DO UPDATE SET values, WHERE).
             no_values: dict[str, object] = {}
-            reserved = len(tx.compile(evolve(template, rows=(no_values,))).params)
+            sizing = evolve(template, rows=(no_values,))
+            conflict = template.conflict
+            if conflict is not None and conflict.action == "update":
+                # Each Python hook binds one value. Reserve its slot without
+                # running it for the dummy row (even on empty input, B23).
+                values = dict(conflict.set_)
+                for attr, column in table.__table__.columns.items():
+                    if callable(column.on_update_value):
+                        values.setdefault(attr, None)
+                sizing = evolve(sizing, conflict=replace(conflict, set_=values))
+            reserved = len(tx.compile(sizing).params)
             allow_identity = template.overriding is not None
             batches = _insert_batches(
                 table,
@@ -1246,10 +1258,11 @@ class Database(Session):
         tracer: Tracer | None = None,
         driver: Driver | None = None,
     ) -> None:
-        validate_tables(schema, casing)
+        dialect = dialect or PostgresDialect()
+        validate_tables(schema, casing, default_schema=dialect.default_schema)
         self.tables = tuple(schema)
         super().__init__(
-            dialect=dialect or PostgresDialect(),
+            dialect=dialect,
             driver=driver,
             casing=casing,
             logger=logger,

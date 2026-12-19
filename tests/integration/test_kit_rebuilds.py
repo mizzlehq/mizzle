@@ -32,6 +32,19 @@ from tests.integration.test_kit_unmanaged import (
 __all__ = ["kit_url"]  # fixture
 
 
+async def test_saved_migration_keeps_literal_in_transaction(kit_url: str) -> None:
+    from mizzle.kit.journal import format_sql, parse_sql
+
+    await execute(kit_url, "CREATE TABLE notes (body text)")
+    statements = [
+        Statement("INSERT INTO notes VALUES ($body$first\n-- mizzle:no-transaction\nlast$body$)"),
+        Statement("SELECT 1 / 0"),
+    ]
+    with pytest.raises(DatabaseError, match="22012"):
+        await apply(kit_url, parse_sql(format_sql(statements)))
+    assert (await fetch_one(kit_url, "SELECT count(*) FROM notes"))[0] == 0
+
+
 async def test_recreated_view_keeps_column_comments_defaults_and_grantors(
     kit_url: str, pg_url: str
 ) -> None:
@@ -475,3 +488,47 @@ async def test_migrate_enum_with_quoted_or_builtin_name(kit_url: str, name: str)
     )
     assert tuple(result) == ("warm", "{warm}", 2)
     await migrate(kit_url, reordered, empty_snapshot("postgresql"))
+
+
+@pytest.mark.parametrize("name", ["e" * 63, "界" * 21, "status"])
+async def test_enum_replacement_name(kit_url: str, name: str) -> None:
+    from mizzle.kit.dsl import to_snapshot
+
+    src = f"enum `{name}` {{ a, b }}\nenum status__mizzle_old {{ c }}\ntable demo {{ v `{name}` }}"
+    old = to_snapshot(src)
+    await migrate(kit_url, empty_snapshot("postgresql"), old)
+    await execute(kit_url, "INSERT INTO demo VALUES ('a')")
+    await migrate(kit_url, old, to_snapshot(src.replace("a, b", "b, a")))
+    assert (await fetch_one(kit_url, "SELECT v FROM demo"))[0] == "a"
+
+
+@pytest.mark.parametrize("modifier", ["", "@materialized"])
+async def test_view_of_replaced_enum(kit_url: str, modifier: str) -> None:
+    from mizzle.kit.dsl import to_snapshot
+
+    src = f"enum mood {{ a, b }}\nview v {modifier} {{ v mood }} as (SELECT 'a'::mood AS v)"
+    old = to_snapshot(src)
+    await migrate(kit_url, empty_snapshot("postgresql"), old)
+    await migrate(kit_url, old, to_snapshot(src.replace("a, b", "b, a")))
+    assert (await fetch_one(kit_url, "SELECT v FROM v"))[0] == "a"
+
+
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [
+        ("n int", "n bigint\n doubled bigint @generated(n * 2)"),
+        ("n int\n doubled bigint @generated(n * 2)", "n bigint"),
+        (
+            'n text @collate("C")\n folded text @generated(lower(n))',
+            'n text @collate("POSIX")\n folded text @generated(lower(n))',
+        ),
+    ],
+)
+async def test_generated_column_order(kit_url: str, before: str, after: str) -> None:
+    from mizzle.kit.dsl import to_snapshot
+
+    old, new = (to_snapshot(f"table demo {{\n {cols}\n}}") for cols in (before, after))
+    await migrate(kit_url, empty_snapshot("postgresql"), old)
+    await execute(kit_url, "INSERT INTO demo(n) VALUES ('5')")
+    await migrate(kit_url, old, new)
+    assert (await fetch_one(kit_url, "SELECT n::text FROM demo"))[0] == "5"

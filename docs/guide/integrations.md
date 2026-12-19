@@ -198,6 +198,11 @@ uses the same `mizzle.toml` and database URL as the other commands.
 columns), `<Table>Insert` for the values of a new row, and `<Table>Update` for a partial
 update.
 
+When two table classes share a name, `typegen` prefixes their generated types
+with the schema name. For example, `Item` in `shop` and `archive` produces
+`ShopItemRow` and `ArchiveItemRow`. A table with only generated columns has
+empty insert and update types.
+
 ```python
 class NotesInsert(TypedDict):
     owner_id: NotRequired[uuid.UUID]

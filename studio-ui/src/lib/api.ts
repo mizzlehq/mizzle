@@ -1,6 +1,7 @@
 export type Column = {
   name: string
   type: string
+  base_type?: string
   not_null: boolean
   default: string | null
 }

@@ -698,7 +698,7 @@ class _Named(Protocol):
 # A browser reads a JSON number as a double: past 2**53 an integer is no longer exact.
 _EXACT_INT = 2**53
 # Each row as the server's JSON text, decoded by ``_row_json``.
-_ROW = "pg_catalog.to_jsonb(t.*)::pg_catalog.text"
+_ROW = "pg_catalog.to_json(t.*)::pg_catalog.text"
 # Columns sent as their exact text: a JSON value or a numeric decoded into the browser's
 # doubles lost digits (1.50 -> 1.5) and turned big numbers inside JSON into strings, which
 # an edit then wrote back (S1, S3).
@@ -716,28 +716,28 @@ def _row_sql(base: Mapping[str, str], texts: Collection[str] = ()) -> str:
     (hstore): to_jsonb's JSON for them is not their input syntax, so a save failed (S7-4)."""
     pairs: list[str] = []
     for name, t in base.items():
-        label, ref = literal(name), f"t.{quote(name)}::pg_catalog.text"
+        column = f"t.{quote(name)}"
+        ref = f"{column}::pg_catalog.text"
+        value = column
         if _EXACT_TEXT.fullmatch(t) or name in texts:
-            pairs.append(f"{label}, {ref}")
+            # Cast before building the row. Valid json need not fit jsonb (B26).
+            value = ref
         elif t.endswith("[]") or _FLOAT.fullmatch(t):
             changed = [f"{ref} OPERATOR(pg_catalog.~~) '[%'"] if t.endswith("[]") else []
             if _FLOAT.fullmatch(t):
                 changed.append(f"{ref} OPERATOR(pg_catalog.~) '(^|[{{,])-0($|[,}}])'")
-            pairs.append(f"{label}, CASE WHEN {' OR '.join(changed)} THEN {ref} END")
+            value = (
+                f"CASE WHEN {' OR '.join(changed)} THEN pg_catalog.to_jsonb({ref}) "
+                f"ELSE pg_catalog.to_jsonb({column}) END"
+            )
+        pairs.append(f"{literal(name)}, {value}")
     if not pairs:
         return _ROW
-    # A NULL here is stripped, leaving to_jsonb's own value (NULL, or the plain array).
     parts = [
-        "pg_catalog.jsonb_strip_nulls(pg_catalog.jsonb_build_object("
-        + ", ".join(pairs[i : i + _PAIRS])
-        + "))"
+        "pg_catalog.jsonb_build_object(" + ", ".join(pairs[i : i + _PAIRS]) + ")"
         for i in range(0, len(pairs), _PAIRS)
     ]
-    return (
-        "("
-        + " OPERATOR(pg_catalog.||) ".join(["pg_catalog.to_jsonb(t.*)", *parts])
-        + ")::pg_catalog.text"
-    )
+    return "(" + " OPERATOR(pg_catalog.||) ".join(parts) + ")::pg_catalog.text"
 
 
 def _exact_int(text: str) -> int | str:
@@ -751,7 +751,7 @@ def _exact_float(text: str) -> float | str:
 
 
 def _row_json(text: str) -> JSON:
-    """A ``to_jsonb(t.*)::text`` row, with every number a double cannot hold kept as its
+    """A JSON row, with every number a double cannot hold kept as its
     exact text. Decoding through ``float`` showed ``numeric(40,20)`` values rounded (B71)."""
     return cast(JSON, json.loads(text, parse_int=_exact_int, parse_float=_exact_float))
 
@@ -798,8 +798,17 @@ async def tables(studio: Studio, _request: Request) -> Response:
     listed: list[dict[str, object]] = []
     for t in loaded.values():
         _, base = await studio.table(t["schema"], t["name"])
+        columns = {
+            name: {**col, "base_type": base[name]} if base[name] != col["type"] else col
+            for name, col in t["columns"].items()
+        }
         listed.append(
-            {**t, "unsortable": _unsortable(base), "read_only": studio.read_only_columns(t)}
+            {
+                **t,
+                "columns": columns,
+                "unsortable": _unsortable(base),
+                "read_only": studio.read_only_columns(t),
+            }
         )
     return JSONResponse({"tables": listed, "enums": studio.enums})
 

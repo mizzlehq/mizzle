@@ -678,3 +678,16 @@ def test_dotted_table_names(ref: str) -> None:
         [fk] = snap["tables"]["public.orders"]["foreign_keys"].values()
         assert (fk["ref_schema"], fk["ref_table"]) == (schema, name)
         round_trip(snap)
+
+
+def test_dotted_enum_names(tmp_path: Path) -> None:
+    source = (
+        "enum `shop.status` { draft, ready }\nenum shop.status { cold, hot }\n"
+        "table items {\n a `shop.status` @default(ready)\n b shop.status[]\n}"
+    )
+    snap = to_snapshot(source)
+    cols = snap["tables"]["public.items"]["columns"]
+    assert cols["a"]["type"] == '"shop.status"'
+    assert cols["b"]["type"] == "shop.status[]"
+    assert python_snapshot(tmp_path, source)["tables"] == snap["tables"]
+    round_trip(snap)

@@ -21,7 +21,7 @@ from typing import NotRequired, TypedDict, cast
 from mizzle.core.errors import MigrationError
 from mizzle.core.snapshot import Snapshot, empty_snapshot
 from mizzle.core.steps import Statement
-from mizzle.kit.sqltext import transaction_control
+from mizzle.kit.sqltext import standalone_comments, transaction_control
 
 BREAKPOINT = "-- mizzle:breakpoint"
 NO_TRANSACTION = "-- mizzle:no-transaction"
@@ -68,12 +68,21 @@ def comment(text: str) -> str:
 
 def parse_sql(text: str) -> list[Statement]:
     statements: list[Statement] = []
-    for chunk in re.split(rf"^{re.escape(BREAKPOINT)}\s*$", text, flags=re.MULTILINE):
-        lines = chunk.strip().splitlines()
-        if all(not line.strip() or line.strip().startswith("--") for line in lines):
-            continue  # nothing but comments
-        transactional = NO_TRANSACTION not in (line.strip() for line in lines)
-        statements.append(Statement(chunk.strip(), transactional))
+    start, transactional = 0, True
+
+    def append(chunk: str) -> None:
+        if any(line.strip() and not line.strip().startswith("--") for line in chunk.splitlines()):
+            statements.append(Statement(chunk.strip(), transactional))
+
+    # A directive inside a stored literal must never change transaction boundaries (B31).
+    for left, right in standalone_comments(text):
+        marker = text[left:right].strip()
+        if marker == BREAKPOINT:
+            append(text[start:left])
+            start, transactional = right, True
+        elif marker == NO_TRANSACTION:
+            transactional = False
+    append(text[start:])
     return statements
 
 

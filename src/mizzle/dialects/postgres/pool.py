@@ -29,6 +29,7 @@ MAX_QUERIES: Final = 50_000
 @final
 class Pool:
     __slots__ = (
+        "_close_task",
         "_closing",
         "_connect",
         "_generation",
@@ -73,6 +74,7 @@ class Pool:
         self._generation = 0  # bumped by expire(): older connections are not reused
         self._idle_timer: asyncio.TimerHandle | None = None
         self._closing = False
+        self._close_task: asyncio.Task[None] | None = None
         self._released: asyncio.Event | None = None  # close() waits on it
 
     # -- sizes ---------------------------------------------------------------------------
@@ -292,9 +294,13 @@ class Pool:
 
     async def close(self) -> None:
         """Wait for the connections in use to come back, then close them all."""
-        if self._closing:
-            return
-        self._closing = True
+        if self._close_task is None:
+            self._closing = True
+            self._close_task = asyncio.create_task(self._close_all())
+        # Cancelling one caller must not strand the idle connections (P03).
+        await asyncio.shield(self._close_task)
+
+    async def _close_all(self) -> None:
         if self._idle_timer is not None:
             self._idle_timer.cancel()
             self._idle_timer = None

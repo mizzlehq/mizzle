@@ -43,3 +43,10 @@ test("JSON array elements stay JSON documents (B20)", () => {
     )
   }
 })
+
+test("domains use the underlying JSON array conversion", () => {
+  for (const type of ["doc[]", "documents"]) {
+    const domain = { ...column(type), base_type: "jsonb[]" }
+    assert.equal(toDbText(domain, '["true","42"]'), toDbText(column("jsonb[]"), '["true","42"]'))
+  }
+})

@@ -138,6 +138,10 @@ Views need a query in `as (...)`. Declare foreign keys on the underlying tables.
 Enum labels must be unique. An empty enum such as `enum status {}` can receive
 labels in a later migration.
 
+Use `shop.status` for the enum `status` in the `shop` schema. To refer to
+an enum whose name contains a literal dot, quote the whole name in both
+the declaration and the column type, as in `` state `shop.status` ``.
+
 When an enum shares a built-in type's name, the plain name refers to the enum.
 For example, with `enum integer { one, two }`, use `value integer` for the enum
 and `` count `integer` `` for a PostgreSQL integer.

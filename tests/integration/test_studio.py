@@ -2102,3 +2102,27 @@ def test_key_lookups_keep_the_index_and_the_type_semantics(
         assert "Index" in plan[0][0] and "Seq Scan" not in str(plan), plan
     finally:
         _sql(client, "drop table st_big, st_ci, st_onum")
+
+
+def test_plain_json_never_cast_to_jsonb(client: TestClient) -> None:
+    _sql(client, "create table st_json_plain(id int primary key, doc json, extra text)")
+    try:
+        doc = r'{"c":"\u0000","v":1e200000}'
+        path = "/api/tables/public/st_json_plain"
+        result = client.post(path + "/rows", json={"values": {"id": 1, "doc": doc}}, headers=AUTH)
+        assert result.status_code == 201, result.text
+        assert _rows(client, "st_json_plain") == [{"id": 1, "doc": doc, "extra": None}]
+        export = client.get(path + "/export?format=json", headers=AUTH)
+        assert export.status_code == 200 and doc in export.text
+    finally:
+        _sql(client, "drop table st_json_plain")
+
+
+def test_studio_reports_array_domain_base(client: TestClient) -> None:
+    _sql(client, "create domain st_json_doc as jsonb; create table st_docs(a st_json_doc[])")
+    try:
+        tables = client.get("/api/tables", headers=AUTH).json()["tables"]
+        col = next(t for t in tables if t["name"] == "st_docs")["columns"]["a"]
+        assert col["type"] == "st_json_doc[]" and col["base_type"] == "jsonb[]"
+    finally:
+        _sql(client, "drop table st_docs; drop domain st_json_doc")

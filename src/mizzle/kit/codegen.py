@@ -10,6 +10,7 @@ import keyword
 import re
 import unicodedata
 import uuid
+from collections import Counter
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 
 import mizzle
@@ -771,13 +772,20 @@ def render_types_module(tables: Sequence[type[Table]]) -> str:
     Views are left out: read them through queries, never write them."""
     imports: set[str] = set()
     blocks: list[str] = []
+    names = Counter(t.__name__ for t in tables if not issubclass(t, View))
+    taken = set(names)
     for table in tables:
         if issubclass(table, View):  # read through queries, never written
             continue
         columns = table.__table__.columns
-        row = [f"class {table.__name__}Row(TypedDict):"]
-        insert = [f"class {table.__name__}Insert(TypedDict):"]
-        update = [f"class {table.__name__}Update(TypedDict, total=False):"]
+        name = table.__name__
+        if names[name] > 1:
+            schema = table.__table__.schema or "public"
+            name = _unique(_class_name(schema) + name, taken)
+            taken.add(name)
+        row = [f"class {name}Row(TypedDict):"]
+        insert = [f"class {name}Insert(TypedDict):"]
+        update = [f"class {name}Update(TypedDict, total=False):"]
         for attr, column in columns.items():
             py = _py_type(column, imports)
             row.append(f"    {attr}: {py}")
@@ -787,6 +795,9 @@ def render_types_module(tables: Sequence[type[Table]]) -> str:
                 f"    {attr}: {py if column.required_on_insert else f'NotRequired[{py}]'}"
             )
             update.append(f"    {attr}: {py}")
+        if len(insert) == 1:  # a table made entirely of generated columns
+            insert.append("    pass")
+            update.append("    pass")
         blocks += ["\n".join(row), "\n".join(insert), "\n".join(update)]
     body = "\n\n\n".join(blocks)
     # Only what the body uses: strict checkers flag unused imports.

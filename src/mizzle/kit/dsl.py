@@ -152,6 +152,7 @@ class _Column:
     line: int
     type: str  # a builder name, an enum, or (quoted) a type as SQL prints it
     args: list[int]
+    enum_key: str  # preserve the identifier boundaries even for a literal dot
     quoted_type: bool = False
     array: bool = False
     nullable: bool = False
@@ -286,7 +287,7 @@ class _Parser:
                 return found
             if tok.text == "enum":
                 schema, name = self.qname("an enum name")
-                key = _key(schema, name)
+                key = _key_text(schema, name)
                 if key in found.enums:
                     raise self.error(tok.line, f"enum {key!r} is defined twice")
                 found.enums[key] = (schema, name, self.enum_values(name, tok.line), tok.line)
@@ -382,7 +383,14 @@ class _Parser:
         name = self.ident("a column name")
         quoted = self.peek().kind == "quoted"
         schema, type_name = self.qname("a type")
-        column = _Column(name, line, _key(schema, type_name), [], quoted_type=quoted and not schema)
+        column = _Column(
+            name,
+            line,
+            _key(schema, type_name),
+            [],
+            _key_text(schema, type_name),
+            quoted_type=quoted and not schema,
+        )
         if not column.quoted_type and self.accept("("):
             column.args.append(self.number())
             while self.accept(","):
@@ -761,7 +769,7 @@ class _Builder:
     def is_enum(self, c: _Column) -> bool:
         # Pull quotes the SQL type when an enum has the same name as a built-in (S30).
         # Names like `My Role` still need their backticks to denote the enum itself.
-        return c.type in self.enums and not (
+        return c.enum_key in self.enums and not (
             c.quoted_type and (c.type in BUILTIN_TYPES or _builtin(c.type, [], None) is not None)
         )
 
@@ -769,7 +777,7 @@ class _Builder:
         if self.is_enum(c):
             if c.args:
                 raise self.error(c.line, f"enum {c.type!r} takes no size")
-            cls, schema, type_name = self.enums[c.type]
+            cls, schema, type_name = self.enums[c.enum_key]
             return cast(Column[object], pg.pg_enum(cls, name, type_name=type_name, schema=schema))
         if c.quoted_type:
             return cast(Column[object], pg.custom(c.type, name))  # as SQL prints it
@@ -783,7 +791,7 @@ class _Builder:
 
     def default(self, c: _Column, raw: str) -> ExprBase | enum.StrEnum:
         if self.is_enum(c) and not c.array and re.fullmatch(r"\w+", raw):
-            cls = self.enums[c.type][0]
+            cls = self.enums[c.enum_key][0]
             if raw not in [str(m) for m in cls]:
                 raise self.error(c.line, f"{raw!r} is not a value of enum {c.type!r}")
             return cls(raw)

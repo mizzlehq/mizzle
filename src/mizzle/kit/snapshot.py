@@ -57,7 +57,7 @@ def build_snapshot(
     objects: Sequence[SchemaObject] = (),
 ) -> Snapshot:
     """``tables`` may include views; ``objects`` are roles and standalone enum types."""
-    validate_tables(tables, casing)
+    validate_tables(tables, casing, default_schema=dialect.default_schema)
     snapshot = empty_snapshot(dialect.name, str(uuid.uuid4()))
     snapshot["prev_id"] = prev_id
     default_schema = dialect.default_schema
