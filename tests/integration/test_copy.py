@@ -189,6 +189,89 @@ async def test_copy_into_checks_columns_before_falling_back_to_insert(
             await conn.execute("DROP TABLE copy_stays", [])
 
 
+class TaggedStays(Table, name="copy_stays"):
+    id = serial().primary_key()
+    n = integer().not_null()
+    nights = custom("int4range")
+    tag = integer().default_fn(lambda: 99)
+
+
+async def test_copy_into_fallback_rows_may_rely_on_python_defaults(
+    db: Database, driver: PostgresDriver
+) -> None:
+    # B15: the fallback's row check looked at the given keys before defaults, so a row
+    # leaving a default_fn column out was refused; COPY accepts it.
+    async with driver.acquire() as conn:
+        await conn.execute(
+            "DROP TABLE IF EXISTS copy_stays; CREATE TABLE copy_stays"
+            " (id serial PRIMARY KEY, n int NOT NULL, nights int4range, tag int)",
+            [],
+        )
+    try:
+        t = TaggedStays
+        assert await db.copy_into(t, [{"n": 1}, {"n": 2}], columns=[t.n, t.tag]) == 2
+        assert await db.copy_into(t, [{"n": 3}, {"n": 4, "tag": 7}]) == 2
+        assert await db.copy_into(t, [{"n": 5, "tag": 7}, {"n": 6}]) == 2
+        got = await db.select(t.n, t.tag).from_(t).order_by(t.n)
+        assert got == [(1, 99), (2, 99), (3, 99), (4, 7), (5, 7), (6, 99)]
+    finally:
+        async with driver.acquire() as conn:
+            await conn.execute("DROP TABLE copy_stays", [])
+
+
+async def test_copy_into_reads_each_model_once(db: Database, driver: PostgresDriver) -> None:
+    # B16: rows were turned into dicts several times; a serializer that drains an
+    # iterator then gave [] the second time, and the row went in with an empty array.
+    from typing import Any
+
+    from mizzle.pg import array
+
+    class Lists(Table, name="copy_lists"):
+        id = serial().primary_key()
+        entries = array(integer()).not_null()
+        span = custom("int4range")
+
+    class Plain(Table, name="copy_plain"):
+        id = serial().primary_key()
+        entries = array(integer()).not_null()
+
+    calls: list[int] = []
+
+    class Payload(pydantic.BaseModel):
+        entries: Any
+
+        @pydantic.field_serializer("entries")
+        def collect(self, entries: Any) -> list[int]:
+            calls.append(1)
+            return list(entries)
+
+    async with driver.acquire() as conn:
+        await conn.execute(
+            "DROP TABLE IF EXISTS copy_lists, copy_plain;"
+            " CREATE TABLE copy_lists"
+            " (id serial PRIMARY KEY, entries int[] NOT NULL, span int4range);"
+            " CREATE TABLE copy_plain (id serial PRIMARY KEY, entries int[] NOT NULL)",
+            [],
+        )
+    try:
+        for table in (Lists, Plain):
+            calls.clear()
+            rows = [Payload(entries=iter([11, 22])), Payload(entries=iter([33]))]
+            assert await db.copy_into(table, rows) == 2
+            assert len(calls) == 2, table.__name__
+        assert await db.select(Lists.entries).from_(Lists).order_by(Lists.id) == [
+            ([11, 22],),
+            ([33],),
+        ]
+        assert await db.select(Plain.entries).from_(Plain).order_by(Plain.id) == [
+            ([11, 22],),
+            ([33],),
+        ]
+    finally:
+        async with driver.acquire() as conn:
+            await conn.execute("DROP TABLE copy_lists, copy_plain", [])
+
+
 @settings(
     max_examples=30,
     deadline=None,

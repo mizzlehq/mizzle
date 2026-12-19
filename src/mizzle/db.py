@@ -450,23 +450,31 @@ class Session(QueryBuilder):
         if first is None:
             return 0
         info = table.__table__
+        # Each row becomes a dict once: a model's serializers run once, and one that
+        # drains an iterator gave [] the second time (B16).
+        first_values = as_mapping(first, table)
+        rest = (as_mapping(row, table) for row in it)
         if any(_text_only(info.columns[a]) for a in info.columns):
             # columns= is checked first, and holds for every row, as with COPY (B13, B14).
+            # A default_fn column may be left out: insert_many() runs it, as COPY does (B15).
+            made = {a for a, c in info.columns.items() if c.default_factory is not None}
             if columns is None:
-                needed = attrs = tuple(as_mapping(first, table))
+                attrs = (*first_values, *(a for a in made if a not in first_values))
+                needed = tuple(a for a in first_values if a not in made)
             else:
-                attrs, needed = _copy_attrs(table, columns), tuple(c.attr for c in columns)
-            rows = _same_columns(table, itertools.chain((first,), it), attrs, needed)
+                attrs = _copy_attrs(table, columns)
+                needed = tuple(c.attr for c in columns if c.attr not in made)
+            rows = _same_columns(itertools.chain((first_values,), rest), attrs, needed)
             return await self.insert_many(table, rows)
         # The first row is prepared once: its Python defaults ran twice when it was
         # prepared again to be sent (B08).
-        prepared = prepare_row(table, as_mapping(first, table))
+        prepared = prepare_row(table, first_values)
         attrs = _copy_attrs(table, columns) if columns is not None else tuple(prepared)
         if not attrs:
             raise QueryError("copy_into() needs at least one column")
         names = [info.columns[a].db_name(self._casing) for a in attrs]
         compiled = CompiledQuery(f"COPY {info.name} ({', '.join(names)}) FROM STDIN", (), ())
-        records = _copy_records(table, first, prepared, it, attrs)
+        records = _copy_records(table, first_values, prepared, rest, attrs)
         with self._logged(compiled):
             try:
                 async with self._connection() as conn:
@@ -1140,15 +1148,11 @@ def _copy_attrs(table: type[Table], columns: Sequence[ColumnBase]) -> tuple[str,
 
 
 def _same_columns(
-    table: type[Table],
-    rows: Iterable[RowLike],
-    attrs: tuple[str, ...],
-    needed: tuple[str, ...],
-) -> Iterator[RowLike]:
+    rows: Iterable[Mapping[str, object]], attrs: tuple[str, ...], needed: tuple[str, ...]
+) -> Iterator[Mapping[str, object]]:
     """``rows``, refused as COPY refuses them: one that sets a column outside ``attrs``, or
     lacks one of ``needed`` (the columns given, or those the first row sets)."""
-    for number, row in enumerate(rows):
-        given = as_mapping(row, table)
+    for number, given in enumerate(rows):
         if missing := [a for a in needed if a not in given]:
             raise QueryError(
                 f"copy_into() row {number} has no value for {', '.join(missing)}; "
@@ -1159,7 +1163,7 @@ def _same_columns(
                 f"copy_into() row {number} sets {', '.join(extra)}, which the first row "
                 "(or columns=) does not"
             )
-        yield row
+        yield given
 
 
 def _copy_records(
