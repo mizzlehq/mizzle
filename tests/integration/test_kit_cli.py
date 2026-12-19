@@ -1922,3 +1922,57 @@ async def test_pull_update_records_nothing_when_the_mizzle_file_cannot_be_writte
         await conn.close()
     assert await cli("pull", "--update", "--out", "app.mizzle") == 1
     assert len(list(follower.glob("migrations/0*"))) == 1
+
+
+async def test_pull_update_can_retry_after_the_file_write_fails(
+    project: Path, kit_url: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # S04: the migration was recorded before the file was written. When the write failed
+    # (a directory at the output path), the retry said "Up to date with the database."
+    assert await cli("generate") == 0
+    assert await cli("migrate") == 0
+    follower = project / "follower"
+    follower.mkdir()
+    (follower / "mizzle.toml").write_text('schema = "follower_schema"\nout = "migrations"\n')
+    monkeypatch.chdir(follower)
+    assert await cli("pull", "--update", "--out", "app.mizzle") == 0
+    file = follower / "app.mizzle"
+    original = file.read_text()
+    conn = await asyncpg.connect(kit_url)
+    try:
+        await conn.execute("ALTER TABLE users ADD COLUMN extra text")
+    finally:
+        await conn.close()
+    file.rename(follower / "old.mizzle")
+    file.mkdir()
+    assert await cli("pull", "--update", "--out", "app.mizzle") == 1
+    assert len(list(follower.glob("migrations/0*"))) == 1
+    file.rmdir()
+    (follower / "old.mizzle").rename(file)
+    assert await cli("pull", "--update", "--out", "app.mizzle") == 0
+    assert file.read_text() != original and "extra" in file.read_text()
+    assert len(list(follower.glob("migrations/0*"))) == 2
+
+
+async def test_pull_keeps_a_domain_named_like_a_short_type(
+    project: Path, kit_url: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # S03: a domain named "double" came back as double, which reads as double precision.
+    conn = await asyncpg.connect(kit_url)
+    try:
+        await conn.execute(
+            'CREATE DOMAIN "double" AS text; CREATE DOMAIN "float4" AS text;'
+            'CREATE TABLE demo (a "double", b double precision, c public."float4", d real)'
+        )
+    finally:
+        await conn.close()
+    follower = project / "follower"
+    follower.mkdir()
+    (follower / "mizzle.toml").write_text('schema = "follower_schema"\nout = "migrations"\n')
+    monkeypatch.chdir(follower)
+    assert await cli("pull", "--out", "app.mizzle") == 0
+    from mizzle.kit.dsl import to_snapshot
+
+    columns = to_snapshot((follower / "app.mizzle").read_text())["tables"]["public.demo"]
+    types = {k: v["type"] for k, v in columns["columns"].items()}
+    assert types == {"a": "double", "b": "double precision", "c": "public.float4", "d": "real"}

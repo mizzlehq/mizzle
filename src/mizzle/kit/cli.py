@@ -686,11 +686,18 @@ def cmd_pull(config: Config, args: Args) -> int:
         text = to_mizzle(snapshot)
     else:
         text = render_schema_module(snapshot)
+    steps = []
     if update:
         steps = diff(previous, snapshot, no_renames, compare_expressions=False, normalized=True)
         if not steps:
             print("Up to date with the database.")
             return 0
+    # The file before the record (S04): a write that failed after the migration was recorded
+    # left the file old, and the next pull --update said "Up to date with the database."
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(text, encoding="utf-8")
+    print(f"Wrote {out} ({len(snapshot['tables'])} tables)")
+    if update:
         snapshot["id"], snapshot["prev_id"] = str(uuid.uuid4()), previous["id"]
         sql = format_sql(config.dialect().render(steps))
         header = PULLED_HEADER + "".join(
@@ -698,9 +705,6 @@ def cmd_pull(config: Config, args: Args) -> int:
         )
         migration = directory.write(args.name or "pull", [], snapshot, header)
         print(f"Recorded {migration.path} ({len(steps)} changes, already in the database)")
-    out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(text, encoding="utf-8")
-    print(f"Wrote {out} ({len(snapshot['tables'])} tables)")
     if not directory.migrations():
         # (K7) The baseline creates what was pulled: migrate only records it on a
         # database that has these objects, and runs it on an empty one.
