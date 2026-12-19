@@ -496,7 +496,7 @@ class _Builder:
             )
         self.specs: dict[str, _Table] = {}
         for t in parsed.tables:
-            key = _key(t.schema, t.name)
+            key = _key_text(t.schema, t.name)
             if key in self.specs:
                 raise self.error(t.line, f"{t.kind} {key!r} is defined twice")
             self.specs[key] = t
@@ -610,7 +610,9 @@ class _Builder:
         for k, v in _items(raw, self.path, line):
             if v is None:
                 raise self.error(line, f"@storage({k}) needs a value: {k}: ...")
-            options[k] = _value(v, self.path, line)
+            if k.lower() in options:
+                raise self.error(line, f"storage option {k!r} is given twice")
+            options[k.lower()] = _value(v, self.path, line)
         return options
 
     def directive(self, key: str, spec: _Table, d: _Directive) -> _Maker:
@@ -637,7 +639,7 @@ class _Builder:
             if d.target is None:
                 raise self.error(d.line, "@@foreign_key needs a target: -> table(column, ...)")
             schema, table, columns = d.target
-            target = _key(schema, table)
+            target = _key_text(schema, table)
             if target not in self.specs or self.specs[target].kind != "table":
                 raise self.error(d.line, f"@@foreign_key: no table {target!r}")
             if missing := [c for c in columns if c not in self.attr_of[target]]:
@@ -798,7 +800,7 @@ class _Builder:
 
     def target(self, c: _Column) -> Callable[[], ColumnBase]:
         schema, table, column = cast(tuple[str | None, str, str], c.ref)
-        key = _key(schema, table)
+        key = _key_text(schema, table)
         spec = self.specs.get(key)
         if spec is None or spec.kind != "table":
             raise self.error(c.line, f"-> {key}.{column}: no table {key!r}")
@@ -841,7 +843,10 @@ def _builtin(type_name: str, args: list[int], name: str | None) -> Column[object
         return f"{type_name} needs a size: {type_name}({', '.join(p.name for p in needed)})"
     if len(args) > len(sizes):
         return f"{type_name} takes at most {len(sizes)} sizes"
-    return make(*args, name=name)
+    try:
+        return make(*args, name=name)
+    except SchemaError as exc:
+        return str(exc)
 
 
 def _value(text: str, path: str, line: int) -> str | int | bool:
@@ -1303,8 +1308,9 @@ class _Writer:
         self.out += [*lines, "} as (", f"  {query}", ")", ""]
 
 
-def _key_text(schema: str, name: str) -> str:
-    return _name(name) if schema == "public" else f"{_name(schema)}.{_name(name)}"
+def _key_text(schema: str | None, name: str) -> str:
+    """Quote each part so a literal dot never turns into a schema separator (S43)."""
+    return _name(name) if schema in (None, "public") else f"{_name(schema)}.{_name(name)}"
 
 
 def _names(names: Sequence[str]) -> str:

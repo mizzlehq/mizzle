@@ -318,3 +318,20 @@ def test_geometry_and_bit_strings_have_json_schemas() -> None:
         }
         assert props["edge"]["anyOf"][0]["minItems"] == 3
         assert props["bits"]["anyOf"][0] == {"type": "string", "pattern": "^[01]*$"}
+
+
+def test_update_excludes_table_primary_key() -> None:
+    from mizzle import Constraint, primary_key
+
+    class Member(Table):
+        org = integer("organization_id").not_null()
+        user_id = integer().not_null()
+        bio = text()
+
+        @classmethod
+        def config(cls) -> list[Constraint]:
+            return [primary_key(cls.org, cls.user_id)]
+
+    assert set(update_model(Member).model_fields) == {"bio"}
+    assert set(update_model(Member, include=["org"]).model_fields) == {"org"}
+    assert set(insert_model(Member).model_fields) == {"org", "user_id", "bio"}

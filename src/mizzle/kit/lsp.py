@@ -181,9 +181,12 @@ def _word(tok: _Tok) -> str:
     return tok[1][1:-1].replace("``", "`") if tok[0] == "quoted" else tok[1]
 
 
-def _key(parts: list[str]) -> str:
+type _Key = tuple[str, ...]
+
+
+def _key(parts: list[str]) -> _Key:
     """A table or enum name as one key; public is the default schema."""
-    return ".".join(parts[1:] if len(parts) == 2 and parts[0] == "public" else parts)
+    return tuple(parts[1:] if len(parts) == 2 and parts[0] == "public" else parts)
 
 
 def _chain(toks: list[_Tok], i: int) -> tuple[int, int]:
@@ -201,10 +204,10 @@ def _chain(toks: list[_Tok], i: int) -> tuple[int, int]:
 
 
 class _Outline(NamedTuple):
-    names: dict[str, _Span]  # table, view, enum and role names: where they are defined
-    kinds: dict[str, str]  # name: "table", "view", "enum" or "role"
-    columns: dict[tuple[str, str], _Span]  # (table, column): where the column is
-    owner: list[str]  # per line: the table or view it is in ("" outside one)
+    names: dict[_Key, _Span]  # table, view, enum and role names: where they are defined
+    kinds: dict[_Key, str]  # name: "table", "view", "enum" or "role"
+    columns: dict[tuple[_Key, str], _Span]  # (table, column): where the column is
+    owner: list[_Key]  # per line: the table or view it is in (() outside one)
     depth: list[int]  # per line: how many { } it starts inside
     statement: list[str]  # per line: the keyword of the definition it belongs to
 
@@ -212,19 +215,20 @@ class _Outline(NamedTuple):
 def _outline(lines: list[str]) -> _Outline:
     found = _Outline({}, {}, {}, [], [], [])
     braces = parens = 0
-    table = statement = ""
+    table: _Key = ()
+    statement = ""
     for n, line in enumerate(lines):
         toks = _tokens(line)
         starts_in_sql = parens > 0
         if not starts_in_sql and braces == 0 and toks and toks[0][1] in _KEYWORDS:
             statement = toks[0][1]
-            table = ""
+            table = ()
             if len(toks) > 1 and toks[1][0] in ("name", "quoted"):
                 first, last = _chain(toks, 1)
                 key = _key([_word(t) for t in toks[first : last + 1 : 2]])
                 found.names[key] = (n, toks[first][2], toks[last][3])
                 found.kinds[key] = statement
-                table = key if statement in ("table", "view") else ""
+                table = key if statement in ("table", "view") else ()
                 # table users { id int @id }: a column on the header line (S12)
                 brace = next((i for i, t in enumerate(toks) if t[1] == "{"), None)
                 if table and brace is not None and brace + 1 < len(toks):
@@ -247,7 +251,7 @@ def _outline(lines: list[str]) -> _Outline:
                 parens += 1 if text == "(" else -1
             elif kind == "op" and text in "{}" and parens == 0:
                 braces += 1 if text == "{" else -1
-                table = table if braces else ""
+                table = table if braces else ()
     return found
 
 
@@ -337,18 +341,19 @@ def _quote(word: str) -> str:
     return "`" + word.replace("`", "``") + "`"
 
 
-def _quote_key(key: str) -> str:
-    return ".".join(_quote(part) for part in key.split("."))
+def _item(label: str, kind: int, written: str) -> Json:
+    item: Json = {"label": label, "kind": kind}
+    if written != label:
+        item["insertText"] = written
+    return item
 
 
-def _items(labels: Iterable[str], kind: int, quote: Callable[[str], str] = _quote) -> list[Json]:
-    items: list[Json] = []
-    for label in sorted(set(labels)):
-        item: Json = {"label": label, "kind": kind}
-        if (written := quote(label)) != label:  # S14: a bare `Odd Name` does not parse
-            item["insertText"] = written
-        items.append(item)
-    return items
+def _names(keys: Iterable[_Key], kind: int) -> list[Json]:
+    return [_item(".".join(k), kind, ".".join(map(_quote, k))) for k in sorted(keys)]
+
+
+def _items(labels: Iterable[str], kind: int) -> list[Json]:
+    return [_item(label, kind, _quote(label)) for label in sorted(set(labels))]
 
 
 def _completion(text: str, line: int, character: int) -> list[Json]:
@@ -366,10 +371,10 @@ def _completion(text: str, line: int, character: int) -> list[Json]:
     depth, table, statement = outline.depth[line], outline.owner[line], outline.statement[line]
     toks = _tokens(before)
 
-    def columns_of(key: str) -> list[Json]:
+    def columns_of(key: _Key) -> list[Json]:
         return _items((c for t, c in outline.columns if t == key), _FIELD)
 
-    def chain_before(i: int) -> tuple[str, bool]:
+    def chain_before(i: int) -> tuple[_Key, bool]:
         """The dotted name ending at token i, and whether -> comes before it."""
         first, _ = _chain(toks, i)
         name = _key([_word(t) for t in toks[first : i + 1 : 2]])
@@ -403,12 +408,12 @@ def _completion(text: str, line: int, character: int) -> list[Json]:
     last = toks[-1][1] if toks else ""
     if last == "->":
         tables = (k for k, v in outline.kinds.items() if v in ("table", "view"))
-        return _items(tables, _CLASS, _quote_key)
+        return _names(tables, _CLASS)
     if last == "." and len(toks) >= 2 and toks[-2][0] in ("name", "quoted"):
         name, referenced = chain_before(len(toks) - 2)
         if not referenced:
             return []
-        schema_tables = (k[len(name) + 1 :] for k in outline.kinds if k.startswith(name + "."))
+        schema_tables = (k[-1] for k in outline.kinds if k[:-1] == name)
         return columns_of(name) + _items(schema_tables, _CLASS)
     if last == "@@" and statement in ("table", "view") and depth == 1:
         rules = dsl._DIRECTIVES if statement == "table" else dsl._VIEW_DIRECTIVES  # pyright: ignore[reportPrivateUsage]
@@ -437,5 +442,5 @@ def _completion(text: str, line: int, character: int) -> list[Json]:
         and before.endswith((" ", "\t"))
     ):  # a column's type
         enums = (k for k, v in outline.kinds.items() if v == "enum")
-        return _items(_types(), _TYPE) + _items(enums, _ENUM, _quote_key)
+        return _items(_types(), _TYPE) + _names(enums, _ENUM)
     return []

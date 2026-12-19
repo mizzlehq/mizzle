@@ -109,3 +109,25 @@ def test_tables_cannot_inherit_from_tables() -> None:
 
         class Admins(Authors):
             level = integer()
+
+
+@pytest.mark.parametrize("wrong_source", [True, False])
+def test_relation_checks_both_column_owners(wrong_source: bool) -> None:
+    from mizzle import many, one
+
+    class Parent(Table):
+        id = integer()
+        children = many(lambda: Child)
+
+    class Child(Table):
+        id = integer()
+        parent = one(
+            lambda: Parent,
+            fields=lambda: [Authors.id if wrong_source else Child.id],
+            references=lambda: [Parent.id if wrong_source else Authors.id],
+        )
+
+    with pytest.raises(SchemaError, match=r"Authors\.id"):
+        Child.parent.link()
+    with pytest.raises(SchemaError, match=r"Authors\.id"):
+        Parent.children.link()

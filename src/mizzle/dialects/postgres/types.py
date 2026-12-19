@@ -15,7 +15,7 @@ from typing import Never, Protocol, cast, overload, override, runtime_checkable
 
 from asyncpg import BitString, Line, Point
 
-from mizzle.core.errors import QueryError
+from mizzle.core.errors import QueryError, SchemaError
 from mizzle.core.naming import snake_case
 from mizzle.core.schema.column import Column, ColumnBase
 from mizzle.core.sql.nodes import Expr, Node, Param, TypedOperation
@@ -114,7 +114,11 @@ def macaddr8(name: str | None = None) -> Column[str | None]:
 def bit(length: int | None = None, name: str | None = None) -> Column[BitString | None]:
     """A fixed-length bit string. ``bit()`` is ``bit(1)``; values read and write as
     ``asyncpg.BitString``."""
-    return _json(Column(f"bit({length or 1})", (BitString,), name), _bits)
+    if length is None:
+        length = 1
+    if length < 1:
+        raise SchemaError("bit length must be at least 1")
+    return _json(Column(f"bit({length})", (BitString,), name), _bits)
 
 
 def varbit(length: int | None = None, name: str | None = None) -> Column[BitString | None]:

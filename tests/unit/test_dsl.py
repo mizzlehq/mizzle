@@ -27,7 +27,7 @@ def tables_of(module_path: Path) -> list[type[Table]]:
     return [
         v
         for v in vars(module).values()
-        if inspect.isclass(v) and issubclass(v, Table) and v is not Table
+        if inspect.isclass(v) and issubclass(v, Table) and "__table__" in vars(v)
     ]
 
 
@@ -636,3 +636,45 @@ def test_generated_python_keeps_the_builtin_text_decoder(tmp_path: Path) -> None
     assert columns["answer"].enum is not None
     snapshot = build_snapshot([table], dialect)
     assert snapshot["tables"]["public.t"]["columns"]["answer"]["type"] == "public.text"
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "table demo { v bit(0) }",
+        "table demo @storage(fillfactor: 50, fillfactor: 80) { id int }",
+        "table demo {\n id int\n @@index(id) @with(fillfactor: 50, FILLFACTOR: 80)\n}",
+        "view v @materialized {\n a int\n b int\n @@index(a) @name(ix) @unique\n"
+        " @@index(b) @name(ix)\n} as (SELECT 1 AS a, 2 AS b)",
+    ],
+)
+def test_schema_option_errors(source: str) -> None:
+    with pytest.raises(SchemaError):
+        to_python(source)
+
+
+@pytest.mark.parametrize("modifier", ["", "@materialized"])
+def test_enum_used_only_by_view(tmp_path: Path, modifier: str) -> None:
+    source = (
+        f"enum shop.status {{ active, gone }}\nview v {modifier} {{ state shop.status }} "
+        "as (SELECT 'active'::shop.status AS state)"
+    )
+    snap = python_snapshot(tmp_path, source)
+    assert snap["enums"] == to_snapshot(source)["enums"]
+    assert snap["schemas"] == ["shop"]
+
+
+@pytest.mark.parametrize("ref", [" -> shop.users.id", "\n @@foreign_key(uid) -> shop.users(id)"])
+def test_dotted_table_names(ref: str) -> None:
+    source = "table `shop.users` { id int @id }\ntable orders { uid int" + ref + " }"
+    with pytest.raises(SchemaError, match="no table"):
+        to_snapshot(source)
+    both = "table shop.users { id int @id }\n" + source
+    for target, schema, name in [
+        ("shop.users", "shop", "users"),
+        ("`shop.users`", "public", "shop.users"),
+    ]:
+        snap = to_snapshot(both.replace("-> shop.users", "-> " + target))
+        [fk] = snap["tables"]["public.orders"]["foreign_keys"].values()
+        assert (fk["ref_schema"], fk["ref_table"]) == (schema, name)
+        round_trip(snap)

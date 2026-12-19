@@ -73,7 +73,20 @@ class Relation:
 
     def link(self) -> Link:
         if self._link is None:
-            self._link = self._resolve()
+            link = self._resolve()
+            # The compiler uses the link's aliases, so an unrelated column with the
+            # same name would silently join on a different key (B21).
+            for table, columns in (
+                (link.source, link.source_columns),
+                (link.target, link.target_columns),
+            ):
+                for column in columns:
+                    if column.table is not table:
+                        raise SchemaError(
+                            f"{self.qualified_name}: {column.qualified_name} is not a column "
+                            f"of {table.__name__}"
+                        )
+            self._link = link
         return self._link
 
     def _resolve(self) -> Link:
@@ -113,10 +126,11 @@ class OneBase(Relation):
     def _resolve(self) -> Link:
         assert self.owner is not None
         target = self.target_table
-        if self.fields:
-            if len(self.fields) != len(self.references):
+        fields, references = self.fields, self.references
+        if fields or references:
+            if len(fields) != len(references):
                 raise SchemaError(f"{self.qualified_name}: fields and references differ in length")
-            return Link(self.owner, target, self.fields, self.references, many=False)
+            return Link(self.owner, target, fields, references, many=False)
         # Inverse side of a one-to-one: the target declares the fields.
         back = _find_back_reference(self, target)
         return Link(self.owner, target, back.references, back.fields, many=False)

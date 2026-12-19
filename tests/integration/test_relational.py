@@ -463,3 +463,41 @@ async def test_custom_copies_with_from_select(cus_db: Database) -> None:
     # A subquery selecting it compares as the type.
     names = cus_db.select({"c": CusRow.ci}).from_(CusRow)
     assert len(await cus_db.select().from_(CusCopy).where(in_(CusCopy.ci, names))) == 3
+
+
+@pytest.mark.parametrize("attr", ["amounts", "dates", "stamp"])
+async def test_nested_array_shape_and_utc(db: Database, attr: str) -> None:
+    class Parent(Table, name="matrix_parent"):
+        id = integer().primary_key()
+        children = many(lambda: Child)
+
+    class Child(Table, name="matrix_child"):
+        p = integer()
+        amounts = array(numeric())
+        dates = array(timestamp())
+        stamp = timestamp(tz=True)
+        parent = one(lambda: Parent, fields=lambda: [Child.p], references=lambda: [Parent.id])
+
+    async with db.transaction() as tx:
+        await tx.execute(sql("SET LOCAL TIME ZONE 'Asia/Dhaka'"))
+        await tx.execute(sql("CREATE TEMP TABLE matrix_parent (id int) ON COMMIT DROP"))
+        await tx.execute(
+            sql(
+                "CREATE TEMP TABLE matrix_child (p int, amounts numeric[], "
+                "dates timestamp[], stamp timestamptz) ON COMMIT DROP"
+            )
+        )
+        await tx.execute(sql("INSERT INTO matrix_parent VALUES (1)"))
+        await tx.execute(
+            sql("""INSERT INTO matrix_child VALUES
+            (1, '[0:1][3:4][1:2]={{{1.00000000000001,NULL},{2,3}},{{4,5},{6,7}}}',
+             ARRAY[[timestamp '2026-12-20', NULL]], '2026-12-20 22:00+00')""")
+        )
+        [direct] = await tx.select().from_(Child)
+        [loaded] = await tx.query(Parent).find_many(
+            with_={"children": {"columns": [Child.__table__.columns[attr]]}}
+        )
+        got = getattr(loaded.children[0], attr)
+        assert got == getattr(direct, attr)
+        if attr == "stamp":
+            assert got.tzinfo == datetime.UTC

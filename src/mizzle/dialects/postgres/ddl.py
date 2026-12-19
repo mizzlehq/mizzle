@@ -281,6 +281,13 @@ def _array_base(sql_type: str) -> tuple[str, str]:
     return base, "[]" if base != sql_type else ""
 
 
+def _enum_name(schema: str, name: str) -> str:
+    # ALTER and DROP resolve a bare "text" to pg_catalog.text (S37).
+    if schema == DEFAULT_SCHEMA and name in BUILTIN_TYPES:
+        return f"{quote(schema)}.{quote(name)}"
+    return qualified(schema, name)
+
+
 def enum_type(schema: str, name: str) -> str:
     """PostgreSQL prints even a public enum qualified when pg_catalog hides it (S30)."""
     ident = type_ident(name)
@@ -845,12 +852,12 @@ def render_step(step: Step) -> Statement:
         case CreateEnum(enum=enum):
             values = ", ".join(literal(v) for v in enum["values"])
             return Statement(
-                f"CREATE TYPE {qualified(enum['schema'], enum['name'])} AS ENUM ({values})"
+                f"CREATE TYPE {_enum_name(enum['schema'], enum['name'])} AS ENUM ({values})"
             )
         case AddEnumValue(schema=schema, name=name, value=value, after=after, before=before):
             # IF NOT EXISTS: it commits on its own, so a migration that fails later must
             # be able to run again (C22).
-            text = f"ALTER TYPE {qualified(schema, name)} ADD VALUE IF NOT EXISTS {literal(value)}"
+            text = f"ALTER TYPE {_enum_name(schema, name)} ADD VALUE IF NOT EXISTS {literal(value)}"
             if after is not None:
                 text += f" AFTER {literal(after)}"
             elif before is not None:
@@ -859,16 +866,16 @@ def render_step(step: Step) -> Statement:
             return Statement(text, transactional=False)
         case RenameEnumValue(schema=schema, name=name, old=old, new=new):
             values = f"{literal(old)} TO {literal(new)}"
-            return Statement(f"ALTER TYPE {qualified(schema, name)} RENAME VALUE {values}")
+            return Statement(f"ALTER TYPE {_enum_name(schema, name)} RENAME VALUE {values}")
         case ReplaceEnum(enum=enum, old_name=old_name):
             values = ", ".join(literal(v) for v in enum["values"])
-            name = qualified(enum["schema"], enum["name"])
+            name = _enum_name(enum["schema"], enum["name"])
             return Statement(
                 f"ALTER TYPE {name} RENAME TO {quote(old_name)};\n"
                 f"CREATE TYPE {name} AS ENUM ({values})"
             )
         case DropEnum(schema=schema, name=name):
-            return Statement(f"DROP TYPE {qualified(schema, name)}")
+            return Statement(f"DROP TYPE {_enum_name(schema, name)}")
         case CreateTable(table=table):
             return Statement(_create_table(table))
         case DropTable(schema=schema, name=name):

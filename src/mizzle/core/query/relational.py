@@ -139,10 +139,6 @@ def _from_json(column: ColumnBase, value: Json) -> object:
     """Turn a JSON value back into the column's Python type (before ``column.decode``)."""
     if value is None:
         return None
-    if column.item is not None:
-        if not isinstance(value, list):
-            raise QueryError(f"{column.qualified_name}: expected a JSON array, got {value!r}")
-        return [_from_json(column.item, v) for v in value]
     if column.json_decoder is not None:  # point, line, cidr, bit string (C30)
         return column.json_decoder(value)
     kind = column.accepts[0] if column.accepts else None
@@ -187,11 +183,38 @@ def _json_list(value: Json, what: str) -> list[Json]:
     return value
 
 
+def _array_converter(item: ColumnBase) -> Converter:
+    """Decode at the leaves of a PostgreSQL array, whatever its dimensions (B18)."""
+    while item.item is not None:
+        item = item.item
+    convert = _json_converter(item)
+
+    def decode(value: Json) -> object:
+        if isinstance(value, list):
+            return [decode(v) for v in value]
+        return convert(value) if value is not None and convert is not None else value
+
+    def array(raw: object) -> object:
+        value = cast(Json, raw)
+        if not isinstance(value, dict):
+            return decode(value)  # to_json kept the shape
+        items = [decode(v) for v in _json_list(value["items"], "array items")]
+        for width in _json_list(value["widths"], "array widths"):
+            if not isinstance(width, int) or width <= 0:
+                raise QueryError(f"invalid array width {width!r}")
+            items = [items[i : i + width] for i in range(0, len(items), width)]
+        return items
+
+    return array
+
+
 def _json_converter(column: ColumnBase) -> Converter | None:
     """What turns a non-NULL JSON value into the column's Python value (None: keep it)."""
+    if column.item is not None:
+        return _array_converter(column.item)
     kind = column.accepts[0] if column.accepts else None
     plain = kind is None or kind in (int, str, bool) or column.enum is not None
-    if column.item is None and plain and column.json_decoder is None:
+    if plain and column.json_decoder is None:
         return column.decoder  # JSON already has the right type; enums still convert
     return lambda value: column.decode(_from_json(column, cast(Json, value)))
 

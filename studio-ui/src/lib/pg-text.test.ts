@@ -34,3 +34,12 @@ test("a whole number typed as 2.0 or 1e3 goes to an integer array as digits", ()
   assert.equal(toDbText(column("int[]"), "[1e3, 2.0, -5E+1, 0.0]"), '{"1000","2","-50","0"}')
   assert.equal(toDbText(column("numeric[]"), "[2.50, 1.5e1, 1e-2]"), '{"2.50","15","1e-2"}')
 })
+
+test("JSON array elements stay JSON documents (B20)", () => {
+  for (const type of ["json[]", "jsonb[]"]) {
+    assert.equal(
+      toDbText(column(type), '["true","123","null",true,9007199254740993,[1,2]]'),
+      String.raw`{"\"true\"","\"123\"","\"null\"","true","9007199254740993","[1,2]"}`
+    )
+  }
+})

@@ -8,7 +8,7 @@ const pgQuote = (text: string) => `"${text.replace(/\\/g, "\\\\").replace(/"/g, 
  * the text itself, not JSON.parse: that turned 9007199254740993 into 9007199254740992 and
  * 1.0000000000000001 into 1 (B04). Numbers and objects keep the digits the user typed.
  */
-export function jsonArrayToPg(text: string): string | null {
+export function jsonArrayToPg(text: string, jsonElements = false): string | null {
   let i = 0
   const space = () => {
     while (i < text.length && " \t\n\r".includes(text[i])) i++
@@ -19,7 +19,7 @@ export function jsonArrayToPg(text: string): string | null {
     if (i >= text.length) throw new SyntaxError("unclosed string")
     i++
   }
-  const value = (): string => {
+  const value = (outer = false): string => {
     space()
     const start = i
     switch (text[i]) {
@@ -32,7 +32,12 @@ export function jsonArrayToPg(text: string): string | null {
           return "{}"
         }
         for (;;) {
-          items.push(value())
+          space()
+          const from = i
+          const item = value()
+          // For json[] each element is itself a document. Keep its original JSON,
+          // including string quotes, nested arrays and exact numbers (B20).
+          items.push(outer && jsonElements && item !== "NULL" ? pgQuote(text.slice(from, i)) : item)
           space()
           if (text[i] === ",") i++
           else if (text[i] === "]") {
@@ -69,7 +74,7 @@ export function jsonArrayToPg(text: string): string | null {
     }
   }
   try {
-    const literal = value()
+    const literal = value(true)
     space()
     return i === text.length ? literal : null
   } catch {
@@ -102,7 +107,7 @@ export function toDbText(column: Column, text: string): string {
     const trimmed = text.trim()
     if (trimmed.startsWith("[")) {
       // Not JSON: the array's own text, "[0:1]={5,6}" with its bounds (S6-4).
-      return jsonArrayToPg(trimmed) ?? text
+      return jsonArrayToPg(trimmed, column.type === "json[]" || column.type === "jsonb[]") ?? text
     }
   }
   return text

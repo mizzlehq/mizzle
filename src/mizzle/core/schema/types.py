@@ -86,7 +86,8 @@ _MAX_UTC = _datetime.max.replace(tzinfo=UTC)
 def _tz_decode(value: object) -> object:
     # asyncpg reads -infinity / infinity as naive datetime.min / max, even for timestamptz.
     stamp = cast(_datetime, value)
-    return stamp if stamp.tzinfo is not None else stamp.replace(tzinfo=UTC)
+    # Relational JSON uses the session zone, unlike a binary select (B19).
+    return stamp.astimezone(UTC) if stamp.tzinfo is not None else stamp.replace(tzinfo=UTC)
 
 
 def _tz_encode(value: object) -> object:

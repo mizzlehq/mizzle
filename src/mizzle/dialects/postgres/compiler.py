@@ -311,7 +311,10 @@ class PostgresCompiler(Compiler):
             # (Q9-2).
             return f"to_json({ref})::text"
         if column.item is not None:
-            item = self.json_value("x.v", column.item)
+            element = column.item
+            while element.item is not None:
+                element = element.item
+            item = self.json_value("x.v", element)
             if item == "x.v":
                 return ref  # elements are exact in JSON already
             # Convert each element, keeping order and NULL arrays (ARRAY(...) is never NULL);
@@ -320,7 +323,16 @@ class PostgresCompiler(Compiler):
                 f"ARRAY(SELECT to_json({item}) FROM unnest({ref}) WITH ORDINALITY AS x(v, n)"
                 " ORDER BY x.n)"
             )
-            return f"CASE WHEN {ref} IS NULL THEN NULL ELSE {elements} END"
+            # unnest flattens every dimension. Send inner widths so the reader
+            # can regroup the converted values, even with non-1 lower bounds (B18).
+            widths = (
+                f"ARRAY(SELECT array_length({ref}, d) FROM generate_series("
+                f"2, array_ndims({ref})) AS d ORDER BY d DESC)"
+            )
+            return (
+                f"CASE WHEN {ref} IS NULL THEN NULL ELSE "
+                f"json_build_object('widths', {widths}, 'items', {elements}) END"
+            )
         base = column.sql_type.split("(", 1)[0]
         if base in _AS_TEXT:
             # JSON has no form for these: send the text, which the column's json_decoder

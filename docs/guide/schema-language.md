@@ -68,6 +68,10 @@ author_id integer -> users.id @on_delete(cascade)
 owner_id  uuid    -> auth.users.id                // a table in another schema
 ```
 
+Backticks keep a dot inside a name. For example, `` -> `shop.users`.id ``
+targets a table named `shop.users` in the default schema. Writing
+`-> shop.users.id` targets the `users` table in the `shop` schema.
+
 Reference options: `@on_delete(...)` and `@on_update(...)` with `cascade`, `restrict`,
 `no_action`, `set_null` or `set_default`, and `@deferrable`, `@initially_deferred`,
 `@not_valid`.

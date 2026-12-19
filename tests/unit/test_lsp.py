@@ -257,3 +257,16 @@ def test_a_name_that_needs_quotes_is_completed_with_its_quotes() -> None:
     to_snapshot(head + cast(str, item["insertText"]) + ".id\n}")
     columns = _completion(head + "`Odd Name`.", n, at + len("`Odd Name`."))
     assert {cast(str, i.get("insertText", i["label"])) for i in columns} == {"id", "`the id`"}
+
+
+def test_dotted_completion_and_definition() -> None:
+    from mizzle.kit.lsp import _completion, _definition
+
+    text = "table `shop.users` { id int @id }\ntable shop.users { id int @id }\n"
+    line = "table orders { uid int -> "
+    choices = _completion(text + line, 2, len(line))
+    inserts = {i.get("insertText", i["label"]) for i in choices}
+    assert {"shop.users", "`shop.users`"} <= inserts
+    for target, expected in [("`shop.users`", 0), ("shop.users", 1)]:
+        found = _definition(text + line + target + ".id }", 2, len(line) + len(target) + 1)
+        assert found and cast(dict[str, int], found["start"])["line"] == expected

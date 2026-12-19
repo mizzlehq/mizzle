@@ -39,6 +39,7 @@ except ImportError as exc:  # pragma: no cover - exercised only without the extr
 
 from mizzle.core.errors import SchemaError
 from mizzle.core.schema.column import ColumnBase
+from mizzle.core.schema.constraints import PrimaryKey
 from mizzle.core.schema.table import Table
 from mizzle.dialects.postgres.types import CustomColumn
 
@@ -203,6 +204,12 @@ def _model(
     if unknown := [c for c in named if c not in columns]:
         raise SchemaError(f"{table.__name__} has no column(s) {unknown}")
 
+    key_fields: set[str] = set()
+    if mode == "update" and include is None:
+        for constraint in table.config():
+            if isinstance(constraint, PrimaryKey):
+                key_fields.update(c.attr for c in constraint.columns)
+
     def wanted(attr: str, column: ColumnBase) -> bool:
         if attr in exclude:
             return False
@@ -210,7 +217,7 @@ def _model(
             return attr in include
         if mode != "select" and column.generated:
             return False  # e.g. serial ids: assigned by the database, not by clients
-        return not (mode == "update" and column.is_primary_key)
+        return not (mode == "update" and (column.is_primary_key or attr in key_fields))
 
     fields: dict[str, tuple[object, object]] = {
         attr: _field(column, mode, refine.get(attr))

@@ -453,3 +453,25 @@ async def test_open_connections_survive_an_enum_created_again(kit_url: str) -> N
         assert await db.execute(query) == [{"k": "a"}]
         async with db.transaction() as tx:  # a fresh transaction works as well
             assert await tx.execute(query) == [{"k": "a"}]
+
+
+@pytest.mark.parametrize("name", ["text", "numeric", "integer", "MyStatus", "shop.MyStatus"])
+async def test_migrate_enum_with_quoted_or_builtin_name(kit_url: str, name: str) -> None:
+    from mizzle.kit.dsl import to_snapshot
+
+    source = (
+        f"enum {name} {{ cold, hot }}\ntable demo {{\n v {name}\n vs {name}[]\n n `integer`\n}}"
+    )
+    first = to_snapshot(source)
+    more = to_snapshot(source.replace("cold, hot", "cold, hot, warm"))
+    reordered = to_snapshot(source.replace("cold, hot", "hot, warm, cold"))
+    await migrate(kit_url, empty_snapshot("postgresql"), first)
+    await execute(kit_url, "INSERT INTO demo VALUES ('cold', '{hot,cold}', 1)")
+    await migrate(kit_url, first, more)
+    await execute(kit_url, "INSERT INTO demo VALUES ('warm', '{warm}', 2)")
+    await migrate(kit_url, more, reordered)
+    result = await fetch_one(
+        kit_url, "SELECT v::text, vs::text, n FROM demo ORDER BY demo.v LIMIT 1"
+    )
+    assert tuple(result) == ("warm", "{warm}", 2)
+    await migrate(kit_url, reordered, empty_snapshot("postgresql"))

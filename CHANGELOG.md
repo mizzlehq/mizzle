@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- Related rows preserve multidimensional arrays and return time zone aware
+  timestamps in UTC. Relations reject keys from unrelated tables, and default
+  Pydantic update models omit every column in a composite primary key.
+- Studio preserves JSON strings and nested documents when entering values
+  for `json[]` and `jsonb[]` columns.
+- Enum migrations now handle quoted names and names shared with built-in
+  types. Generated schemas retain enums used only by views.
+- Schema generation rejects zero bit widths, repeated storage options and
+  conflicting index names on materialized views. Foreign keys and editor
+  completions distinguish literal dots in table names from schema separators.
+
 - Pulling a schema into `.mizzle` now preserves multiline view definitions,
   empty enums, numeric enum labels and built-in types that share an enum's name.
 - Schema validation now reports duplicate enum labels, invalid identity options,

@@ -74,6 +74,11 @@ def build_snapshot(
             snapshot["schemas"].append(schema)
 
     for table in tables:
+        # An enum may be declared only by a view column (S41).
+        for column in table.__table__.columns.values():
+            if column.enum is not None:
+                _add_enum(snapshot, column.enum_schema or default_schema, column)
+                add_schema(column.enum_schema or default_schema)
         if issubclass(table, View):
             _add_view(snapshot, table, dialect, casing)
             add_schema(schema_of(table))
@@ -102,9 +107,6 @@ def build_snapshot(
             snap["options"] = dict(info.storage)
         for column in info.columns.values():
             cname = column.db_name(casing)
-            if column.enum is not None:
-                _add_enum(snapshot, column.enum_schema or default_schema, column)
-                add_schema(column.enum_schema or default_schema)
             col = snap["columns"][cname] = ColumnSnap(
                 name=cname,
                 type=dialect.column_type(column),
@@ -371,7 +373,13 @@ def _add_view(
     for constraint in view.config():
         if not isinstance(constraint, Index) or not view.__materialized__:
             raise SchemaError(f"{view.__name__}.config(): only materialized views take indexes")
-        snap.setdefault("indexes", {})[constraint.name] = _index(constraint, dialect, casing)
+        _add_named(
+            snap.setdefault("indexes", {}),
+            constraint.name,
+            _index(constraint, dialect, casing),
+            info.name,
+            "indexes",
+        )
     snapshot.setdefault("views", {})[key(schema, info.name)] = snap
 
 

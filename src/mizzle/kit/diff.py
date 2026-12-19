@@ -67,6 +67,7 @@ from mizzle.core.steps import (
     SetTableSchema,
     Step,
 )
+from mizzle.dialects.postgres.ddl import enum_type
 
 type RenameKind = Literal["table", "column", "value"]
 
@@ -252,8 +253,7 @@ def _diff_enums(
             old_name = f"{name}__mizzle_old"[:MAX_ENUM_NAME]
             plan.enums.append(ReplaceEnum(enum, old_name, tuple(removed)))
             plan.drop_enums.append(DropEnum(schema, old_name))
-            spelled = name if schema == "public" else f"{schema}.{name}"
-            replaced[spelled] = old_name if schema == "public" else f"{schema}.{old_name}"
+            replaced[enum_type(schema, name)] = enum_type(schema, old_name)
             continue
         for i, value in enumerate(new_values):
             if value in old_values:
@@ -724,11 +724,10 @@ def diff(
     plan = _Plan()
     plan.schemas = [CreateSchema(s) for s in new["schemas"] if s not in old["schemas"]]
     remade = _diff_enums(old, new, plan, resolve)
-    # Columns of these types change type through text (C23). A type in the default schema
-    # may be spelled without it, so the bare name counts too.
+    # Match the SQL spelling of the type, including quotes and schema (S38).
     enum_names = (
         frozenset(old["enums"])
-        | frozenset(e["name"] for e in old["enums"].values())
+        | frozenset(enum_type(e["schema"], e["name"]) for e in old["enums"].values())
         | frozenset(remade.values())
     )
     old_tables = _apply_renames(old, new, resolve, plan)
