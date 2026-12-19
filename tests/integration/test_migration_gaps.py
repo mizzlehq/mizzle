@@ -1224,6 +1224,24 @@ async def test_a_cast_that_changes_the_value_stays_in_the_default(driver: Postgr
         ("integer", "'32768'::smallint"),
         ("bigint", "'2147483648'::integer"),
         ("integer", "'1.5'::numeric"),
+        # S25: PostgreSQL reads a padded 1 even beyond Python's int string limit.
+        pytest.param("integer", "'" + "0" * 4300 + "1'", id="padded-integer"),
+        pytest.param("integer", "'" + "0" * 4300 + "1'::integer", id="padded-cast"),
+        pytest.param("bigint", "'" + "9" * 4301 + "'::integer", id="oversized-cast"),
+        # S26: whitespace and extra dimensions leave the one-wide element type intact.
+        ("char(4)[]", "'{{abc,def},{abc,def}}'::char[][]"),
+        ("char(4)[]", "'{abc,def}'::char []"),
+        ("bit(4)[]", "'{{0101,1110},{0101,1110}}'::bit[][]"),
+        ("bit(4)[]", "'{0101,1110}'::bit []"),
+        # S27: PostgreSQL rounds fractions, has a wider date range and checks the offset.
+        ("timestamptz", "'2026-06-01 17:59:59.9999999+00'::timestamp with time zone"),
+        ("timestamptz", "'0001-01-01 00:00:00+00'::timestamp with time zone"),
+        ("timestamptz", "'9999-12-31 23:59:59.999999+00'::timestamp with time zone"),
+        ("timestamptz", "'9999-12-31 23:59:59-08'::timestamp with time zone"),
+        ("timestamptz", "'2026-06-01 12:00:00+17'::timestamp with time zone"),
+        # S28: a Bengali digit after an ASCII digit is still text.
+        ("text", "'1\u09e8'"),
+        ("varchar(40)", "'1.\u09ea'"),
     ],
 )
 async def test_a_default_stores_what_postgres_stores(

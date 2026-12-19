@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Schema generation now handles long zero-padded integers and keeps text with
+  non-ASCII digits quoted. PostgreSQL defaults preserve the element widths of
+  multidimensional `char` and `bit` casts, timestamp rounding and finite dates
+  at the limits of Python's datetime range.
 - Fixed: a text default like `"00123"` lost its leading zeros, a cast in a SQL default
   (`5 / 2::numeric`, `1.9::int`, `'abc'::varchar(1)`, `'00123'::int`, `'abc'::char`)
   was dropped, a quoted jsonb or bit default like `'123'` lost its quotes, a

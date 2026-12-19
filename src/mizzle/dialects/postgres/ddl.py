@@ -135,7 +135,7 @@ _TYPE_PART = r'(?:"(?:[^"]|"")+"|[a-z_][a-z0-9_ ]*)'
 _TRAILING_CAST = re.compile(rf"::{_TYPE_PART}(?:\.{_TYPE_PART})*(?:\(\d+(?:,\s*\d+)?\))?(?:\[\])*$")
 _NUMBER = re.compile(r"-?\d+(?:\.\d+)?(?:e[-+]?\d+)?", re.IGNORECASE)
 # A number PostgreSQL prints back the same: no leading zeros, exponent or negative zero.
-_CANONICAL_NUMBER = re.compile(r"(?!-0(?:\.0+)?$)-?(?:0|[1-9]\d*)(?:\.\d+)?")
+_CANONICAL_NUMBER = re.compile(r"(?!-0(?:\.0+)?$)-?(?:0|[1-9]\d*)(?:\.\d+)?", re.ASCII)
 _QUOTED_LITERAL = re.compile(r"'(?:[^']|'')*'")
 # Types a bare number cannot be assigned to: '5'::jsonb and '0101'::"bit" keep their quotes.
 _QUOTED_CAST = re.compile(r'::(?:jsonb?|"bit"|bit(?: varying)?|varbit)(?:\(\d+\))?$')
@@ -298,9 +298,10 @@ def normalize_default(text: str | None, column_type: str | None = None) -> str |
     if text is None:
         return None
     text = text.strip()
+    target = None if column_type is None else _base_type(column_type)
     # A whole timestamptz literal, printed in the session's time zone, compares in UTC. Not
     # one inside an expression, with a precision, or for another column type (S21).
-    if (column_type is None or _base_type(column_type) == "timestamp with time zone") and (
+    if (target is None or target == "timestamp with time zone") and (
         whole := _TIMESTAMPTZ_DEFAULT.fullmatch(text)
     ):
         text = _utc_timestamptz(whole)
@@ -332,12 +333,12 @@ def normalize_default(text: str | None, column_type: str | None = None) -> str |
     # Only a number that reads back as the same text (S01): '00123' as a bare 00123 is 123.
     # And only for a column a number goes into (S20): jsonb and bit need their quotes, and
     # this runs again on the snapshot's own text, without the cast that said so.
-    target = None if column_type is None else _base_type(column_type)
     numeric = target is None or target in _TAKES_NUMBERS
     # '1.9' is no integer: without its quotes it rounds (S24).
-    fits = quoted and (target is None or _fits(text[1:-1], target))
-    if fits and numeric and not keep_quotes and _CANONICAL_NUMBER.fullmatch(text[1:-1]):
-        return text[1:-1]
+    if quoted and numeric and not keep_quotes:
+        number = text[1:-1]
+        if _CANONICAL_NUMBER.fullmatch(number) and (target is None or _fits(number, target)):
+            return number
     return keyword_default(text)  # PostgreSQL prints current_user as CURRENT_USER
 
 
@@ -379,8 +380,9 @@ def _keeps_value(cast_type: str, column_type: str, literal: str) -> bool:
     ``'-1'::integer`` in smallint, as PostgreSQL prints them; not ``'00123'::int`` in text."""
     # char and bit without a size are one wide (S19); PostgreSQL prints no width as bpchar
     # and "bit".
-    if cast_type.strip().lower().removesuffix("[]") in ("char", "character", "bit"):
-        return False  # and char[] and bit[] hold one-wide elements (S22)
+    element, _ = _array_base(cast_type.strip())
+    if element.strip().lower() in ("char", "character", "bit"):
+        return False  # one-wide elements at any array depth (S22, S26)
     cast, column = _base_type(cast_type), _base_type(column_type)
     if cast == column or any({cast, column} <= family for family in _SAME_VALUE):
         return True
@@ -402,7 +404,8 @@ def _fits(number: str, sql_type: str) -> bool:
     number in its range (S24)."""
     if sql_type not in _INT_RANGE:
         return True
-    if not re.fullmatch(r"-?\d+", number):
+    # Even bigint has at most 19 digits. Never pass unbounded SQL input to int() (S25).
+    if not re.fullmatch(r"-?[0-9]{1,19}", number):
         return False
     return -_INT_RANGE[sql_type] <= int(number) < _INT_RANGE[sql_type]
 
@@ -442,16 +445,22 @@ def column_default(column: ColumnBase, casing: Casing | None = None) -> str | No
     return normalize_default(c.column_literal(column, column.encode(value)), sql_type)
 
 
-# '2024-01-02 08:49:05+05:45'::timestamp with time zone: printed in the session time zone.
-_TIMESTAMPTZ_DEFAULT = re.compile(r"'([^']+)'::timestamp with time zone")
+# Only convert PostgreSQL's printed form. Python truncates longer fractions and accepts
+# offsets PostgreSQL rejects. Leave those literals to the server (S27).
+_TIMESTAMPTZ_DEFAULT = re.compile(
+    r"'(\d{4}-\d\d-\d\d[ T]\d\d:\d\d:\d\d(?:\.\d{1,6})?"
+    r"[+-](?:0\d|1[0-5])(?::[0-5]\d(?::[0-5]\d)?)?)'::timestamp with time zone",
+    re.ASCII,
+)
 
 
 def _utc_timestamptz(match: re.Match[str]) -> str:
     try:
-        value = datetime.datetime.fromisoformat(match.group(1))
-    except ValueError:  # BC dates, infinity: leave as printed
+        value = datetime.datetime.fromisoformat(match.group(1)).astimezone(datetime.UTC)
+    except (ValueError, OverflowError):
         return match.group(0)
-    if value.tzinfo is None:
+    # Finite SQL dates at Python's limits are not the driver's infinity sentinels.
+    if value.replace(tzinfo=None) in (datetime.datetime.min, datetime.datetime.max):
         return match.group(0)
     return f"'{temporal_text(value)}'"
 
