@@ -489,9 +489,12 @@ class _Builder:
     def check_attrs(self, attrs: _Attrs, allowed: set[str], line: int, where: str) -> None:
         if unknown := [a for a in attrs if a not in allowed]:
             raise self.error(line, f"unknown attribute @{unknown[0]} on {where}")
-        # @using() made a policy without a condition and @to() one for PUBLIC (S06).
+        # @using() made a policy without a condition and @to() one for PUBLIC (S06), and
+        # so did a bare @using (S16).
         if empty := [a for a in attrs if attrs[a] == "" and a in _NEEDS_VALUE]:
             raise self.error(line, f"@{empty[0]}() is empty: give a value or leave it out")
+        if bare := [a for a in attrs if attrs[a] is None and a in _NEEDS_VALUE]:
+            raise self.error(line, f"@{bare[0]} needs a value: @{bare[0]}(...)")
 
     def flag(self, attrs: _Attrs, name: str, line: int) -> bool:
         if name not in attrs:

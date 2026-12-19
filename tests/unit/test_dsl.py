@@ -566,3 +566,13 @@ def test_a_view_column_takes_no_attributes() -> None:
     # S13: @typo on a view column was ignored.
     with pytest.raises(SchemaError, match=r"x\.mizzle:1: unknown attribute @typo on view"):
         to_python("view v { id integer @typo } as (SELECT 1 AS id)", "x.mizzle")
+
+
+@pytest.mark.parametrize(
+    "line",
+    ["@@policy(p) @for(select) @using", "@@policy(p) @to", "@@index(id) @unique @where"],
+)
+def test_an_attribute_that_needs_a_value_cannot_be_bare(line: str) -> None:
+    # S16: a bare @using made a policy without a condition, as @using() did (S06).
+    with pytest.raises(SchemaError, match=r"x\.mizzle:4: @\w+ needs a value"):
+        to_snapshot(f"table t {{\n  id int\n  @@rls\n  {line}\n}}", "x.mizzle")
