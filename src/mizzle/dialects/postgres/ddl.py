@@ -136,7 +136,7 @@ _TRAILING_CAST = re.compile(rf"::{_TYPE_PART}(?:\.{_TYPE_PART})*(?:\(\d+(?:,\s*\
 _NUMBER = re.compile(r"-?\d+(?:\.\d+)?(?:e[-+]?\d+)?", re.IGNORECASE)
 # A number PostgreSQL prints back the same: no leading zeros, exponent or negative zero.
 _CANONICAL_NUMBER = re.compile(r"(?!-0(?:\.0+)?$)-?(?:0|[1-9]\d*)(?:\.\d+)?")
-_ATOM = re.compile(r"'(?:[^']|'')*'|-?[\d.]+(?:e[-+]?\d+)?|\w+", re.IGNORECASE)
+_QUOTED_LITERAL = re.compile(r"'(?:[^']|'')*'")
 # Types a bare number cannot be assigned to: '5'::jsonb and '0101'::"bit" keep their quotes.
 _QUOTED_CAST = re.compile(r'::(?:jsonb?|"bit"|bit(?: varying)?|varbit)(?:\(\d+\))?$')
 
@@ -299,8 +299,12 @@ def normalize_default(text: str | None) -> str | None:
     keep_quotes = _QUOTED_CAST.search(text) is not None  # (Q10, Q12)
     while True:
         cast = _TRAILING_CAST.search(text)
-        # Only a cast on the whole value (S02): in 5 / 2::numeric it is on the 2 alone.
-        stripped = text[: cast.start()] if cast and _whole(text[: cast.start()]) else text
+        # Only a cast on a quoted literal, without a size (S02, S15): in 5 / 2::numeric it is
+        # on the 2 alone, 1.9::int rounds and 'abc'::varchar(1) cuts. 'x'::type is how the
+        # database prints a plain default, and the column's own type reads it the same.
+        stripped = text
+        if cast and "(" not in cast.group() and _literal(text[: cast.start()]):
+            stripped = text[: cast.start()]
         if stripped.startswith("(") and stripped.endswith(")") and stripped.count("(") == 1:
             stripped = stripped[1:-1]
         # An empty ARRAY[] has no type without its cast: CREATE TABLE would fail.
@@ -332,19 +336,15 @@ def _closes_at_end(text: str, start: int) -> bool:
     return False
 
 
-def _whole(text: str) -> bool:
-    """Whether ``text`` is one value, so a cast after it applies to all of it: a literal,
-    a name, (...), ARRAY[...], a function call, or one of those with its own cast."""
+def _literal(text: str) -> bool:
+    """Whether ``text`` is a quoted literal: 'x', ('x'), or 'x'::type."""
     text = text.strip()
-    if _ATOM.fullmatch(text):
+    if _QUOTED_LITERAL.fullmatch(text):
         return True
-    if text.startswith("("):
-        return _closes_at_end(text, 0)
-    call = re.match(r"(?:ARRAY|\w+)\s*(?=[(\[])", text)
-    if call and _closes_at_end(text, call.end()):
-        return True
+    if text.startswith("(") and _closes_at_end(text, 0):
+        return _literal(text[1:-1])
     cast = _TRAILING_CAST.search(text)
-    return cast is not None and _whole(text[: cast.start()])
+    return cast is not None and _literal(text[: cast.start()])
 
 
 def compiler(casing: Casing | None) -> PostgresCompiler:

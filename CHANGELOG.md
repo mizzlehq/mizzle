@@ -2,20 +2,20 @@
 
 ## Unreleased
 
-- Fixed: a text default like `"00123"` lost its leading zeros, and a cast inside a SQL
-  default (`5 / 2::numeric`) was dropped.
+- Fixed: a text default like `"00123"` lost its leading zeros, and a cast in a SQL
+  default (`5 / 2::numeric`, `1.9::int`, `'abc'::varchar(1)`) was dropped.
 - Fixed: `pull` wrote a domain named `double` as the built-in type.
 - Fixed: `pull --update` could record a change and then fail to write the file; the
   retry then said it was up to date.
-- Fixed: `.mizzle` files now reject `@login(false)`, empty `@using()` and similar,
+- Fixed: `.mizzle` files now reject `@login(false)`, `@using()` or a bare `@using`,
   two policies with one name, two primary keys, two `->` on one column, and
   attributes on view columns.
 - Fixed: Python generation for non-Latin table names and for vector types without
   a size.
 - Fixed: the editor finds columns of a one-line table, and completes names that
   need backticks with them.
-- Fixed: `copy_into(columns=...)` on a table with a `custom()` column checks the
-  columns before it inserts.
+- Fixed: `copy_into()` on a table with a `custom()` column checks `columns=` and
+  every row before it inserts, as COPY does.
 - Docs: `.mizzle` code is colored. mizzle adds a `mizzle` language to Pygments.
 
 ## 0.4.1

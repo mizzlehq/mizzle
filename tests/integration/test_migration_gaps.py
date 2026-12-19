@@ -1161,3 +1161,22 @@ async def test_number_like_text_and_casts_in_defaults_keep_their_meaning(
     [row] = await execute(driver, "INSERT INTO mg.kept (id) VALUES (1) RETURNING *")
     assert (row["code"], row["short"], row["big"], row["zero"]) == ("00123", "00042", "1e3", "-0")
     assert row["half"] == Decimal("2.5")
+
+
+async def test_a_cast_that_changes_the_value_stays_in_the_default(driver: PostgresDriver) -> None:
+    # S15: a cast on the whole default was dropped: 'abc'::varchar(1) stored 'abc', not
+    # 'a', and 1.9::int stored 1.9, not 2.
+    from mizzle.pg import numeric, text
+
+    @final
+    class Casts(Table, name="casts", schema="mg"):
+        id = integer().primary_key()
+        short = text().default(sql("'abc'::varchar(1)"))
+        whole = numeric().default(sql("1.9::int"))
+        day = text().default(sql("now()::date::text"))
+
+    desired = snap([Casts])
+    await migrate(driver, empty_snapshot("postgresql"), desired)
+    [row] = await execute(driver, "INSERT INTO mg.casts (id) VALUES (1) RETURNING *")
+    assert (row["short"], row["whole"]) == ("a", Decimal("2"))
+    assert len(cast(str, row["day"])) == 10  # 2026-12-20, not a full timestamp

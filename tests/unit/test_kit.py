@@ -64,7 +64,10 @@ dialect = PostgresDialect()
         ("(5 / (2)::numeric)", "(5 / (2)::numeric)"),
         ("'a'::text || 'b'::text", "'a'::text || 'b'::text"),
         ("'x'::text::character varying", "'x'"),
-        ("now()::date", "now()"),
+        ("now()::date", "now()::date"),  # S15: only a literal's cast can go
+        ("'abc'::character varying(1)", "'abc'::character varying(1)"),  # it truncates
+        ("1.9::integer", "1.9::integer"),
+        ("('1 day'::interval)", "'1 day'"),
         (None, None),
     ],
 )
