@@ -56,6 +56,15 @@ dialect = PostgresDialect()
         ("ARRAY[]::text[]", "ARRAY[]::text[]"),  # an empty ARRAY[] has no type without it
         ("ARRAY[]::character varying[]", "ARRAY[]::character varying[]"),
         ("ARRAY['a'::text]", "ARRAY['a'::text]"),
+        ("'00123'::text", "'00123'"),  # S01: a bare 00123 is the number 123
+        ("'1e3'::text", "'1e3'"),
+        ("'-0'::text", "'-0'"),
+        ("'1.50'::text", "1.50"),
+        ("5 / 2::numeric", "5 / 2::numeric"),  # S02: the cast is on 2, not the whole value
+        ("(5 / (2)::numeric)", "(5 / (2)::numeric)"),
+        ("'a'::text || 'b'::text", "'a'::text || 'b'::text"),
+        ("'x'::text::character varying", "'x'"),
+        ("now()::date", "now()"),
         (None, None),
     ],
 )

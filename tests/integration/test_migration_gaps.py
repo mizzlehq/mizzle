@@ -1138,3 +1138,26 @@ def test_requote_type() -> None:
     assert ddl.requote_type("timestamp(3) without time zone", old) == (
         "timestamp(3) without time zone"
     )
+
+
+async def test_number_like_text_and_casts_in_defaults_keep_their_meaning(
+    driver: PostgresDriver,
+) -> None:
+    # S01: '00123' was written as DEFAULT 00123 and stored '123'. S02: the cast in
+    # 5 / 2::numeric was dropped, so the default was 2, not 2.5.
+    from mizzle.pg import numeric, text, varchar
+
+    @final
+    class Kept(Table, name="kept", schema="mg"):
+        id = integer().primary_key()
+        code = text().default("00123")
+        short = varchar(5).default("00042")
+        big = text().default("1e3")
+        zero = text().default("-0")
+        half = numeric().default(sql("5 / 2::numeric"))
+
+    desired = snap([Kept])
+    await migrate(driver, empty_snapshot("postgresql"), desired)
+    [row] = await execute(driver, "INSERT INTO mg.kept (id) VALUES (1) RETURNING *")
+    assert (row["code"], row["short"], row["big"], row["zero"]) == ("00123", "00042", "1e3", "-0")
+    assert row["half"] == Decimal("2.5")

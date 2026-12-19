@@ -134,6 +134,9 @@ _KEYWORDS = frozenset(
 _TYPE_PART = r'(?:"(?:[^"]|"")+"|[a-z_][a-z0-9_ ]*)'
 _TRAILING_CAST = re.compile(rf"::{_TYPE_PART}(?:\.{_TYPE_PART})*(?:\(\d+(?:,\s*\d+)?\))?(?:\[\])*$")
 _NUMBER = re.compile(r"-?\d+(?:\.\d+)?(?:e[-+]?\d+)?", re.IGNORECASE)
+# A number PostgreSQL prints back the same: no leading zeros, exponent or negative zero.
+_CANONICAL_NUMBER = re.compile(r"(?!-0(?:\.0+)?$)-?(?:0|[1-9]\d*)(?:\.\d+)?")
+_ATOM = re.compile(r"'(?:[^']|'')*'|-?[\d.]+(?:e[-+]?\d+)?|\w+", re.IGNORECASE)
 # Types a bare number cannot be assigned to: '5'::jsonb and '0101'::"bit" keep their quotes.
 _QUOTED_CAST = re.compile(r'::(?:jsonb?|"bit"|bit(?: varying)?|varbit)(?:\(\d+\))?$')
 
@@ -295,7 +298,9 @@ def normalize_default(text: str | None) -> str | None:
     text = _TIMESTAMPTZ_DEFAULT.sub(_utc_timestamptz, text.strip())
     keep_quotes = _QUOTED_CAST.search(text) is not None  # (Q10, Q12)
     while True:
-        stripped = _TRAILING_CAST.sub("", text)
+        cast = _TRAILING_CAST.search(text)
+        # Only a cast on the whole value (S02): in 5 / 2::numeric it is on the 2 alone.
+        stripped = text[: cast.start()] if cast and _whole(text[: cast.start()]) else text
         if stripped.startswith("(") and stripped.endswith(")") and stripped.count("(") == 1:
             stripped = stripped[1:-1]
         # An empty ARRAY[] has no type without its cast: CREATE TABLE would fail.
@@ -303,9 +308,43 @@ def normalize_default(text: str | None) -> str | None:
             break
         text = stripped
     quoted = len(text) >= 2 and text[0] == text[-1] == "'"
-    if quoted and not keep_quotes and _NUMBER.fullmatch(text[1:-1]):
+    # Only a number that reads back as the same text (S01): '00123' as a bare 00123 is 123.
+    if quoted and not keep_quotes and _CANONICAL_NUMBER.fullmatch(text[1:-1]):
         return text[1:-1]
     return keyword_default(text)  # PostgreSQL prints current_user as CURRENT_USER
+
+
+def _closes_at_end(text: str, start: int) -> bool:
+    """Whether the bracket at ``start`` closes at the last character (quotes skipped)."""
+    depth, quoted = 0, False
+    for i in range(start, len(text)):
+        ch = text[i]
+        if ch == "'":
+            quoted = not quoted
+        elif quoted:
+            continue
+        elif ch in "([":
+            depth += 1
+        elif ch in ")]":
+            depth -= 1
+            if depth == 0:
+                return i == len(text) - 1
+    return False
+
+
+def _whole(text: str) -> bool:
+    """Whether ``text`` is one value, so a cast after it applies to all of it: a literal,
+    a name, (...), ARRAY[...], a function call, or one of those with its own cast."""
+    text = text.strip()
+    if _ATOM.fullmatch(text):
+        return True
+    if text.startswith("("):
+        return _closes_at_end(text, 0)
+    call = re.match(r"(?:ARRAY|\w+)\s*(?=[(\[])", text)
+    if call and _closes_at_end(text, call.end()):
+        return True
+    cast = _TRAILING_CAST.search(text)
+    return cast is not None and _whole(text[: cast.start()])
 
 
 def compiler(casing: Casing | None) -> PostgresCompiler:
