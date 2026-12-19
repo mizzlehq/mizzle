@@ -157,14 +157,17 @@ def validate_tables(tables: Sequence[type[Table]], casing: Casing | None = None)
 
         constraints = table.config()
         pk_columns = [c for c in info.columns.values() if c.is_primary_key]
-        has_table_pk = any(isinstance(c, PrimaryKey) for c in constraints)
+        table_pks = sum(isinstance(c, PrimaryKey) for c in constraints)
         if len(pk_columns) > 1:
             raise SchemaError(
                 f"{table.__name__}: several columns call .primary_key(); "
                 "use primary_key(...) in config() for a composite key"
             )
-        if pk_columns and has_table_pk:
-            raise SchemaError(f"{table.__name__}: primary key declared twice")
+        # Two primary_key(...) in config() kept only the second (S08).
+        if (1 if pk_columns else 0) + table_pks > 1:
+            raise SchemaError(
+                f"{table.__name__}: more than one primary key (primary key declared twice)"
+            )
 
         for column in info.columns.values():
             _check_generated(column)

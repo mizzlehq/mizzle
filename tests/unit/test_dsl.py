@@ -482,3 +482,87 @@ def test_a_function_in_mizzle_pg_is_not_a_type(type_text: str) -> None:
     # type as written.
     snapshot = to_snapshot(f"table t {{\n  a {type_text}\n}}", "x.mizzle")
     assert snapshot["tables"]["public.t"]["columns"]["a"]["type"] == type_text.replace(" ", "")
+
+
+def python_snapshot(tmp_path: Path, source: str) -> Snapshot:
+    """The snapshot of the Python module the source turns into."""
+    out = tmp_path / f"schema_{abs(hash(source))}.py"
+    out.write_text(to_python(source))
+    return build_snapshot(tables_of(out), dialect)
+
+
+def test_role_flags_take_nothing_in_parentheses() -> None:
+    # S05: @login(false) checked only that @login was there, and made a login role.
+    for flag in ("login", "create_db", "create_role", "no_inherit"):
+        with pytest.raises(SchemaError, match=rf"x\.mizzle:1: @{flag} takes nothing in \( \)"):
+            to_snapshot(f"role reviewer @{flag}(false)", "x.mizzle")
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "@@policy(p) @for(select) @using()",
+        "@@policy(p) @to()",
+        "@@policy(p) @with_check()",
+        "@@policy(p) @for()",
+        "@@index(id) @unique @where()",
+        "@@index(id) @using()",
+        "@@index(id) @name()",
+    ],
+)
+def test_an_empty_value_in_parentheses_is_an_error(line: str) -> None:
+    # S06: @using() made a policy without a condition, @to() one for PUBLIC, and @where()
+    # an index over every row.
+    with pytest.raises(SchemaError, match=r"x\.mizzle:4: @\w+\(\) is empty"):
+        to_snapshot(f"table t {{\n  id int\n  @@rls\n  {line}\n}}", "x.mizzle")
+
+
+def test_empty_values_on_columns_and_tables_are_errors() -> None:
+    for source in (
+        "table t @comment() {\n  id int\n}",
+        "table t {\n  id int @comment()\n}",
+        "table t {\n  id int @collate()\n}",
+    ):
+        with pytest.raises(SchemaError, match=r"\(\) is empty"):
+            to_snapshot(source, "x.mizzle")
+
+
+def test_two_policies_with_one_name_are_an_error() -> None:
+    # S07: the second policy replaced the first.
+    source = "table t {\n  n int\n  @@rls\n  @@policy(p) @using(n=1)\n  @@policy(p) @using(n=2)\n}"
+    with pytest.raises(SchemaError, match="policy 'p' is defined twice"):
+        to_snapshot(source, "x.mizzle")
+
+
+def test_two_primary_keys_are_an_error() -> None:
+    # S08: the second @@id replaced the first.
+    with pytest.raises(SchemaError, match="more than one primary key"):
+        to_snapshot("table t {\n  a int\n  b int\n  @@id(a)\n  @@id(b)\n}", "x.mizzle")
+    with pytest.raises(SchemaError, match="more than one primary key"):
+        to_snapshot("table t {\n  a int @id\n  b int\n  @@id(b)\n}", "x.mizzle")
+
+
+def test_a_column_takes_one_reference() -> None:
+    # S09: the second -> replaced the first.
+    source = "table a { id int @id }\ntable b { id int @id }\ntable c {\n  x int -> a.id -> b.id\n}"
+    with pytest.raises(SchemaError, match=r"x\.mizzle:4: a column takes one -> reference"):
+        to_snapshot(source, "x.mizzle")
+
+
+def test_a_reference_to_a_table_with_a_non_latin_name(tmp_path: Path) -> None:
+    # S10: the relation name came from ASCII words only, so it was empty: IndexError.
+    source = "table `用户` { id int @id }\ntable posts { uid int -> `用户`.id }"
+    assert python_snapshot(tmp_path, source)["tables"] == to_snapshot(source)["tables"]
+
+
+@pytest.mark.parametrize("type_name", ["vector", "halfvec", "sparsevec"])
+def test_a_quoted_vector_without_a_size_imports(tmp_path: Path, type_name: str) -> None:
+    # S11: `vector` was written as pg.vector() with no size: TypeError on import.
+    source = f"table t {{ x `{type_name}` }}"
+    assert python_snapshot(tmp_path, source)["tables"] == to_snapshot(source)["tables"]
+
+
+def test_a_view_column_takes_no_attributes() -> None:
+    # S13: @typo on a view column was ignored.
+    with pytest.raises(SchemaError, match=r"x\.mizzle:1: unknown attribute @typo on view"):
+        to_python("view v { id integer @typo } as (SELECT 1 AS id)", "x.mizzle")

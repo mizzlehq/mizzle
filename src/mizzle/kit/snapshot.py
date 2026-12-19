@@ -223,9 +223,10 @@ def build_snapshot(
                         c["not_valid"] = True
                     _add_named(snap["checks"], constraint.name, c, tname, "checks")
                 case Policy():
-                    snap.setdefault("policies", {})[constraint.name] = _policy(
-                        constraint, dialect, casing
-                    )
+                    policies = snap.setdefault("policies", {})
+                    if constraint.name in policies:  # the second replaced the first (S07)
+                        raise SchemaError(f"{tname}: policy {constraint.name!r} is defined twice")
+                    policies[constraint.name] = _policy(constraint, dialect, casing)
                     for declared in constraint.declared_roles:
                         _add_role(snapshot, declared)
                 case RowLevelSecurity():

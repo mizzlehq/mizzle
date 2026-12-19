@@ -135,7 +135,8 @@ def _member(value: str) -> str:
 def _words(name: str) -> list[str]:
     """``teamMember``, ``team_member`` and ``TeamMember`` -> ``["team", "member"]``."""
     spaced = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", name)
-    return [w.lower() for w in re.split(r"[^a-zA-Z0-9]+", spaced) if w]
+    # Letters of any script (S10: a table named 用户 had no ASCII words: IndexError).
+    return [w.lower() for w in re.split(r"[\W_]+", spaced) if w] or ["related"]
 
 
 def _styled(words: list[str], camel: bool) -> str:
@@ -252,7 +253,8 @@ class _SchemaWriter:
             self.pg_imports.add(fn)
             numbers = match.group(2).replace(",", ", ")
             return f"{fn}({numbers}{', ' + kwargs if kwargs else ''})"
-        if sql_type in _SIMPLE_TYPES:
+        # A vector type without a size has no builder call (S11): custom() below.
+        if sql_type in _SIMPLE_TYPES and sql_type not in ("vector", "halfvec", "sparsevec"):
             fn = _SIMPLE_TYPES[sql_type]
             self.pg_imports.add(fn)
             return f"{fn}({kwargs})"

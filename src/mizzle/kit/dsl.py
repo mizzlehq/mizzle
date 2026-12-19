@@ -72,7 +72,7 @@ from mizzle.core.snapshot import (
 from mizzle.core.sql.nodes import ExprBase, Node
 from mizzle.core.sql.raw import sql
 from mizzle.dialects.postgres import PostgresDialect
-from mizzle.dialects.postgres.ddl import type_ident
+from mizzle.dialects.postgres.ddl import normalize_type, type_ident
 from mizzle.kit.codegen import _identifier, render_schema_module  # pyright: ignore[reportPrivateUsage]
 from mizzle.kit.snapshot import _truncate, build_snapshot  # pyright: ignore[reportPrivateUsage]
 
@@ -116,6 +116,11 @@ _COLUMN_ATTRS = {
 _TABLE_ATTRS = {"comment", "unlogged", "storage"}
 _VIEW_ATTRS = {"materialized", "security_invoker", "security_barrier", "check_option"}
 _ROLE_ATTRS = {"login", "create_db", "create_role", "no_inherit"}
+# Attributes whose value is the point: empty ( ) is a mistake, not "nothing".
+_NEEDS_VALUE = {
+    *("default", "generated", "collate", "comment", "on_delete", "on_update", "storage"),
+    *("name", "using", "ops", "where", "with", "for", "to", "with_check", "check_option"),
+}
 _DIRECTIVES: dict[str, set[str]] = {
     "id": {"name", *_DEFER},
     "unique": {"name", "nulls_not_distinct", *_DEFER},
@@ -381,6 +386,8 @@ class _Parser:
         column.nullable = self.accept("?")
         while True:
             if self.accept("->"):
+                if column.ref is not None:  # the second one replaced the first (S09)
+                    raise self.error(line, "a column takes one -> reference; use @@foreign_key")
                 parts = [self.ident("a table")]
                 while self.accept("."):
                     parts.append(self.ident("a column"))
@@ -460,11 +467,11 @@ class _Builder:
             self.check_attrs(attrs, _ROLE_ATTRS, line, f"role {name!r}")
             self.objects.append(
                 role(
-                    name,
-                    login="login" in attrs,
-                    create_db="create_db" in attrs,
-                    create_role="create_role" in attrs,
-                    inherit="no_inherit" not in attrs,
+                    name,  # @login(false) made a login role: flags take nothing (S05)
+                    login=self.flag(attrs, "login", line),
+                    create_db=self.flag(attrs, "create_db", line),
+                    create_role=self.flag(attrs, "create_role", line),
+                    inherit=not self.flag(attrs, "no_inherit", line),
                 )
             )
         self.specs: dict[str, _Table] = {}
@@ -482,6 +489,9 @@ class _Builder:
     def check_attrs(self, attrs: _Attrs, allowed: set[str], line: int, where: str) -> None:
         if unknown := [a for a in attrs if a not in allowed]:
             raise self.error(line, f"unknown attribute @{unknown[0]} on {where}")
+        # @using() made a policy without a condition and @to() one for PUBLIC (S06).
+        if empty := [a for a in attrs if attrs[a] == "" and a in _NEEDS_VALUE]:
+            raise self.error(line, f"@{empty[0]}() is empty: give a value or leave it out")
 
     def flag(self, attrs: _Attrs, name: str, line: int) -> bool:
         if name not in attrs:
@@ -518,6 +528,8 @@ class _Builder:
         body: dict[str, object] = {}
         for c in spec.columns:
             name = None if attr_of[c.name] == c.name else c.name
+            if spec.kind == "view":  # @typo on a view column was ignored (S13)
+                self.check_attrs(c.attrs, set(), c.line, f"view column {c.name!r}")
             body[attr_of[c.name]] = (
                 self.column(c, name) if spec.kind == "table" else self.typed(c, name)
             )
@@ -1024,6 +1036,7 @@ class _Writer:
         array = "[]" if base != sql_type else ""
         if base in self.enum_types:
             return self.enum_types[base] + array
+        printed = base
         for pattern, short in _TYPE_NAMES:
             if m := re.fullmatch(pattern, base):
                 base = m.expand(short)
@@ -1032,7 +1045,14 @@ class _Writer:
             base not in self.enum_names()
         ):
             args = [int(a) for a in m.group(2).split(",")] if m.group(2) else []
-            if not isinstance(_builtin(m.group(1), args, None), str):
+            built = _builtin(m.group(1), args, None)
+            if built is None:
+                return base + array
+            # Only if the word reads back as this very type (S03): a domain named "double"
+            # is printed double, which would read back as double precision.
+            if not isinstance(built, str) and normalize_type(built.sql_type) == normalize_type(
+                printed
+            ):
                 return base + array
         # Anything else (a domain in a schema, interval day to second): as SQL prints it.
         if not _safe_text(sql_type):

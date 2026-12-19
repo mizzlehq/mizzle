@@ -225,6 +225,12 @@ def _outline(lines: list[str]) -> _Outline:
                 found.names[key] = (n, toks[first][2], toks[last][3])
                 found.kinds[key] = statement
                 table = key if statement in ("table", "view") else ""
+                # table users { id int @id }: a column on the header line (S12)
+                brace = next((i for i, t in enumerate(toks) if t[1] == "{"), None)
+                if table and brace is not None and brace + 1 < len(toks):
+                    col = toks[brace + 1]
+                    if col[0] in ("name", "quoted"):
+                        found.columns.setdefault((table, _word(col)), (n, col[2], col[3]))
         elif (
             not starts_in_sql
             and braces == 1
@@ -324,8 +330,25 @@ def _types() -> tuple[str, ...]:
     return tuple(sorted(n for n in names if _builtin(n, [], None) is not None))
 
 
-def _items(labels: Iterable[str], kind: int) -> list[Json]:
-    return [{"label": label, "kind": kind} for label in sorted(set(labels))]
+def _quote(word: str) -> str:
+    """A name as the file writes it: `Odd Name` needs its backticks."""
+    if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", word):
+        return word
+    return "`" + word.replace("`", "``") + "`"
+
+
+def _quote_key(key: str) -> str:
+    return ".".join(_quote(part) for part in key.split("."))
+
+
+def _items(labels: Iterable[str], kind: int, quote: Callable[[str], str] = _quote) -> list[Json]:
+    items: list[Json] = []
+    for label in sorted(set(labels)):
+        item: Json = {"label": label, "kind": kind}
+        if (written := quote(label)) != label:  # S14: a bare `Odd Name` does not parse
+            item["insertText"] = written
+        items.append(item)
+    return items
 
 
 def _completion(text: str, line: int, character: int) -> list[Json]:
@@ -379,7 +402,8 @@ def _completion(text: str, line: int, character: int) -> list[Json]:
         return []
     last = toks[-1][1] if toks else ""
     if last == "->":
-        return _items((k for k, v in outline.kinds.items() if v in ("table", "view")), _CLASS)
+        tables = (k for k, v in outline.kinds.items() if v in ("table", "view"))
+        return _items(tables, _CLASS, _quote_key)
     if last == "." and len(toks) >= 2 and toks[-2][0] in ("name", "quoted"):
         name, referenced = chain_before(len(toks) - 2)
         if not referenced:
@@ -413,5 +437,5 @@ def _completion(text: str, line: int, character: int) -> list[Json]:
         and before.endswith((" ", "\t"))
     ):  # a column's type
         enums = (k for k, v in outline.kinds.items() if v == "enum")
-        return _items(_types(), _TYPE) + _items(enums, _ENUM)
+        return _items(_types(), _TYPE) + _items(enums, _ENUM, _quote_key)
     return []

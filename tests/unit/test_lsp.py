@@ -229,3 +229,31 @@ def test_the_server_says_it_can_complete() -> None:
         dict[str, object], cast(dict[str, object], got[0]["result"])["capabilities"]
     )
     assert capabilities["completionProvider"] == {"triggerCharacters": ["@", ".", "(", ">", " "]}
+
+
+def test_columns_of_a_table_written_on_one_line() -> None:
+    # S12: the outline skipped the rest of the header line, so it missed `id`.
+    from mizzle.kit.lsp import _completion, _definition
+
+    line = "  owner int -> users.id"
+    for head in ("table users {\n  id int @id\n}", "table users { id int @id }"):
+        text = head + "\ntable posts {\n" + line + "\n}"
+        n = text.count("\n") - 1
+        found = _definition(text, n, line.index("id") + 1)
+        expected = 1 if "\n" in head else 0
+        assert found is not None
+        assert cast(dict[str, int], found["start"])["line"] == expected
+        assert "id" in {cast(str, i["label"]) for i in _completion(text, n, line.index("id"))}
+
+
+def test_a_name_that_needs_quotes_is_completed_with_its_quotes() -> None:
+    # S14: `Odd Name` was offered and inserted bare, which does not parse.
+    from mizzle.kit.dsl import to_snapshot
+    from mizzle.kit.lsp import _completion
+
+    head = "table `Odd Name` {\n  id int @id\n  `the id` int\n}\ntable posts {\n  uid int -> "
+    n, at = head.count("\n"), len(head.splitlines()[-1])
+    item = next(i for i in _completion(head, n, at) if i["label"] == "Odd Name")
+    to_snapshot(head + cast(str, item["insertText"]) + ".id\n}")
+    columns = _completion(head + "`Odd Name`.", n, at + len("`Odd Name`."))
+    assert {cast(str, i.get("insertText", i["label"])) for i in columns} == {"id", "`the id`"}
