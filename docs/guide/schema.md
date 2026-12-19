@@ -20,7 +20,7 @@ class Users(Table, name="users"):
 The same table in the [schema language](schema-language.md), which `mizzle schema` turns
 into this class:
 
-```
+```mizzle
 table users {
   id    serial       @id
   email varchar(255) @unique

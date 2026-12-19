@@ -39,6 +39,9 @@ speed = []
 [project.scripts]
 mizzle = "mizzle.kit.cli:main"
 
+[project.entry-points."pygments.lexers"]
+mizzle = "mizzle.kit.lexer:MizzleLexer"  # colors .mizzle in docs built with Pygments
+
 [build-system]
 requires = ["hatchling"]
 build-backend = "hatchling.build"
@@ -71,6 +74,7 @@ dev = [
     "pydantic>=2.7",
     "basedpyright>=1.40.2",
     "hypothesis>=6.170.14",
+    "types-pygments>=2.21.0.20261216",
 ]
 docs = [
     "zensical>=0.0.74",  # reads mkdocs.yml

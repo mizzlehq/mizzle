@@ -70,7 +70,7 @@ async with await Database.connect("postgresql://...", schema=[Users]) as db:
 
 Or write the same table in a `.mizzle` file, and let `mizzle schema` write the Python:
 
-```
+```mizzle
 table users {
   id         serial       @id
   email      varchar(255) @unique

@@ -61,7 +61,7 @@ Python module from it, relations included.
 
 === ".mizzle"
 
-    ```
+    ```mizzle
     table users {
       id         serial       @id
       email      varchar(255) @unique

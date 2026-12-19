@@ -4,7 +4,7 @@ A `.mizzle` file is a short way to write a schema. `mizzle schema` turns it into
 Python schema module, so your queries stay typed. You can still write the schema in
 Python; the two describe the same things.
 
-```
+```mizzle
 enum role { admin, member }
 
 table users {
@@ -60,7 +60,7 @@ One column per line: a name, a type, then attributes.
 
 `-> table.column` makes a foreign key, and the Python module gets the relations for it.
 
-```
+```mizzle
 author_id integer -> users.id @on_delete(cascade)
 owner_id  uuid    -> auth.users.id                // a table in another schema
 ```
@@ -102,7 +102,7 @@ Policy options: `@for(all | select | insert | update | delete)`, `@to(role, ...)
 
 ## Tables, views, enums and roles
 
-```
+```mizzle
 table shop.orders @comment("orders") @unlogged @storage(fillfactor: 70) { ... }
 
 view active_users @security_invoker {
