@@ -301,14 +301,15 @@ def normalize_default(text: str | None, column_type: str | None = None) -> str |
     keep_quotes = _QUOTED_CAST.search(text) is not None  # (Q10, Q12)
     while True:
         cast = _TRAILING_CAST.search(text)
-        # Only a cast on a quoted literal, without a size (S02, S15): in 5 / 2::numeric it is
-        # on the 2 alone, 1.9::int rounds and 'abc'::varchar(1) cuts. 'x'::type is how the
-        # database prints a plain default, and the column's own type reads it the same.
+        # Only a cast right on a quoted literal, without a size (S02, S15, S18): in
+        # 5 / 2::numeric it is on the 2 alone, 1.9::int rounds, 'abc'::varchar(1) cuts, and
+        # without ::integer, '42'::text is text. 'x'::type is how the database prints a
+        # plain default, and the column's own type reads it the same.
         stripped = text
         if (
             cast
             and "(" not in cast.group()
-            and _literal(text[: cast.start()])
+            and _bare_literal(text[: cast.start()])
             and (
                 column_type is None
                 or _keeps_value(cast.group()[2:], column_type, text[: cast.start()])
@@ -323,7 +324,10 @@ def normalize_default(text: str | None, column_type: str | None = None) -> str |
         text = stripped
     quoted = len(text) >= 2 and text[0] == text[-1] == "'"
     # Only a number that reads back as the same text (S01): '00123' as a bare 00123 is 123.
-    if quoted and not keep_quotes and _CANONICAL_NUMBER.fullmatch(text[1:-1]):
+    # And only for a column a number goes into (S20): jsonb and bit need their quotes, and
+    # this runs again on the snapshot's own text, without the cast that said so.
+    numeric = column_type is None or _base_type(column_type) in _TAKES_NUMBERS
+    if quoted and numeric and not keep_quotes and _CANONICAL_NUMBER.fullmatch(text[1:-1]):
         return text[1:-1]
     return keyword_default(text)  # PostgreSQL prints current_user as CURRENT_USER
 
@@ -350,18 +354,25 @@ def _closes_at_end(text: str, start: int) -> bool:
 # without a size is text, and varbit holds the same bits as bit.
 _SAME_VALUE = ({"text", "character varying"}, {"bit", "bit varying"})
 _WHOLE = {"smallint", "integer", "bigint", "numeric"}
+# Columns a bare number goes into as the same value: numbers, and text by its digits.
+_TAKES_NUMBERS = {*_WHOLE, "real", "double precision", "text", "character varying", "character"}
+
+
+def _base_type(sql_type: str) -> str:
+    """``varchar(5)`` -> ``character varying``, ``"bit"`` -> ``bit``."""
+    sql_type = normalize_type(sql_type).replace('"', "")
+    return re.sub(r"\(\d+(?:,\s*\d+)?\)", "", sql_type)
 
 
 def _keeps_value(cast_type: str, column_type: str, literal: str) -> bool:
     """Whether ``literal::cast_type`` stores the same as ``literal`` in a column of
     ``column_type`` (no sizes on the cast): ``'x'::text`` in text or varchar(5), and
     ``'-1'::integer`` in smallint, as PostgreSQL prints them; not ``'00123'::int`` in text."""
-
-    def base(sql_type: str) -> str:
-        sql_type = normalize_type(sql_type).replace('"', "")
-        return re.sub(r"\(\d+(?:,\s*\d+)?\)", "", sql_type)
-
-    cast, column = base(cast_type), base(column_type)
+    # char and bit without a size are one wide (S19); PostgreSQL prints no width as bpchar
+    # and "bit".
+    if cast_type.strip().lower() in ("char", "character", "bit"):
+        return False
+    cast, column = _base_type(cast_type), _base_type(column_type)
     if cast == column or any({cast, column} <= family for family in _SAME_VALUE):
         return True
     quoted = _QUOTED_LITERAL.fullmatch(literal.strip())
@@ -372,15 +383,12 @@ def _keeps_value(cast_type: str, column_type: str, literal: str) -> bool:
     )
 
 
-def _literal(text: str) -> bool:
-    """Whether ``text`` is a quoted literal: 'x', ('x'), or 'x'::type."""
+def _bare_literal(text: str) -> bool:
+    """Whether ``text`` is a quoted literal with no type yet: 'x' or ('x')."""
     text = text.strip()
-    if _QUOTED_LITERAL.fullmatch(text):
-        return True
     if text.startswith("(") and _closes_at_end(text, 0):
-        return _literal(text[1:-1])
-    cast = _TRAILING_CAST.search(text)
-    return cast is not None and _literal(text[: cast.start()])
+        return _bare_literal(text[1:-1])
+    return _QUOTED_LITERAL.fullmatch(text) is not None
 
 
 def compiler(casing: Casing | None) -> PostgresCompiler:

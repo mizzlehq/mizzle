@@ -1183,3 +1183,50 @@ async def test_a_cast_that_changes_the_value_stays_in_the_default(driver: Postgr
     assert (row["short"], row["whole"]) == ("a", Decimal("2"))
     assert (row["code"], row["rounded"]) == ("123", Decimal("2"))
     assert len(cast(str, row["day"])) == 10  # 2026-12-20, not a full timestamp
+
+
+@pytest.mark.parametrize(
+    ("kind", "expression"),
+    [
+        # S18: dropping the outer cast left '42'::text in an integer column: an error.
+        ("integer", "'42'::text::integer"),
+        ("numeric", "'3.2'::text::numeric"),
+        ("boolean", "'true'::text::boolean"),
+        ("date", "'2026-12-17'::text::date"),
+        ("uuid", "'12345678-1234-1234-1234-123456789012'::text::uuid"),
+        ("jsonb", "'{}'::text::jsonb"),
+        # S19: char and bit without a size are one character or bit wide.
+        ("char(5)", "'abc'::char"),
+        ("varbit", "'0101'::bit"),
+        # S20: the second pass (from the generated Python) took the quotes off: DEFAULT 123.
+        ("jsonb", "'123'::jsonb"),
+        ("json", "'123'::json"),
+        ("bit(3)", "'101'::varbit"),
+        ("text", "'00123'::int"),
+        ("smallint", "-1"),
+        ("text", "'123'"),
+    ],
+)
+async def test_a_default_stores_what_postgres_stores(
+    driver: PostgresDriver, tmp_path: Path, kind: str, expression: str
+) -> None:
+    from mizzle.kit.dsl import to_snapshot
+    from tests.unit.test_dsl import python_snapshot
+
+    source = f"table demo {{ value {kind} @default({expression}) }}"
+    await execute(driver, "DROP TABLE IF EXISTS public.demo, public.control")
+    await execute(driver, f"CREATE TABLE public.control (value {kind} DEFAULT {expression})")
+    [expected] = await execute(
+        driver, "INSERT INTO public.control DEFAULT VALUES RETURNING value::text AS v"
+    )
+    for desired in (to_snapshot(source), python_snapshot(tmp_path, source)):
+        await execute(driver, "DROP TABLE IF EXISTS public.demo")
+        async with driver.acquire() as conn:
+            await apply_statements(
+                conn, dialect.render(diff(empty_snapshot("postgresql"), desired))
+            )
+        [got] = await execute(
+            driver, "INSERT INTO public.demo DEFAULT VALUES RETURNING value::text AS v"
+        )
+        assert got == expected, desired["tables"]["public.demo"]["columns"]["value"]["default"]
+    await execute(driver, "DROP TABLE public.demo, public.control")

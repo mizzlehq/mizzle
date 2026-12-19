@@ -63,7 +63,7 @@ dialect = PostgresDialect()
         ("5 / 2::numeric", "5 / 2::numeric"),  # S02: the cast is on 2, not the whole value
         ("(5 / (2)::numeric)", "(5 / (2)::numeric)"),
         ("'a'::text || 'b'::text", "'a'::text || 'b'::text"),
-        ("'x'::text::character varying", "'x'"),
+        ("'x'::text::character varying", "'x'::text::character varying"),  # S18
         ("now()::date", "now()::date"),  # S15: only a literal's cast can go
         ("'abc'::character varying(1)", "'abc'::character varying(1)"),  # it truncates
         ("1.9::integer", "1.9::integer"),
@@ -88,7 +88,15 @@ def test_normalize_default(raw: str | None, expected: str | None) -> None:
         # S17: a cast to another type converts: '00123'::int is 123 in a text column.
         ("'00123'::integer", "text", "'00123'::integer"),
         ("'1.9'::numeric::integer", "numeric", "'1.9'::numeric::integer"),
-        ("'x'::text::character varying", "character varying(9)", "'x'"),
+        ("'x'::text::character varying", "character varying(9)", "'x'::text::character varying"),
+        ("'42'::text::integer", "integer", "'42'::text::integer"),  # S18: '42'::text is text
+        ("'abc'::char", "character(5)", "'abc'::char"),  # S19: char is char(1)
+        ("'0101'::bit", "bit varying", "'0101'::bit"),  # and bit is bit(1)
+        ("'0101'::\"bit\"", "bit(4)", "'0101'"),  # as PostgreSQL prints it: no width
+        ("'123'::jsonb", "jsonb", "'123'"),  # S20: and stays quoted on the second pass
+        ("'123'", "jsonb", "'123'"),
+        ("'101'", "bit(3)", "'101'"),
+        ("'123'", "text", "123"),
         ("'-1'::integer", "smallint", "-1"),  # how PostgreSQL prints -1 in a smallint column
         ("'0101'::varbit", "bit(4)", "'0101'"),
         ("'ab '::bpchar", "text", "'ab '::bpchar"),  # bpchar drops the trailing space

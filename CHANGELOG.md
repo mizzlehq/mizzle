@@ -2,9 +2,9 @@
 
 ## Unreleased
 
-- Fixed: a text default like `"00123"` lost its leading zeros, and a cast in a SQL
-  default (`5 / 2::numeric`, `1.9::int`, `'abc'::varchar(1)`, `'00123'::int`) was
-  dropped.
+- Fixed: a text default like `"00123"` lost its leading zeros, a cast in a SQL default
+  (`5 / 2::numeric`, `1.9::int`, `'abc'::varchar(1)`, `'00123'::int`, `'abc'::char`)
+  was dropped, and a quoted jsonb or bit default like `'123'` lost its quotes.
 - Fixed: `pull` wrote a domain named `double` as the built-in type.
 - Fixed: `pull --update` could record a change and then fail to write the file; the
   retry then said it was up to date.
