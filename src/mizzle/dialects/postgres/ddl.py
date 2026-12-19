@@ -232,7 +232,7 @@ def normalize_type(sql_type: str) -> str:
 # PostgreSQL 19 (a superset of 14-18's; 19 added oid8 and regdatabase):
 #   SELECT typname FROM pg_type WHERE typnamespace = 'pg_catalog'::regnamespace
 #   AND typtype IN ('b', 'r', 'm', 'p') AND NOT (typcategory = 'A' AND typname LIKE '\_%')
-_BUILTIN_TYPES = frozenset(
+BUILTIN_TYPES = frozenset(
     """
     _record aclitem any anyarray anycompatible anycompatiblearray anycompatiblemultirange
     anycompatiblenonarray anycompatiblerange anyelement anyenum anymultirange anynonarray
@@ -267,7 +267,7 @@ def _comparable(sql_type: str) -> str:
         return normalize_type(rest) + array
     if dot and schema == DEFAULT_SCHEMA and "." not in rest:
         name = rest.split("(")[0].strip()
-        builtin = {*_TYPE_ALIASES, *_TYPE_ALIASES.values(), *_KEYWORDS, *_BUILTIN_TYPES}
+        builtin = {*_TYPE_ALIASES, *_TYPE_ALIASES.values(), *_KEYWORDS, *BUILTIN_TYPES}
         if name not in builtin:
             return rest + array
     return sql_type
@@ -281,13 +281,18 @@ def _array_base(sql_type: str) -> tuple[str, str]:
     return base, "[]" if base != sql_type else ""
 
 
+def enum_type(schema: str, name: str) -> str:
+    """PostgreSQL prints even a public enum qualified when pg_catalog hides it (S30)."""
+    ident = type_ident(name)
+    if schema != DEFAULT_SCHEMA or name in BUILTIN_TYPES:
+        return f"{type_ident(schema)}.{ident}"
+    return ident
+
+
 def column_type(column: ColumnBase) -> str:
     if column.enum is not None:
         base, array = _array_base(column.sql_type)
-        name = type_ident(base)
-        if column.enum_schema not in (None, DEFAULT_SCHEMA):  # as format_type() prints it
-            name = f"{type_ident(column.enum_schema)}.{name}"
-        return name + array
+        return enum_type(column.enum_schema or DEFAULT_SCHEMA, base) + array
     return normalize_type(column.sql_type)
 
 
@@ -370,7 +375,11 @@ _TAKES_NUMBERS = {*_WHOLE, "real", "double precision", "text", "character varyin
 
 def _base_type(sql_type: str) -> str:
     """``varchar(5)`` -> ``character varying``, ``"bit"`` -> ``bit``."""
-    sql_type = normalize_type(sql_type).replace('"', "")
+    sql_type = normalize_type(sql_type)
+    # PostgreSQL prints unsized bit as "bit". Other quoted names can be user types,
+    # including an enum named "integer" whose numeric labels must stay quoted (S32).
+    if '"' in sql_type:
+        return {'"bit"': "bit", '"bit"[]': "bit[]"}.get(sql_type, sql_type)
     return re.sub(r"\(\d+(?:,\s*\d+)?\)", "", sql_type)
 
 

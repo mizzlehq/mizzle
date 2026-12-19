@@ -576,3 +576,63 @@ def test_an_attribute_that_needs_a_value_cannot_be_bare(line: str) -> None:
     # S16: a bare @using made a policy without a condition, as @using() did (S06).
     with pytest.raises(SchemaError, match=r"x\.mizzle:4: @\w+ needs a value"):
         to_snapshot(f"table t {{\n  id int\n  @@rls\n  {line}\n}}", "x.mizzle")
+
+
+@pytest.mark.parametrize(
+    "options", ["increment: 0", "always, by_default", "start: 200, start: 1", "cycle, cycle"]
+)
+def test_identity_rejects_invalid_or_repeated_options(options: str) -> None:
+    with pytest.raises(SchemaError, match=r"x\.mizzle:2: .*identity"):
+        to_python(f"table t {{\n id integer @identity({options})\n}}", "x.mizzle")
+
+
+@pytest.mark.parametrize(
+    ("source", "line"),
+    [
+        ("view v {\n id integer -> missing.id\n} as (SELECT 1 AS id)", 2),
+        ("view v { id integer } as (\n  )", 1),
+        ("view v { id integer } as (\n  // TODO\n)", 1),
+        ("enum status { , }", 1),
+        ('enum status { waiting,\n "waiting", done }', 2),
+    ],
+)
+def test_invalid_views_and_duplicate_enum_labels_report_the_line(source: str, line: int) -> None:
+    with pytest.raises(SchemaError, match=rf"x\.mizzle:{line}:"):
+        to_python(source, "x.mizzle")
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "table t { a varchar(N) }",
+        "table t { a integer @identity(start: N) }",
+        "table t @storage(fillfactor: N) { a integer }",
+        "table t {\n a integer\n @@index(a) @with(fillfactor: N)\n}",
+    ],
+)
+def test_long_numeric_options_are_parsed_or_diagnosed(source: str) -> None:
+    # S35: accept padding, but don't send an unbounded digit string to int().
+    padded = source.replace("N", "0" * 4300 + "50")
+    assert to_snapshot(padded)["tables"] == to_snapshot(source.replace("N", "50"))["tables"]
+    with pytest.raises(SchemaError, match=r"x\.mizzle:\d+:"):
+        to_python(source.replace("N", "9" * 4301), "x.mizzle")
+
+
+def test_an_integer_cast_is_not_a_cast_to_an_enum_named_integer(tmp_path: Path) -> None:
+    # S32: retain the explicit built-in cast so the server can reject the type mismatch.
+    source = """enum integer { "123" }
+table t { v integer @default('123'::integer) }"""
+    assert python_snapshot(tmp_path, source)["tables"] == to_snapshot(source)["tables"]
+
+
+def test_generated_python_keeps_the_builtin_text_decoder(tmp_path: Path) -> None:
+    # S30: PostgreSQL prints the enum as public.text and the built-in as text.
+    source = "enum text { yes, no }\ntable t {\n answer text\n note `text`\n}"
+    out = tmp_path / "schema_out.py"
+    out.write_text(to_python(to_mizzle(to_snapshot(source))))
+    [table] = tables_of(out)
+    columns = table.__table__.columns
+    assert columns["note"].enum is None
+    assert columns["answer"].enum is not None
+    snapshot = build_snapshot([table], dialect)
+    assert snapshot["tables"]["public.t"]["columns"]["answer"]["type"] == "public.text"

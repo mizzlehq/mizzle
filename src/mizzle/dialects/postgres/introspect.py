@@ -200,13 +200,13 @@ ORDER BY i.indrelid, ic.relname
 
 _ENUMS = f"""
 SELECT n.nspname AS schema, t.typname AS name,
-       pg_catalog.array_agg(e.enumlabel::pg_catalog.text ORDER BY e.enumsortorder) AS values
+       ARRAY(SELECT e.enumlabel::pg_catalog.text FROM pg_catalog.pg_enum e
+             WHERE e.enumtypid {EQ} t.oid ORDER BY e.enumsortorder) AS values
 FROM pg_catalog.pg_type t
-JOIN pg_catalog.pg_enum e ON e.enumtypid {EQ} t.oid
 JOIN pg_catalog.pg_namespace n ON n.oid {EQ} t.typnamespace
 WHERE n.nspname {EQ} ANY($1::pg_catalog.text[])
+  AND t.typtype {EQ} 'e'
   AND {_NOT_EXTENSION.format(catalog="pg_type", oid="t.oid")}
-GROUP BY n.nspname, t.typname
 ORDER BY n.nspname, t.typname
 """
 

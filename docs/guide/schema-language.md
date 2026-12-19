@@ -56,6 +56,9 @@ One column per line: a name, a type, then attributes.
 | `@collate("C")` | the column's collation |
 | `@comment("...")` | a comment on the column |
 
+Identity columns default to `always`. Choose one generation mode, specify each
+option once and use a nonzero increment. Numeric options accept leading zeros.
+
 ## References and relations
 
 `-> table.column` makes a foreign key, and the Python module gets the relations for it.
@@ -126,6 +129,14 @@ role app_user @login
 View options: `@materialized`, `@security_invoker`, `@security_barrier` and
 `@check_option(local | cascaded)`. Role options: `@login`, `@create_db`, `@create_role`
 and `@no_inherit`.
+
+Views need a query in `as (...)`. Declare foreign keys on the underlying tables.
+Enum labels must be unique. An empty enum such as `enum status {}` can receive
+labels in a later migration.
+
+When an enum shares a built-in type's name, the plain name refers to the enum.
+For example, with `enum integer { one, two }`, use `value integer` for the enum
+and `` count `integer` `` for a PostgreSQL integer.
 
 ## From a database
 

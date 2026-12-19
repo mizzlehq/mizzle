@@ -101,7 +101,8 @@ class Config:
                 and value not in tables
             ):
                 tables.append(value)
-        if not tables:
+        # A pulled schema can consist entirely of standalone enum types (S31).
+        if not tables and not any(isinstance(obj, ColumnBase) for obj in self.load_objects()):
             raise MigrationError(f"no Table classes found in {self.schema}")
         return tables
 

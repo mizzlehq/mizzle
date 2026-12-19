@@ -72,7 +72,7 @@ from mizzle.core.snapshot import (
 from mizzle.core.sql.nodes import ExprBase, Node
 from mizzle.core.sql.raw import sql
 from mizzle.dialects.postgres import PostgresDialect
-from mizzle.dialects.postgres.ddl import normalize_type, type_ident
+from mizzle.dialects.postgres.ddl import BUILTIN_TYPES, enum_type, normalize_type
 from mizzle.kit.codegen import _identifier, render_schema_module  # pyright: ignore[reportPrivateUsage]
 from mizzle.kit.snapshot import _truncate, build_snapshot  # pyright: ignore[reportPrivateUsage]
 
@@ -308,20 +308,25 @@ class _Parser:
     def enum_values(self, name: str, line: int) -> list[str]:
         self.expect("{")
         values: list[str] = []
+        seen: set[str] = set()
         while True:
             tok = self.next()
             if tok.kind == "eof":
                 raise self.error(line, f"enum {name!r} has no closing '}}'")
             if tok.text == "}":
-                if not values:
-                    raise self.error(tok.line, "an enum needs at least one value")
-                return values
+                return values  # PostgreSQL permits an enum with no labels (S31).
             if tok.kind == "name":
-                values.append(tok.text)
+                value = tok.text
             elif tok.kind in ("str", "quoted") and tok.text[0] in '"`':
-                values.append(_unquote(tok.text))
-            elif tok.kind != "nl" and tok.text != ",":
+                value = _unquote(tok.text)
+            elif tok.kind == "nl" or (tok.text == "," and values):
+                continue
+            else:
                 raise self.error(tok.line, f"unexpected {tok.text!r} in an enum")
+            if value in seen:
+                raise self.error(tok.line, f"enum {name!r} repeats label {value!r}")
+            seen.add(value)
+            values.append(value)
 
     def table(self, kind: Literal["table", "view"], line: int) -> _Table:
         schema, name = self.qname(f"a {kind} name")
@@ -344,7 +349,10 @@ class _Parser:
             self.expect("as")
             self.skip_lines()
             self.expect("(")
+            self.skip_lines()
             table.query = self.raw()
+            if not table.query:
+                raise self.error(line, f"view {name!r} needs a query in as (...)")
         return table
 
     def directive(self) -> _Directive:
@@ -403,7 +411,19 @@ class _Parser:
         tok = self.next()
         if tok.kind != "num" or "." in tok.text:
             raise self.error(tok.line, f"expected a whole number, found {tok.text!r}")
-        return int(tok.text)
+        return _integer(tok.text, self.path, tok.line)
+
+
+def _integer(text: str, path: str, line: int) -> int:
+    """Read a signed PostgreSQL integer without converting unbounded input (S35)."""
+    digits = text.removeprefix("-").lstrip("0") or "0"
+    if len(digits) <= 19:
+        value = int(digits)
+        if text.startswith("-"):
+            value = -value
+        if -(2**63) <= value < 2**63:
+            return value
+    raise SchemaError(f"{path}:{line}: integer outside the signed 64-bit range")
 
 
 def _items(raw: str | None, path: str, line: int) -> list[tuple[str, str | None]]:
@@ -533,6 +553,8 @@ class _Builder:
             name = None if attr_of[c.name] == c.name else c.name
             if spec.kind == "view":  # @typo on a view column was ignored (S13)
                 self.check_attrs(c.attrs, set(), c.line, f"view column {c.name!r}")
+                if c.ref is not None:
+                    raise self.error(c.line, f"view column {c.name!r} takes no -> reference")
             body[attr_of[c.name]] = (
                 self.column(c, name) if spec.kind == "table" else self.typed(c, name)
             )
@@ -588,7 +610,7 @@ class _Builder:
         for k, v in _items(raw, self.path, line):
             if v is None:
                 raise self.error(line, f"@storage({k}) needs a value: {k}: ...")
-            options[k] = _value(v)
+            options[k] = _value(v, self.path, line)
         return options
 
     def directive(self, key: str, spec: _Table, d: _Directive) -> _Maker:
@@ -697,17 +719,23 @@ class _Builder:
         return found
 
     def identity(self, col: Column[object], raw: str | None, line: int) -> Column[object]:
-        kind = "always"
+        kind: str | None = None
         options: dict[str, int | bool] = {}
         for k, v in _items(raw, self.path, line):
+            if k in options:
+                raise self.error(line, f"@identity option {k!r} is given twice")
             if k in ("always", "by_default") and v is None:
+                if kind is not None:
+                    raise self.error(line, "@identity takes one mode: always or by_default")
                 kind = k
             elif k == "cycle" and v is None:
                 options["cycle"] = True
             elif k in ("start", "increment", "min_value", "max_value", "cache") and v:
                 if not re.fullmatch(r"-?\d+", v):
                     raise self.error(line, f"@identity({k}: {v}): a whole number")
-                options[k] = int(v)
+                options[k] = _integer(v, self.path, line)
+                if k == "increment" and options[k] == 0:
+                    raise self.error(line, "@identity increment cannot be zero")
             else:
                 raise self.error(
                     line,
@@ -716,9 +744,9 @@ class _Builder:
                 )
         make = cast(
             Callable[..., Column[object]],
-            col.generated_always_as_identity
-            if kind == "always"
-            else col.generated_by_default_as_identity,
+            col.generated_by_default_as_identity
+            if kind == "by_default"
+            else col.generated_always_as_identity,
         )
         return make(**options)
 
@@ -728,8 +756,15 @@ class _Builder:
             col = cast(Column[object], pg.array(col, name))
         return col
 
+    def is_enum(self, c: _Column) -> bool:
+        # Pull quotes the SQL type when an enum has the same name as a built-in (S30).
+        # Names like `My Role` still need their backticks to denote the enum itself.
+        return c.type in self.enums and not (
+            c.quoted_type and (c.type in BUILTIN_TYPES or _builtin(c.type, [], None) is not None)
+        )
+
     def base_type(self, c: _Column, name: str | None) -> Column[object]:
-        if c.type in self.enums:
+        if self.is_enum(c):
             if c.args:
                 raise self.error(c.line, f"enum {c.type!r} takes no size")
             cls, schema, type_name = self.enums[c.type]
@@ -745,7 +780,7 @@ class _Builder:
         return col
 
     def default(self, c: _Column, raw: str) -> ExprBase | enum.StrEnum:
-        if c.type in self.enums and not c.array and re.fullmatch(r"\w+", raw):
+        if self.is_enum(c) and not c.array and re.fullmatch(r"\w+", raw):
             cls = self.enums[c.type][0]
             if raw not in [str(m) for m in cls]:
                 raise self.error(c.line, f"{raw!r} is not a value of enum {c.type!r}")
@@ -809,9 +844,9 @@ def _builtin(type_name: str, args: list[int], name: str | None) -> Column[object
     return make(*args, name=name)
 
 
-def _value(text: str) -> str | int | bool:
+def _value(text: str, path: str, line: int) -> str | int | bool:
     if re.fullmatch(r"-?\d+", text):
-        return int(text)
+        return _integer(text, path, line)
     if text in ("true", "false"):
         return text == "true"
     return _unquote(text) if text[:1] in '"`' and len(text) > 1 else text
@@ -1024,9 +1059,7 @@ class _Writer:
     def enum(self, e: EnumSnap) -> None:
         if not self.ok(e["schema"], e["name"], *e["values"]):
             return
-        printed = type_ident(e["name"])
-        if e["schema"] != "public":
-            printed = f"{type_ident(e['schema'])}.{printed}"
+        printed = enum_type(e["schema"], e["name"])
         name = _key_text(e["schema"], e["name"])
         self.enum_types[printed] = name
         values = ", ".join(v if _PLAIN.fullmatch(v) else _text(v) for v in e["values"])
@@ -1045,7 +1078,7 @@ class _Writer:
                 base = m.expand(short)
                 break
         if (m := re.fullmatch(r"(\w+)(?:\((\d+(?:,\s*\d+)*)\))?", base)) and (
-            base not in self.enum_names()
+            m.group(1) not in self.enum_names()
         ):
             args = [int(a) for a in m.group(2).split(",")] if m.group(2) else []
             built = _builtin(m.group(1), args, None)
@@ -1266,13 +1299,8 @@ class _Writer:
         lines = [" ".join(head) + " {", *_aligned(rows)]
         lines += [self.index(v["name"], where, i) for i in v.get("indexes", {}).values()]
         query = self.sql(v["definition"].strip(), f"{where}: view query")
-        self.out += [
-            *lines,
-            "} as (",
-            *(f"  {q}" if q else "" for q in query.splitlines()),
-            ")",
-            "",
-        ]
+        # Only indent the first line. Continuation whitespace belongs to the SQL (S29).
+        self.out += [*lines, "} as (", f"  {query}", ")", ""]
 
 
 def _key_text(schema: str, name: str) -> str:

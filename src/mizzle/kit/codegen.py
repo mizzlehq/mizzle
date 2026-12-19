@@ -25,7 +25,7 @@ from mizzle.core.snapshot import (
     TableSnap,
     sequence_defaults,
 )
-from mizzle.dialects.postgres.ddl import type_ident  # keywords quoted (K4-8)
+from mizzle.dialects.postgres.ddl import enum_type
 
 # Names a class body calls (text(), sql(...), one(...)): an attribute of the same name would
 # shadow them for the rest of the class, so such columns get a trailing "_" (and name=).
@@ -339,11 +339,8 @@ class _SchemaWriter:
         cls = self.enum_classes.get(column["type"])
         match = re.fullmatch(r"'((?:[^']|'')*)'(?:::(.+))?", default)
         # A label alone or cast right to this enum; 'abc'::varchar(1)::status is 'a' (S23).
-        direct = match is not None and (
-            match.group(2) is None
-            or match.group(2).replace('"', "") == column["type"].replace('"', "")
-        )
-        if cls is not None and match is not None and direct:
+        # A cast to integer differs from one to the enum "integer" (S32).
+        if cls is not None and match is not None and match.group(2) in (None, column["type"]):
             value = match.group(1).replace("''", "'")
             if value in self.enum_values[column["type"]]:
                 return f"{cls}.{self.enum_members[column['type']][value]}"
@@ -530,15 +527,13 @@ class _SchemaWriter:
                 cls = _class_name(f"{enum['schema']}_{enum['name']}")
             cls = _unique(cls, self.taken)
             self.taken.add(cls)
-            sql_type = type_ident(enum["name"])  # as format_type() prints it
-            if enum["schema"] != "public":
-                sql_type = f"{type_ident(enum['schema'])}.{sql_type}"
+            sql_type = enum_type(enum["schema"], enum["name"])
             self.enum_classes[sql_type] = cls
             self.enum_values[sql_type] = list(enum["values"])
             self.enum_names[sql_type] = (enum["schema"], enum["name"])
             names = self.enum_members[sql_type] = _idents(enum["values"], set(), _member)
             members = [f"    {names[v]} = {v!r}" for v in enum["values"]]
-            enums_code.append(f"class {cls}(enum.StrEnum):\n" + "\n".join(members))
+            enums_code.append(f"class {cls}(enum.StrEnum):\n" + "\n".join(members or ["    pass"]))
 
         for k, table in self.snapshot["tables"].items():
             name = _class_name(table["name"])

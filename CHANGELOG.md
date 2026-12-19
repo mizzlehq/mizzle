@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Pulling a schema into `.mizzle` now preserves multiline view definitions,
+  empty enums, numeric enum labels and built-in types that share an enum's name.
+- Schema validation now reports duplicate enum labels, invalid identity options,
+  empty view queries and references on view columns. Long numeric options with
+  leading zeros parse normally. Out-of-range values produce a schema error.
 - Schema generation now handles long zero-padded integers and keeps text with
   non-ASCII digits quoted. PostgreSQL defaults preserve the element widths of
   multidimensional `char` and `bit` casts, timestamp rounding and finite dates

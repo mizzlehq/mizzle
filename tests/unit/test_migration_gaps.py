@@ -522,3 +522,12 @@ def test_schema_objects_in_a_list_or_tuple_are_collected(
     monkeypatch.delitem(sys.modules, module, raising=False)
     config = Config(root=tmp_path, schema=[module], out=tmp_path / "migrations")
     assert config.load_objects() == [role("d4_a"), role("d4_b"), role("d4_c")]
+
+
+def test_zero_identity_increment_is_not_the_default() -> None:
+    @final
+    class T(Table, name="t"):
+        id = integer().generated_by_default_as_identity(increment=0)
+
+    with pytest.raises(SchemaError, match="increment"):
+        build_snapshot([T], dialect)

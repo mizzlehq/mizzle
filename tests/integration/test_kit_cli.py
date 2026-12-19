@@ -1976,3 +1976,32 @@ async def test_pull_keeps_a_domain_named_like_a_short_type(
     columns = to_snapshot((follower / "app.mizzle").read_text())["tables"]["public.demo"]
     types = {k: v["type"] for k, v in columns["columns"].items()}
     assert types == {"a": "double", "b": "double precision", "c": "public.float4", "d": "real"}
+
+
+@pytest.mark.parametrize(
+    "definition",
+    [
+        "CREATE TABLE t (id int, v text); CREATE VIEW v AS SELECT id, v FROM t",
+        "CREATE TABLE t (id int, v text); CREATE MATERIALIZED VIEW v AS SELECT id, v FROM t;"
+        " CREATE UNIQUE INDEX ix ON v(id)",
+        """CREATE TYPE "integer" AS ENUM ('one', 'two');
+           CREATE TABLE t (a "integer", b integer DEFAULT 7, c integer[])""",
+        "CREATE TYPE status AS ENUM (); CREATE TABLE t (a status)",
+        "CREATE TYPE status AS ENUM ()",
+        """CREATE TYPE "integer" AS ENUM ('123', 'abc');
+           CREATE TABLE t (a "integer" DEFAULT '123')""",
+    ],
+    ids=["view", "materialized", "enum-and-builtin", "empty-enum", "enum-only", "numeric-label"],
+)
+async def test_mizzle_pull_regenerates_and_replays_without_changes(
+    project: Path, kit_url: str, definition: str
+) -> None:
+    # S29-S32: pulling and compiling a database should leave only the baseline.
+    await execute(kit_url, definition)
+    assert await cli("pull", "--out", "app.mizzle") == 0
+    assert await cli("schema", "app.mizzle", "--out", str(schema_file(project))) == 0
+    assert await cli("generate") == 0
+    assert len(list(project.glob("migrations/*/migration.sql"))) == 1
+    await execute(kit_url, "DROP SCHEMA public CASCADE; CREATE SCHEMA public")
+    assert await cli("migrate") == 0
+    assert await cli("doctor") == 0

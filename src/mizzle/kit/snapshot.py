@@ -313,7 +313,9 @@ def _policy(policy: Policy, dialect: Dialect, casing: Casing | None) -> PolicySn
 
 
 def _identity(identity: Identity, sql_type: str) -> IdentitySnap:
-    increment = identity.increment or 1
+    increment = 1 if identity.increment is None else identity.increment
+    if increment == 0:
+        raise SchemaError("identity increment cannot be zero")
     low, high = sequence_defaults(sql_type, increment)
     snap = IdentitySnap(always=identity.always, start=0, increment=increment)
     if identity.min_value is not None and identity.min_value != low:
