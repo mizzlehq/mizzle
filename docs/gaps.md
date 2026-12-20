@@ -137,6 +137,14 @@ Inside a savepoint (`tx.transaction()`), only the task that opened it may run st
 `asyncio.gather` of statements inside a savepoint raises `QueryError`. Run them one after
 another, or gather on the transaction itself, outside the savepoint.
 
+## A stream paused past a server timeout
+
+`stream()` holds a transaction open while you read. If your loop pauses longer than the
+server's `idle_in_transaction_session_timeout`, PostgreSQL closes the connection without
+saying why, so mizzle cannot tell it from a server restart: you get `ConnectionError` and
+the pool's idle connections are replaced. Keep stream loops busy, or read the rows with a
+plain select. A `transaction_timeout` on a single query is a `QueryTimeout`.
+
 ## Studio
 
 - `like` filters compare the text form, so on a `citext` column they are case-sensitive.
