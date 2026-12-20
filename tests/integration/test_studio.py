@@ -2279,3 +2279,100 @@ async def test_console_shows_postgres_text_for_returning_and_fetch(
     finally:
         async with driver.acquire() as conn:
             await conn.execute("DROP TABLE public.console_ret", [])
+
+
+def test_console_runs_a_failing_returning_statement_once(client: TestClient) -> None:
+    # G13: when the text wrapper of INSERT ... RETURNING failed, the error was dropped and
+    # the statement ran again: nextval() ran twice and the second insert committed.
+    _sql(
+        client,
+        "drop table if exists st_once; drop sequence if exists st_once_seq; "
+        "create table st_once (id int primary key); insert into st_once values (1); "
+        "create sequence st_once_seq",
+    )
+    try:
+        sql = "insert into st_once values (nextval('st_once_seq')) returning id"
+        response = client.post("/api/sql", json={"sql": sql}, headers=AUTH)
+        assert response.status_code == 400, response.text
+        assert "duplicate key" in response.json()["error"]
+        assert _query(client, "select nextval('st_once_seq')") == [[2]]
+        # Without RETURNING the wrapper is refused before it runs: the insert runs once.
+        sql = "insert into st_once values (nextval('st_once_seq') + 100)"
+        assert _query(client, sql) == []
+        assert _query(client, "select nextval('st_once_seq'), count(*) from st_once") == [[4, 2]]
+    finally:
+        _sql(client, "drop table st_once; drop sequence st_once_seq")
+
+
+def test_console_shows_postgres_text_for_merge_and_data_modifying_with(
+    client: TestClient,
+) -> None:
+    # G14: a data-modifying WITH and MERGE ... RETURNING were decoded by the driver.
+    _sql(
+        client,
+        "drop table if exists st_ev; "
+        "create table st_ev (d date, iv interval, j jsonb, ts timestamp)",
+    )
+    values = """('infinity', '1 mon 2 days', '{"a": 1.0}', '-infinity')"""
+    shown = [["infinity", "1 mon 2 days", '{"a": 1.0}', "-infinity"]]
+    try:
+        sql = f"with x as (insert into st_ev values {values} returning *) select * from x"
+        assert _query(client, sql) == shown
+        sql = (
+            "with x as (select 1) -- note\n"
+            f"insert into st_ev values {values} returning d, iv, j, ts"
+        )
+        assert _query(client, sql) == shown
+        # Without RETURNING the wrapper is refused before it runs: the statement runs once.
+        sql = f"with x as (select 1) insert into st_ev values {values}"
+        assert _query(client, sql) == []
+        merge = (
+            "merge into st_ev using (select 1) s on false "
+            f"when not matched then insert values {values}"
+        )
+        assert _query(client, merge) == []
+        assert _query(client, "select count(*) from st_ev") == [[4]]
+        if int(_query(client, "show server_version_num")[0][0]) >= 170000:
+            assert _query(client, f"{merge} returning d, iv, j, ts") == shown
+            assert _query(client, "select count(*) from st_ev") == [[5]]
+    finally:
+        _sql(client, "drop table st_ev")
+
+
+def test_console_keeps_the_text_of_numbers_json_changes(client: TestClient) -> None:
+    # G15: -0 and a json number with spaces were shown as the JSON integer.
+    sql = "select '-0'::float8 as f8, '-0'::real as f4, ' 5 '::json as j, 5 as i, true as b"
+    assert _query(client, sql) == [["-0", "-0", " 5 ", 5, True]]
+
+
+def test_ddl_add_column_adds_the_primary_key(client: TestClient) -> None:
+    # G16: "Add column" with Primary key ticked added a bare column.
+    _sql(client, "drop table if exists st_nopk; create table st_nopk (note text)")
+    try:
+        add = {
+            "operation": "add_column",
+            "schema": "public",
+            "table": "st_nopk",
+            "name": "id",
+            "column": {"name": "id", "type": "integer", "primary_key": True},
+        }
+        preview = client.post(DDL_PREVIEW, json=add, headers=AUTH).json()["statements"]
+        assert [s["description"] for s in preview] == [
+            "add column st_nopk.id",
+            "add primary key on st_nopk",
+        ]
+        applied = client.post(DDL_APPLY, json=add, headers=AUTH)
+        assert applied.status_code == 200, applied.text
+        table = next(
+            t
+            for t in client.get("/api/tables", headers=AUTH).json()["tables"]
+            if t["name"] == "st_nopk"
+        )
+        assert table["primary_key"]["columns"] == ["id"]
+        # A second primary key is refused before any SQL runs.
+        add |= {"name": "id2", "column": {"name": "id2", "type": "integer", "primary_key": True}}
+        refused = client.post(DDL_PREVIEW, json=add, headers=AUTH)
+        assert refused.status_code == 400
+        assert "already has a primary key" in refused.json()["error"]
+    finally:
+        _sql(client, "drop table st_nopk")

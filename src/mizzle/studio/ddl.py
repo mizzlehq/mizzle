@@ -18,6 +18,7 @@ from mizzle.core.errors import SchemaError
 from mizzle.core.snapshot import ColumnSnap, PrimaryKeySnap, TableSnap
 from mizzle.core.steps import (
     AddColumn,
+    AddPrimaryKey,
     AlterColumnDefault,
     AlterColumnNullability,
     AlterColumnType,
@@ -207,7 +208,7 @@ def build_steps(
             table = _ident(data, "table")
             if current is None:
                 raise SchemaError(f"table {schema}.{table} does not exist")
-            return _change_column(operation, data, schema, table, current)
+            return _change_column(operation, data, schema, table, current, dialect)
 
 
 def _change_column(
@@ -216,6 +217,7 @@ def _change_column(
     schema: str,
     table: str,
     current: TableSnap,
+    dialect: Dialect,
 ) -> list[Step]:
     name = _ident(data, "name")
     before = current["columns"].get(name)
@@ -223,10 +225,17 @@ def _change_column(
         case "add_column":
             if before is not None:
                 raise SchemaError(f"column {table}.{name} already exists")
-            column = _column(_mapping(data.get("column"), "column"))
+            raw = _mapping(data.get("column"), "column")
+            column = _column(raw)
             if column["name"] != name:
                 raise SchemaError("column.name must match name")
-            return [AddColumn(schema, table, column)]
+            if not raw.get("primary_key"):
+                return [AddColumn(schema, table, column)]
+            # The Primary key box was ignored here (G16).
+            if current["primary_key"] is not None:
+                raise SchemaError(f"table {table} already has a primary key")
+            pk = PrimaryKeySnap(name=dialect.truncate_name(f"{table}_pkey"), columns=[name])
+            return [AddColumn(schema, table, column), AddPrimaryKey(schema, table, pk)]
         case "drop_column":
             if before is None:
                 raise SchemaError(f"column {table}.{name} does not exist")
