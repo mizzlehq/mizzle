@@ -1286,13 +1286,14 @@ async def test_a_transaction_timeout_is_a_query_timeout(
     class Slow(Table, name="f32_slow"):
         n = integer()
 
+    async with await Database.connect(pg_url, pool_size=1) as plain:
+        [version] = await plain.execute(sql("SHOW server_version_num"))
+    if int(str(version["server_version_num"])) < 170000:  # before: the setting is unknown
+        pytest.skip("transaction_timeout needs PostgreSQL 17")
     settings = {"transaction_timeout": "300"}
     async with await Database.connect(
         pg_url, schema=[Slow], pool_size=2, server_settings=settings
     ) as db:
-        [version] = await db.execute(sql("SHOW server_version_num"))
-        if int(str(version["server_version_num"])) < 170000:
-            pytest.skip("transaction_timeout needs PostgreSQL 17")
         await db.execute(sql("CREATE OR REPLACE VIEW f32_slow AS SELECT 1 AS n FROM pg_sleep(0.6)"))
         try:
             expired: list[None] = []
