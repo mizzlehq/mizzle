@@ -48,7 +48,7 @@ def _spans(sql: str) -> Iterator[tuple[str, int]]:
             depth -= 1
             if not depth:
                 yield sql[start : match.end()], match.end()
-        elif not depth and not word.startswith(("--", "/*")):
+        elif not depth and word != "\ufeff" and not word.startswith(("--", "/*")):
             yield word, match.end()
 
 
@@ -61,6 +61,13 @@ def unquote(name: str) -> str:
     if name.startswith(('"', "'", "`", "[")):
         return name[1:-1].replace(name[-1] * 2, name[-1])
     return name
+
+
+TRANSACTION_COMMANDS = frozenset({"BEGIN", "END", "COMMIT", "ROLLBACK", "SAVEPOINT", "RELEASE"})
+
+
+def statement_command(sql: str) -> str:
+    return next((w.upper() for w in tokens(sql) if w != ";"), "")
 
 
 def _default(text: str | None) -> str | None:
@@ -101,7 +108,9 @@ def _constraints(table: TableSnap, sql: str) -> None:
     for part in _parts(sql):
         upper = [t.upper() for t in part]
         field = unquote(part[0])
-        column = table["columns"].get(field)
+        # A quoted column named "UNIQUE" can coexist with UNIQUE(a, b).
+        table_constraint = upper[0] in {"CONSTRAINT", "PRIMARY", "CHECK", "UNIQUE", "FOREIGN"}
+        column = None if table_constraint else table["columns"].get(field)
         if any(upper[i : i + 2] == ["ON", "CONFLICT"] for i in range(len(part))):
             table["sqlite_unsupported"] = "ON CONFLICT"
         name = ""
@@ -116,6 +125,8 @@ def _constraints(table: TableSnap, sql: str) -> None:
                     table["sqlite_unsupported"] = "PRIMARY KEY DESC"
                 if i + 2 < len(part) and part[i + 2].startswith("("):
                     modifiers = {t.upper() for t in tokens(part[i + 2][1:-1])}
+                    if "AUTOINCREMENT" in modifiers:
+                        table["columns"][pk["columns"][0]]["type"] = "INTEGER AUTOINCREMENT"
                     if modifiers & {"COLLATE", "DESC"}:
                         table["sqlite_unsupported"] = (
                             "a primary key with sort or collation modifiers"
@@ -145,9 +156,14 @@ def _constraints(table: TableSnap, sql: str) -> None:
                 if not fk:
                     raise SchemaError("cannot identify SQLite foreign key")
                 fk["name"] = name or fk["name"]
-                if "DEFERRABLE" in upper and upper[upper.index("DEFERRABLE") - 1] != "NOT":
+                # One column may have multiple REFERENCES clauses.
+                end = next(
+                    (j for j in range(i + 1, len(part)) if upper[j] == "REFERENCES"), len(part)
+                )
+                clause = upper[i:end]
+                if "DEFERRABLE" in clause and clause[clause.index("DEFERRABLE") - 1] != "NOT":
                     fk["deferrable"] = True
-                    if "DEFERRED" in upper:
+                    if "DEFERRED" in clause:
                         fk["initially_deferred"] = True
                 if fk["name"] in table["foreign_keys"]:
                     table["sqlite_unsupported"] = "duplicate foreign key names"
@@ -156,7 +172,7 @@ def _constraints(table: TableSnap, sql: str) -> None:
                 column["generated"]["expression"] = part[i + 1][1:-1].strip()
             elif token == "COLLATE" and column:
                 column["collation"] = unquote(part[i + 1])
-            else:
+            elif token not in {"NOT", "NULL", "DEFAULT"}:
                 continue
             name = ""
 

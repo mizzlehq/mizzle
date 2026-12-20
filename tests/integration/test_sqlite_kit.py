@@ -7,6 +7,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 from mizzle import Database, Table, sql
 from mizzle.kit import migrate
 from mizzle.kit.journal import MigrationsDir
@@ -160,11 +162,18 @@ class Child(Table,name="child"):
         assert conn.execute("SELECT * FROM parent").fetchall() == [(5, 3, "Hi")]
 
 
-def test_pull_baseline_auto_increment(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "definition",
+    [
+        "id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL",
+        "id INTEGER, title TEXT NOT NULL, PRIMARY KEY(id AUTOINCREMENT)",
+    ],
+)
+def test_pull_baseline_auto_increment(tmp_path: Path, definition: str) -> None:
     cli(tmp_path, "init", "--dialect", "sqlite")
     with sqlite3.connect(tmp_path / "data.db") as conn:
-        conn.executescript("""
-          CREATE TABLE items(id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL);
+        conn.executescript(f"""
+          CREATE TABLE items({definition});
           CREATE UNIQUE INDEX title_u ON items(title) WHERE title IS NOT NULL;
           INSERT INTO items VALUES(1,'original'),(33,'removed');
           DELETE FROM items WHERE id=33;
@@ -504,3 +513,47 @@ def test_sqlite_pull_legacy_default_literals(tmp_path: Path) -> None:
             "display name",
             1,
         )
+
+
+def test_sqlite_custom_migration_with_bom_cannot_commit_early(tmp_path: Path) -> None:
+    cli(tmp_path, "init", "--dialect", "sqlite")
+    cli(tmp_path, "generate")
+    cli(tmp_path, "generate", "--custom", "--name", "early")
+    script = next((tmp_path / "migrations").glob("*early/migration.sql"))
+    script.write_text("\ufeffCOMMIT;\nINSERT INTO missing_table VALUES(1);")
+    assert "COMMIT" in cli(tmp_path, "migrate", fails=True)
+    with sqlite3.connect(tmp_path / "data.db") as db:
+        assert db.execute("SELECT name FROM sqlite_schema WHERE type='table'").fetchall() == []
+
+
+async def test_sqlite_constraint_is_distinct_from_quoted_column_name() -> None:
+    async with await Database.connect("sqlite:///:memory:") as db:
+        await db.execute(sql('CREATE TABLE t("UNIQUE" TEXT, a TEXT, b TEXT, UNIQUE(a, b))'))
+        async with db.driver.acquire() as conn:
+            live = await db.dialect.introspect(conn, ["main"])
+        [unique] = live["tables"]["main.t"]["uniques"].values()
+        assert unique["columns"] == ["a", "b"]
+
+
+async def test_sqlite_constraint_name_applies_only_to_next_constraint() -> None:
+    async with await Database.connect("sqlite:///:memory:") as db:
+        await db.execute(sql("CREATE TABLE t(a TEXT CONSTRAINT required NOT NULL UNIQUE)"))
+        async with db.driver.acquire() as conn:
+            live = await db.dialect.introspect(conn, ["main"])
+        assert list(live["tables"]["main.t"]["uniques"]) == ["t_a_key"]
+
+
+async def test_sqlite_deferral_is_per_foreign_key() -> None:
+    async with await Database.connect("sqlite:///:memory:") as db:
+        await db.execute(sql("CREATE TABLE parent(id INTEGER PRIMARY KEY)"))
+        await db.execute(
+            sql(
+                "CREATE TABLE child(pid INTEGER CONSTRAINT fk1 REFERENCES parent(id) "
+                "DEFERRABLE INITIALLY DEFERRED CONSTRAINT fk2 REFERENCES parent(id))"
+            )
+        )
+        async with db.driver.acquire() as conn:
+            live = await db.dialect.introspect(conn, ["main"])
+        keys = live["tables"]["main.child"]["foreign_keys"]
+        assert keys["fk1"].get("initially_deferred")
+        assert not keys["fk2"].get("deferrable")

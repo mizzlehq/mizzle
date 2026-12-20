@@ -325,15 +325,10 @@ def _check_schema(schema: str) -> None:
 
 
 def forbidden_command(sql: str) -> str | None:
-    from mizzle.dialects.sqlite.introspect import tokens
+    from mizzle.dialects.sqlite.introspect import TRANSACTION_COMMANDS, statement_command
 
-    first = next(tokens(sql), "").upper()
-    return (
-        first
-        if first
-        in ("BEGIN", "END", "COMMIT", "ROLLBACK", "SAVEPOINT", "RELEASE", "ATTACH", "DETACH")
-        else None
-    )
+    first = statement_command(sql)
+    return first if first in TRANSACTION_COMMANDS or first in ("ATTACH", "DETACH") else None
 
 
 def _table_operation(words: list[str]) -> tuple[str, list[str]] | None:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Sequence
 from dataclasses import replace
 from typing import TYPE_CHECKING, cast, final, override
@@ -22,6 +23,7 @@ from mizzle.core.sql.nodes import (
     InList,
     Nullable,
     Over,
+    Param,
     Placeholder,
     PostfixOp,
     Raw,
@@ -37,9 +39,25 @@ if TYPE_CHECKING:
     from mizzle.core.sql.nodes import Node
 
 
+def _check_json_keys(value: object) -> None:
+    # SQLite compares object labels only up to the first NUL, so even a
+    # lookup of "a" can read "a\0b" instead. NULs in values are harmless.
+    if isinstance(value, dict):
+        for key, child in cast(dict[object, object], value).items():
+            if isinstance(key, str) and "\x00" in key:
+                raise QueryError("SQLite JSON keys cannot contain NUL")
+            _check_json_keys(child)
+    elif isinstance(value, list | tuple):
+        for item in cast(Sequence[object], value):
+            _check_json_keys(item)
+
+
 def encode_json(value: object) -> str:
     try:
-        return json.dumps(value, allow_nan=False)
+        encoded = json.dumps(value, allow_nan=False)
+        if r"\u0000" in encoded:
+            _check_json_keys(value)
+        return encoded
     except (ValueError, TypeError, RecursionError):
         raise QueryError("value cannot be stored as SQLite JSON") from None
 
@@ -88,13 +106,64 @@ class SQLiteCompiler(Compiler):
                 return f"{text} AS {self.quote(source.name)}"
         return text
 
+    def _json_key(self, key: str) -> str:
+        # Bind a complete quoted path: -> treats '$...' and '[...]' as
+        # path syntax. Older SQLite versions need a Unicode escape for ".
+        if "\x00" in key:
+            raise QueryError("SQLite JSON keys cannot contain NUL")
+        quoted = encode_json(key).replace(r"\\", r"\u005c").replace(r"\"", r"\u0022")
+        return self.bind("$." + quoted)
+
+    def _json_index(self, index: int) -> str:
+        # SQLite wraps large path indexes modulo 2**32. Such an index cannot
+        # exist in an SQLite document, so it must return SQL NULL.
+        if not -(2**31) <= index < 2**31:
+            return "NULL"
+        return self.bind(f"$[#{index}]" if index < 0 else f"$[{index}]")
+
+    def _json_path(self, source: str, path: Sequence[object]) -> str:
+        for key in path:
+            if not isinstance(key, str):
+                raise QueryError("SQLite JSON paths require string keys")
+            field = self._json_key(key)
+            if re.fullmatch(r"[+-]?[0-9]+", key):
+                # A numeric path segment may refer to either an object key or
+                # an array element. Name the previous value to avoid duplicating
+                # the whole expression at every level of a nested path.
+                digits = key.lstrip("+-0")
+                index = (
+                    int(("-" if key.startswith("-") else "") + (digits or "0"))
+                    if len(digits) <= 10
+                    else 2**31
+                )
+                offset = self._json_index(index)
+                source = (
+                    f"(SELECT v -> CASE json_type(v) WHEN 'array' THEN {offset} "
+                    f"ELSE {field} END FROM (SELECT {source} AS v))"
+                )
+            else:
+                source = f"({source} -> {field})"
+        return source
+
     @override
     def visit_PostfixOp(self, node: PostfixOp[object]) -> str:
-        if node.op != "->>":
+        if node.op not in ("->", "->>", "#>", "#>>"):
             return super().visit_PostfixOp(node)
-        # SQLite's ->> returns native numbers, including 0 and 1 for booleans.
+        if not isinstance(node.right, Cast) or not isinstance(node.right.expr, Param):
+            raise QueryError("SQLite JSON lookups require a literal key or path")
+        key = node.right.expr.value
+        source = self.operand_of(node.item)
+        if node.op.startswith("#"):
+            raw = self._json_path(source, cast(Sequence[object], key))
+        elif isinstance(key, str):
+            raw = f"{source} -> {self._json_key(key)}"
+        elif isinstance(key, int) and not isinstance(key, bool):
+            raw = f"{source} -> {self._json_index(key)}"
+        else:
+            raise QueryError("SQLite JSON keys must be strings or integer indexes")
+        if not node.op.endswith(">>"):
+            return raw
         # Keep JSON's spelling for non-strings, and unquote only strings.
-        raw = super().visit_PostfixOp(replace(node, op="->"))
         return (
             f"""CASE WHEN substr({raw}, 1, 1) = '"' """
             f"THEN json_extract({raw}, '$') ELSE nullif({raw}, 'null') END"

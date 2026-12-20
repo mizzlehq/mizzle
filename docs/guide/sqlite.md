@@ -58,6 +58,15 @@ timezone-aware datetimes and returns them in UTC. `now()` and `.on_update_now()`
 use SQLite's `CURRENT_TIMESTAMP`, which has second precision and is evaluated
 for each statement. `current_date()` returns a Python date in UTC.
 
+Use `get_field(document, "$.name")` to read a literal key named `$.name`. To read
+nested values, use `get_path(document, ["people", "0", "name"])`. On an array,
+`"0"` selects the first item and `"-1"` selects the last. On an object, each
+segment selects the key with that exact name. The `get_field_text()` and
+`get_path_text()` variants return text or `None`. SQLite compares
+keys only up to the first NUL character. Mizzle rejects NULs in object keys on
+typed writes and lookups. Check existing documents imported through raw SQL
+for such keys before using these helpers.
+
 SQLite assigns a row ID when an `integer().primary_key()` column is omitted on insert.
 Use `serial().primary_key()` when deleted IDs must never be reused. This enables
 SQLite's `AUTOINCREMENT` policy. A named table-level primary key on one integer
@@ -171,7 +180,9 @@ and structure editor use the configured SQLite database.
 Each `Database` serializes work on one connection in a dedicated thread. Pool sizes
 and idle expiry have no effect. A transaction or stream holds the connection until it
 ends. Inside `async with db.transaction() as tx`, use `tx` for every query. Nested
-transactions use savepoints. The supported isolation level is `serializable`.
+transactions use savepoints. Mizzle rejects raw transaction control statements
+and changes to `PRAGMA query_only` inside these blocks. Pass `readonly=True` to
+`db.transaction()` to prevent writes. The supported isolation level is `serializable`.
 
 `acquire_timeout` limits the wait for the connection. `connect_timeout` sets SQLite's
 lock wait. `query_timeout` limits individual statements. All three use seconds.

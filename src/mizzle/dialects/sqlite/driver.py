@@ -36,13 +36,30 @@ _ERRORS: dict[int, type[DatabaseError]] = {
 }
 
 
+def _pragma(sql: str) -> tuple[str, bool]:
+    """Return the pragma name and whether it has an argument."""
+    from mizzle.dialects.sqlite.introspect import tokens, unquote
+
+    words = [w for w in tokens(sql) if w != ";"]
+    key = 3 if len(words) > 2 and words[2] == "." else 1
+    return (unquote(words[key]).lower(), len(words) > key + 1) if len(words) > key else ("", False)
+
+
+def _check_managed_statement(sql: str) -> None:
+    from mizzle.dialects.sqlite.introspect import TRANSACTION_COMMANDS, statement_command
+
+    command = statement_command(sql)
+    if command in TRANSACTION_COMMANDS:
+        raise DatabaseError(f"cannot run {command} as raw SQL in a managed SQLite transaction")
+    if command == "PRAGMA" and _pragma(sql) == ("query_only", True):
+        raise DatabaseError("cannot change query_only in a managed SQLite transaction")
+
+
 def _busy_pragma(sql: str) -> bool:
     # A temporary deadline must neither mask a timeout read nor undo an explicit write.
-    if "busy_timeout" not in sql.lower():
-        return False
-    from mizzle.dialects.sqlite.introspect import tokens
+    from mizzle.dialects.sqlite.introspect import statement_command
 
-    return next(tokens(sql), "").upper() == "PRAGMA"
+    return statement_command(sql) == "PRAGMA" and _pragma(sql)[0] == "busy_timeout"
 
 
 def database_path(url: str) -> str:
@@ -73,7 +90,16 @@ class SQLiteConnection:
         self._timeout = timeout
         self._depth = 0
 
-    async def _run[T](self, sql: str, action: Callable[[], T], timeout: float | None = None) -> T:
+    async def _run[T](
+        self,
+        sql: str,
+        action: Callable[[], T],
+        timeout: float | None = None,
+        *,
+        internal: bool = False,
+    ) -> T:
+        if self._depth and not internal:
+            _check_managed_statement(sql)
         # Interrupt the running statement before giving this connection to another task.
         # The progress callback also handles cancellation before the worker starts.
         cancelled = threading.Event()
@@ -169,10 +195,19 @@ class SQLiteConnection:
 
         def write() -> int:
             with closing(self._db.execute(sql, params)) as cursor:
+                # PRAGMA count_changes adds a result row. sqlite3 updates rowcount
+                # only once it has stepped past that row, including on upserts.
+                count_result = cursor.description is not None and cursor.description[0][0] in (
+                    "rows inserted",
+                    "rows updated",
+                    "rows deleted",
+                )
+                if count_result:
+                    cursor.fetchone()
                 if cursor.rowcount >= 0:
                     return cursor.rowcount
                 # Python reports -1 for DML prefixed with a WITH clause.
-                if cursor.description is None and sql.startswith("WITH "):
+                if (cursor.description is None or count_result) and sql.startswith("WITH "):
                     with closing(self._db.execute("SELECT changes()")) as changes:
                         return cast(int, changes.fetchone()[0])
                 return 0
@@ -187,8 +222,18 @@ class SQLiteConnection:
         sql = numbered_parameters(sql)
 
         def batch() -> int:
-            with closing(self._db.executemany(sql, params)):
-                return len(params)
+            # sqlite3.executemany cannot reset a cursor with a pending change
+            # count. Suppress the extra rows just for this batch.
+            with closing(self._db.execute("PRAGMA count_changes")) as cursor:
+                counts = cast(Row | None, cursor.fetchone())
+            if counts and counts[0]:
+                self._db.execute("PRAGMA count_changes = OFF").close()
+            try:
+                with closing(self._db.executemany(sql, params)):
+                    return len(params)
+            finally:
+                if counts and counts[0]:
+                    self._db.execute("PRAGMA count_changes = ON").close()
 
         async with self.transaction():
             return await self._run(sql, batch, timeout)
@@ -213,6 +258,9 @@ class SQLiteConnection:
         finally:
             await self._run(sql, cur.close)
 
+    async def _control(self, statement: str) -> None:
+        await self._run(statement, lambda: self._db.execute(statement).close(), internal=True)
+
     @asynccontextmanager
     async def transaction(
         self, isolation: IsolationLevel | None = None, readonly: bool = False
@@ -224,25 +272,25 @@ class SQLiteConnection:
         enable_readonly = readonly and (await self.fetch("PRAGMA query_only", []))[0][0] == 0
         try:
             if enable_readonly:
-                await self.execute("PRAGMA query_only = ON", [])
-            await self.execute(f"SAVEPOINT {name}" if nested else "BEGIN", [])
+                await self._control("PRAGMA query_only = ON")
+            await self._control(f"SAVEPOINT {name}" if nested else "BEGIN")
             self._depth += 1
             try:
                 yield
-                await self.execute(f"RELEASE {name}" if nested else "COMMIT", [])
+                await self._control(f"RELEASE {name}" if nested else "COMMIT")
             except BaseException:
                 if self._db.in_transaction:
                     if nested:
-                        await self.execute(f"ROLLBACK TO {name}", [])
-                        await self.execute(f"RELEASE {name}", [])
+                        await self._control(f"ROLLBACK TO {name}")
+                        await self._control(f"RELEASE {name}")
                     else:
-                        await self.execute("ROLLBACK", [])
+                        await self._control("ROLLBACK")
                 raise
             finally:
                 self._depth -= 1
         finally:
             if enable_readonly:
-                await self.execute("PRAGMA query_only = OFF", [])
+                await self._control("PRAGMA query_only = OFF")
 
     @asynccontextmanager
     async def foreign_keys(self, enabled: bool) -> AsyncGenerator[None]:
