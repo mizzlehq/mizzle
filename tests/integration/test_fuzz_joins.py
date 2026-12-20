@@ -243,7 +243,7 @@ def leaves(draw: st.DrawFn, aliases: tuple[str, ...]) -> Cond:
                 f"{alias}.{name} NOT NULL",
             )
         case _:
-            options = draw(st.lists(st.none() | ints, max_size=4))
+            options = draw(st.lists(ints, max_size=4))  # None raises (F25)
             negate = draw(st.booleans())
             return Cond(
                 (not_in if negate else in_)(col, options),

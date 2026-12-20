@@ -191,6 +191,10 @@ async def expressions(qb: QueryBuilder) -> None:
     assert_type(to_date(Users.bio, "YYYY-MM-DD"), Expr[datetime.date | None])
     assert_type(power(Users.id, 2), Expr[float])
     assert_type(log(Users.id, 10), Expr[Decimal])
+    # F27: PostgreSQL's two-argument log is numeric, also for floats.
+    from mizzle.pg import double_precision
+
+    assert_type(log(cast(Users.id, double_precision()), 2.0), Expr[Decimal | None])
     assert_type(mod(Users.id, 2), Expr[int])
     assert_type(percentile_cont(0.5, Users.id), Aggregate[float | None])
     # Nullable inputs stay nullable; non-null inputs do not gain None.

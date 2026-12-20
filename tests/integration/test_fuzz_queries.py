@@ -6,7 +6,7 @@ mizzle on PostgreSQL and through a small Python model with SQL's three-valued lo
 import asyncio
 import os
 import re
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Generator, Sequence
 from dataclasses import dataclass
 from typing import Literal, TypedDict, final
 
@@ -124,7 +124,7 @@ def sql_is(value: Truth) -> Truth:
     return value
 
 
-def sql_in(value: int | None, options: list[int | None], negate: bool) -> Truth:
+def sql_in(value: int | None, options: Sequence[int | None], negate: bool) -> Truth:
     if not options:
         return negate
     result = sql_or([cmp("=", value, o) for o in options])
@@ -194,7 +194,7 @@ def leaves(draw: st.DrawFn) -> Cond:
                 return Cond(is_null(col), lambda r: value_of(r) is None, f"{name} IS NULL")
             return Cond(is_not_null(col), lambda r: value_of(r) is not None, f"{name} NOT NULL")
         case "in":
-            options = draw(st.lists(st.none() | ints, max_size=4))
+            options = draw(st.lists(ints, max_size=4))  # None raises (F25)
             negate = draw(st.booleans())
             fn = not_in if negate else in_
             return Cond(

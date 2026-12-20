@@ -132,7 +132,9 @@ rows = await db.select().from_(Users).where(
 )
 ```
 
-Comparing with `None` raises, because `= NULL` is never true in SQL:
+Comparing with `None` raises, because `= NULL` is never true in SQL; so does `None` in an
+`in_`/`not_in` list. A fraction or a bool next to an integer column raises too, since the
+driver would truncate it (`eq(Nums.n, 1.9)` would match `n = 1`):
 
 ```python
 from mizzle import QueryError

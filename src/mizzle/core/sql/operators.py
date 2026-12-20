@@ -148,7 +148,13 @@ def _in(left: ExprBase, values: Iterable[object] | Node, negate: bool) -> Expr[b
         raise QueryError(
             "in_()/not_in() take a sequence of values, not a string; wrap it in a list"
         )
-    return InList(left, tuple(_wrap(v, left) for v in values), negate)
+    items = tuple(values)
+    if any(v is None for v in items):  # NOT IN with a NULL is never true (F25)
+        raise QueryError(
+            "None in an in_()/not_in() list never matches NULL in SQL; "
+            "use is_null() (or_(in_(...), is_null(...)))"
+        )
+    return InList(left, tuple(_wrap(v, left) for v in items), negate)
 
 
 def in_[T](left: Expr[T], values: Iterable[T] | Node) -> Expr[bool]:
