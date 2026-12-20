@@ -532,3 +532,63 @@ async def test_generated_column_order(kit_url: str, before: str, after: str) -> 
     await execute(kit_url, "INSERT INTO demo(n) VALUES ('5')")
     await migrate(kit_url, old, new)
     assert (await fetch_one(kit_url, "SELECT n::text FROM demo"))[0] == "5"
+
+
+async def test_keep_stored_value_while_widening_source(kit_url: str) -> None:
+    from mizzle.kit.dsl import to_snapshot
+
+    old = to_snapshot("table demo {\n n int\n doubled bigint? @generated(n * 2)\n}")
+    new = to_snapshot("table demo {\n n bigint\n doubled bigint?\n}")
+    await migrate(kit_url, empty_snapshot("postgresql"), old)
+    await execute(kit_url, "INSERT INTO demo(n) VALUES (5)")
+    await migrate(kit_url, old, new)
+    await execute(kit_url, "UPDATE demo SET n=8")
+    assert (await fetch_one(kit_url, "SELECT doubled FROM demo"))[0] == 10
+    assert not any(step.data_loss for step in diff(old, new))
+
+
+async def test_rename_and_widen_generated_source(kit_url: str) -> None:
+    from mizzle.kit.diff import StrictRenames
+    from mizzle.kit.dsl import to_snapshot
+
+    old = to_snapshot("table demo {\n n int\n doubled bigint @generated(n * 2)\n}")
+    new = to_snapshot("table demo {\n amount bigint\n doubled bigint @generated(amount * 2)\n}")
+    await migrate(kit_url, empty_snapshot("postgresql"), old)
+    await execute(kit_url, "INSERT INTO demo(n) VALUES (5)")
+    steps = diff(old, new, StrictRenames({"demo.n": "amount"}))
+    await apply(kit_url, dialect.render(steps))
+    await execute(kit_url, "UPDATE demo SET amount=9")
+    assert (await fetch_one(kit_url, "SELECT doubled FROM demo"))[0] == 18
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        "label text @default('a'::mood::text)",
+        "@@check(n > 0 OR 'a'::mood < 'b'::mood)",
+        "ok bool @generated(n > 0 OR 'a'::mood < 'b'::mood)",
+        "@@policy(visible) @for(select) @using(n > 0 OR 'a'::mood < 'b'::mood)",
+        "@@index(n) @where(n > 0 OR 'a'::mood < 'b'::mood)",
+    ],
+    ids=["default", "check", "generated", "policy", "index"],
+)
+async def test_replaced_enum_in_expression(kit_url: str, extra: str) -> None:
+    from mizzle.kit.dsl import to_snapshot
+
+    src = f"enum mood {{ a, b }}\ntable demo {{\n n int\n {extra}\n}}"
+    old, new = to_snapshot(src), to_snapshot(src.replace("a, b", "b, a"))
+    await migrate(kit_url, empty_snapshot("postgresql"), old)
+    await execute(kit_url, "INSERT INTO demo(n) VALUES (1)")
+    await migrate(kit_url, old, new)
+    # Recreating just the enum or deleting the dependent object leaves drift.
+    actual = (await live(kit_url))["tables"]["public.demo"]
+    expected = new["tables"]["public.demo"]
+    for group in ("checks", "policies", "indexes", "columns"):
+        assert actual.get(group, {}).keys() == expected.get(group, {}).keys()
+    if "label" in expected["columns"]:
+        assert (await fetch_one(kit_url, "INSERT INTO demo(n) VALUES (2) RETURNING label"))[
+            0
+        ] == "a"
+    if "ok" in expected["columns"]:
+        await execute(kit_url, "UPDATE demo SET n=0")
+        assert (await fetch_one(kit_url, "SELECT ok FROM demo"))[0] is False

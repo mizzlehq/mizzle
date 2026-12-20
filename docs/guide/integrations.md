@@ -200,8 +200,10 @@ update.
 
 When two table classes share a name, `typegen` prefixes their generated types
 with the schema name. For example, `Item` in `shop` and `archive` produces
-`ShopItemRow` and `ArchiveItemRow`. A table with only generated columns has
-empty insert and update types.
+`ShopItemRow` and `ArchiveItemRow`. If both modules define a `Status` enum,
+`typegen` aliases the imports so each field refers to the enum from its
+own module. A table with only generated columns has empty insert and update
+types.
 
 ```python
 class NotesInsert(TypedDict):

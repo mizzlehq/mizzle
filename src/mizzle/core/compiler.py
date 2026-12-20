@@ -327,14 +327,16 @@ class Compiler:
         text = self.visit(node)
         return f"({text})" if isinstance(node, BoolOp | Not) else text
 
-    def operand_of(self, node: Node, other: Node) -> str:
+    def operand_of(self, node: Node, other: Node | None = None) -> str:
         """``node`` next to ``other`` in an operator. PostgreSQL types the parameters of
         raw SQL from ``other``, so one ``sql("{}", x)`` used next to an integer and next
         to text gets a parameter for each."""
+        while isinstance(node, Nullable):
+            node = node.expr
         if isinstance(node, BinaryOp | Between | InList | Postfix):
-            # Comparisons do not associate: (a = b) = false needs the parentheses.
+            # Comparisons do not associate, and IN binds more tightly than = (B32).
             return f"({self.visit(node)})"
-        if not isinstance(node, Raw):
+        if not isinstance(node, Raw) or other is None:
             return self.operand(node)
         if isinstance(other, Cast):
             return self._typed_raw(node, other.type)
@@ -463,7 +465,7 @@ class Compiler:
         else:
             inner = self.visit(node.values)
         op = "NOT IN" if node.negate else "IN"
-        return f"{self.operand(node.item)} {op} ({inner})"
+        return f"{self.operand_of(node.item)} {op} ({inner})"
 
     def visit_Between(self, node: Between) -> str:
         item = self.operand_of(node.item, node.low)

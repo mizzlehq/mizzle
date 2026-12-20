@@ -8,7 +8,10 @@ const pgQuote = (text: string) => `"${text.replace(/\\/g, "\\\\").replace(/"/g, 
  * the text itself, not JSON.parse: that turned 9007199254740993 into 9007199254740992 and
  * 1.0000000000000001 into 1 (B04). Numbers and objects keep the digits the user typed.
  */
-export function jsonArrayToPg(text: string, jsonElements = false): string | null {
+export function jsonArrayToPg(text: string, arrayType = ""): string | null {
+  const jsonElements = arrayType === "json[]" || arrayType === "jsonb[]"
+  // Normalizing all whole numbers loses numeric scale and floating-point -0 (B33).
+  const integerElements = /^(?:smallint|integer|bigint|int[248]?|oid)\[\]$/.test(arrayType)
   let i = 0
   const space = () => {
     while (i < text.length && " \t\n\r".includes(text[i])) i++
@@ -69,7 +72,7 @@ export function jsonArrayToPg(text: string, jsonElements = false): string | null
         if (token === null) throw new SyntaxError("not a JSON value")
         i += token[0].length
         if (token[0] === "null") return "NULL"
-        return pgQuote(/\d/.test(token[0]) ? wholeNumber(token[0]) : token[0])
+        return pgQuote(integerElements ? wholeNumber(token[0]) : token[0])
       }
     }
   }
@@ -108,7 +111,7 @@ export function toDbText(column: Column, text: string): string {
     const trimmed = text.trim()
     if (trimmed.startsWith("[")) {
       // Not JSON: the array's own text, "[0:1]={5,6}" with its bounds (S6-4).
-      return jsonArrayToPg(trimmed, type === "json[]" || type === "jsonb[]") ?? text
+      return jsonArrayToPg(trimmed, type) ?? text
     }
   }
   return text

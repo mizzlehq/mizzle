@@ -629,3 +629,28 @@ def test_typegen_duplicate_class_names() -> None:
     source = render_types_module([item("shop"), item("archive")])
     for suffix in ("Row", "Insert", "Update"):
         assert len(set(re.findall(rf"class (\w+{suffix})\(", source))) == 2
+
+
+def test_typegen_distinct_enum_imports(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import importlib
+    from typing import get_type_hints
+
+    from mizzle.kit.codegen import render_types_module
+
+    monkeypatch.syspath_prepend(str(tmp_path))
+    modules = []
+    for schema in ("shop", "archive"):
+        name = f"test_types_{schema}"
+        (tmp_path / f"{name}.py").write_text(
+            "from enum import StrEnum\nfrom mizzle import Table\nfrom mizzle.pg import pg_enum\n"
+            f"class Status(StrEnum):\n    STATE = '{schema}'\n"
+            f"class Item(Table, schema='{schema}'):\n"
+            f"    state = pg_enum(Status, schema='{schema}').not_null()\n",
+            encoding="utf-8",
+        )
+        modules.append(importlib.import_module(name))
+    namespace = {}
+    exec(render_types_module([m.Item for m in modules]), namespace)
+    for module, name in zip(modules, ("ShopItem", "ArchiveItem"), strict=True):
+        for suffix in ("Row", "Insert", "Update"):
+            assert get_type_hints(namespace[name + suffix])["state"] is module.Status

@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- Comparisons on the left of `IN` and `NOT IN` keep their parentheses, so
+  nested filters select and update the intended rows.
+- Migrations preserve stored values when removing a generated expression
+  and widening its source together. They also handle renamed sources and
+  SQL expressions that reference a replaced enum.
+- Type generation distinguishes same-named enums imported from different
+  modules. Studio preserves signed zero and decimal scale in array input.
+- Cancelling `Database.close()` lets shutdown finish for the primary and
+  all replicas. A second call waits for the same shutdown.
+
 - COPY resolves table aliases to the physical table and schema. Bulk upserts
   run Python update hooks only for actual batches. Cancelling a pool shutdown
   no longer leaves idle connections open.

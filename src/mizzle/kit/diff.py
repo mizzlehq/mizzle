@@ -160,12 +160,14 @@ def no_renames(
 class _Plan:
     schemas: list[Step] = field(default_factory=list[Step])
     enums: list[Step] = field(default_factory=list[Step])
+    replaced_types: set[str] = field(default_factory=set[str])  # references in SQL expressions
     renames: list[Step] = field(default_factory=list[Step])
     drop_policies: list[Step] = field(default_factory=list[Step])
     drop_views: list[Step] = field(default_factory=list[Step])
     drop_fks: list[Step] = field(default_factory=list[Step])
     drop_constraints: list[Step] = field(default_factory=list[Step])
     drop_indexes: list[Step] = field(default_factory=list[Step])
+    drop_expressions: list[Step] = field(default_factory=list[Step])
     drop_rebuilt: list[Step] = field(default_factory=list[Step])  # columns added again
     add_rebuilt: list[Step] = field(default_factory=list[Step])  # after the type changes
     drop_early: list[Step] = field(default_factory=list[Step])  # tables whose names are reused
@@ -201,6 +203,7 @@ class _Plan:
             *self.drop_fks,
             *self.drop_constraints,
             *self.drop_indexes,
+            *self.drop_expressions,
             *self.drop_rebuilt,
             *self.drop_early,
             *self.create_tables,
@@ -259,6 +262,7 @@ def _diff_enums(
             old_name = _temporary_enum_name(schema, name, taken)
             taken.add(key(schema, old_name))
             plan.enums.append(ReplaceEnum(enum, old_name, tuple(removed)))
+            plan.replaced_types.add(name)
             plan.drop_enums.append(DropEnum(schema, old_name))
             replaced[enum_type(schema, name)] = enum_type(schema, old_name)
             continue
@@ -316,15 +320,16 @@ def _retype_replaced(
             if mine & set(fk["columns"]) or theirs & set(fk["ref_columns"]):
                 plan.drop_fks.append(DropConstraint(schema, name, fname, "foreign_key"))
                 del table["foreign_keys"][fname]
-        if not mine:
-            continue
+        # An expression can cast a literal to an enum even when no column
+        # in this table has that type (S51).
+        dependencies = mine | plan.replaced_types
         for cname, check in list(table["checks"].items()):
-            if _mentions(check["expression"], mine):
+            if _mentions(check["expression"], dependencies):
                 plan.drop_constraints.append(DropConstraint(schema, name, cname, "check"))
                 del table["checks"][cname]
         for iname, index in list(table["indexes"].items()):
             texts = (index.get("expression"), index["where"])
-            if any(_mentions(t, mine) for t in texts):
+            if any(_mentions(t, dependencies) for t in texts):
                 plan.drop_indexes.append(DropIndex(schema, iname))
                 del table["indexes"][iname]
 
@@ -509,6 +514,19 @@ def _diff_table(
     # Checks, index predicates and generated expressions are compared when both sides are as
     # the database prints them (normalized), even with compare_expressions off (C24).
     expressions = compare_expressions or normalized
+    # DROP EXPRESSION keeps the stored values and frees the source for ALTER
+    # without a destructive rebuild (S50). The old tables are private copies.
+    for cname, column in new["columns"].items():
+        before = old["columns"].get(cname)
+        if before is None or "generated" in column:
+            continue
+        generated = before.get("generated")
+        if generated is not None and generated["stored"]:
+            plan.drop_expressions.append(
+                AlterColumnGenerated(schema, name, cname, generated, None, column)
+            )
+            del before["generated"]
+
     # A generated column blocks a type change of a column it uses (H11-1): it is dropped,
     # and added again after the change (its values are computed: nothing is lost).
     retyped = [
@@ -520,6 +538,15 @@ def _diff_table(
             or old["columns"][c].get("collation") != col.get("collation")
         )
     ]
+    # Old expressions still spell a renamed source by its original name (S52).
+    old_sources = set(retyped)
+    old_sources.update(
+        step.old
+        for step in plan.renames
+        if isinstance(step, RenameColumn)
+        and (step.schema, step.table) == (schema, name)
+        and step.new in retyped
+    )
     if rebuilt := [
         c
         for c, col in new["columns"].items()
@@ -530,7 +557,7 @@ def _diff_table(
                 # Also when its own type changes with the source's (B10): ALTER of the
                 # source fails while the generated column still uses it.
                 (generated := old["columns"][c].get("generated")) is not None
-                and _mentions(generated["expression"], [r for r in retyped if r != c])
+                and _mentions(generated["expression"], (old_sources - {c}) | plan.replaced_types)
             )
         )
     ]:
@@ -615,7 +642,9 @@ def _diff_table(
             plan.alter_columns.append(
                 AlterColumnNullability(schema, name, cname, column["not_null"])
             )
-        if _default(old_default) != _default(column["default"]):
+        if _default(old_default) != _default(column["default"]) or _mentions(
+            old_default, plan.replaced_types
+        ):
             plan.alter_columns.append(AlterColumnDefault(schema, name, cname, column["default"]))
         if before.get("collation") != column.get("collation") and before["type"] == column["type"]:
             plan.alter_columns.append(
@@ -628,7 +657,7 @@ def _diff_table(
     for cname, previous in old["columns"].items():
         if cname not in new["columns"]:
             generated = previous.get("generated")
-            early = generated is not None and _mentions(generated["expression"], retyped)
+            early = generated is not None and _mentions(generated["expression"], old_sources)
             (plan.drop_rebuilt if early else plan.drop_columns).append(
                 DropColumn(schema, name, cname)
             )
@@ -818,7 +847,7 @@ def diff(
         ]
     _recreate_dependent_fks(old_tables, new, plan)
     _diff_roles(old, new, plan, drop_unlisted=compare_expressions)
-    touched = _changed_tables(plan)
+    touched = _changed_tables(plan) | plan.replaced_types
     touched |= _diff_views(old, new, plan, touched)
     for k, table in new["tables"].items():
         if (before := old_tables.get(k)) is not None:
@@ -940,7 +969,6 @@ def _diff_views(old: Snapshot, new: Snapshot, plan: _Plan, touched: set[str]) ->
     # A view can depend on a replaced enum directly, without reading a table (S46).
     for step in plan.enums:
         if isinstance(step, ReplaceEnum):
-            names.add(step.enum["name"])
             replaced = enum_type(step.enum["schema"], step.enum["name"])
             redo.update(
                 k

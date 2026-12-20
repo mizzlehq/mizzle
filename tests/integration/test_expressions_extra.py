@@ -305,3 +305,22 @@ async def test_nested_boolean_comparison(db: Database) -> None:
     await seed(db)
     query = db.select(Users.id).from_(Users).where(eq(eq(Users.id, 1), False))
     assert await query.order_by(Users.id) == [(2,), (3,)]
+
+
+async def test_membership_of_a_comparison(db: Database) -> None:
+    from mizzle import Table, in_, not_in, sql
+    from mizzle.pg import boolean
+
+    class Flags(Table, name="flags"):
+        a = boolean().not_null()
+        b = boolean().not_null()
+
+    async with db.transaction() as tx:
+        await tx.execute(sql("CREATE TEMP TABLE flags (a bool, b bool) ON COMMIT DROP"))
+        await tx.insert(Flags).values(a=False, b=True)
+        matches = eq(Flags.a, Flags.b)
+        # Without parentheses, a = b NOT IN (...) updates the row (B32).
+        assert await tx.update(Flags).set(a=True).where(not_in(matches, [True, False])) == 0
+        assert await tx.select(Flags.a).from_(Flags).where(in_(matches, [True, False])) == [
+            (False,)
+        ]

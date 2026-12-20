@@ -1261,6 +1261,7 @@ class Database(Session):
         dialect = dialect or PostgresDialect()
         validate_tables(schema, casing, default_schema=dialect.default_schema)
         self.tables = tuple(schema)
+        self._shutdown: asyncio.Future[list[None]] | None = None
         super().__init__(
             dialect=dialect,
             driver=driver,
@@ -1442,8 +1443,12 @@ class Database(Session):
         )
 
     async def close(self) -> None:
-        for driver in self._swap_drivers(None):
-            await driver.close()
+        # Start every pool's shutdown before waiting. A cancelled caller can
+        # then rejoin the same shutdown even after the drivers are detached (P04).
+        if self._shutdown is None:
+            drivers = self._swap_drivers(None)
+            self._shutdown = asyncio.gather(*(driver.close() for driver in drivers))
+        await asyncio.shield(self._shutdown)
 
     async def __aenter__(self) -> Self:
         return self

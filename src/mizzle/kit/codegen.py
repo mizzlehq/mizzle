@@ -736,12 +736,9 @@ _PY_TYPES: dict[type[object], str] = {
 _VECTOR = re.compile(r"(?:vector|halfvec)\(\d+\)")
 
 
-def _py_type(column: ColumnBase, imports: set[str]) -> str:
+def _py_type(column: ColumnBase, imports: set[str], enum_name: Callable[[type], str]) -> str:
     if column.enum is not None:
-        # A nested enum (Box.Color) is imported by its outer name (C37).
-        top = column.enum.__qualname__.split(".")[0]
-        imports.add(f"from {column.enum.__module__} import {top}")
-        base = column.enum.__qualname__
+        base = enum_name(column.enum)
         if column.sql_type.endswith("[]"):
             base = f"list[{base}]"
     elif _VECTOR.fullmatch(column.sql_type):
@@ -774,20 +771,40 @@ def render_types_module(tables: Sequence[type[Table]]) -> str:
     blocks: list[str] = []
     names = Counter(t.__name__ for t in tables if not issubclass(t, View))
     taken = set(names)
+    models: list[tuple[type[Table], str]] = []
     for table in tables:
         if issubclass(table, View):  # read through queries, never written
             continue
-        columns = table.__table__.columns
         name = table.__name__
         if names[name] > 1:
             schema = table.__table__.schema or "public"
             name = _unique(_class_name(schema) + name, taken)
             taken.add(name)
+        models.append((table, name))
+
+    # Both imported names and generated classes live in one module (S53).
+    reserved = {name + suffix for _, name in models for suffix in ("Row", "Insert", "Update")}
+    reserved.update({"Any", "NotRequired", "TypedDict", "decimal", "datetime", "uuid", "ipaddress"})
+    aliases: dict[tuple[str, str], str] = {}
+
+    def enum_name(cls: type) -> str:
+        # Nested enums share the import of their outer class (C37).
+        top, dot, rest = cls.__qualname__.partition(".")
+        key = (cls.__module__, top)
+        if key not in aliases:
+            alias = aliases[key] = _unique(top, reserved)
+            reserved.add(alias)
+            suffix = f" as {alias}" if alias != top else ""
+            imports.add(f"from {cls.__module__} import {top}{suffix}")
+        return aliases[key] + dot + rest
+
+    for table, name in models:
+        columns = table.__table__.columns
         row = [f"class {name}Row(TypedDict):"]
         insert = [f"class {name}Insert(TypedDict):"]
         update = [f"class {name}Update(TypedDict, total=False):"]
         for attr, column in columns.items():
-            py = _py_type(column, imports)
+            py = _py_type(column, imports, enum_name)
             row.append(f"    {attr}: {py}")
             if column.read_only:  # generated columns: the database writes them
                 continue

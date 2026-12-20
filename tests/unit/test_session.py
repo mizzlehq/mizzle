@@ -155,3 +155,28 @@ async def test_ping_and_pool_stats() -> None:
 
     down = Database(driver=cast(Driver, FakeDriver("x", log, down=True)))
     assert await down.ping() is False
+
+
+async def test_cancelled_shutdown_closes_all_drivers() -> None:
+    import asyncio
+
+    entered, resume = asyncio.Event(), asyncio.Event()
+    closed: list[str] = []
+
+    class DriverWithClose(FakeDriver):
+        async def close(self) -> None:
+            if self.name == "primary":
+                entered.set()
+                await resume.wait()
+            closed.append(self.name)
+
+    db = Database(driver=DriverWithClose("primary", []))
+    db._swap_drivers(db.driver, [DriverWithClose("replica", [])])
+    closing = asyncio.create_task(db.close())
+    await entered.wait()
+    closing.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await closing
+    resume.set()
+    await db.close()
+    assert sorted(closed) == ["primary", "replica"]

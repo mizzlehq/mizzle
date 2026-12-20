@@ -32,7 +32,7 @@ test("not JSON: the text goes to the server as typed", () => {
 
 test("a whole number typed as 2.0 or 1e3 goes to an integer array as digits", () => {
   assert.equal(toDbText(column("int[]"), "[1e3, 2.0, -5E+1, 0.0]"), '{"1000","2","-50","0"}')
-  assert.equal(toDbText(column("numeric[]"), "[2.50, 1.5e1, 1e-2]"), '{"2.50","15","1e-2"}')
+  assert.equal(toDbText(column("numeric[]"), "[2.50, 1.5e1, 1e-2]"), '{"2.50","1.5e1","1e-2"}')
 })
 
 test("JSON array elements stay JSON documents (B20)", () => {
@@ -49,4 +49,11 @@ test("domains use the underlying JSON array conversion", () => {
     const domain = { ...column(type), base_type: "jsonb[]" }
     assert.equal(toDbText(domain, '["true","42"]'), toDbText(column("jsonb[]"), '["true","42"]'))
   }
+})
+
+test("floating and decimal arrays keep signed zero and scale (B33)", () => {
+  assert.equal(toDbText(column("double precision[]"), "[-0.0]"), '{"-0.0"}')
+  assert.equal(toDbText(column("numeric[]"), "[1.00]"), '{"1.00"}')
+  const domain = { ...column("prices"), base_type: "numeric[]" }
+  assert.equal(toDbText(domain, "[[1.00], [0.000]]"), '{{"1.00"},{"0.000"}}')
 })
