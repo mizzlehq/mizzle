@@ -20,7 +20,7 @@ from mizzle.core.errors import QueryError
 from mizzle.core.naming import Casing
 from mizzle.core.schema.column import MISSING, ColumnBase
 from mizzle.core.sql.alias import TableAlias
-from mizzle.core.sql.functions import CaseBase, array_type_of, column_of, no_none
+from mizzle.core.sql.functions import CaseBase, array_type_of, column_of, no_none, typed_case
 from mizzle.core.sql.nodes import (
     Aggregate,
     AnyAll,
@@ -159,13 +159,39 @@ def _ints(column: ColumnBase, value: object) -> tuple[int | None, list[object]]:
     return limit, leaves
 
 
+def _whole(value: object) -> bool:
+    """An int, or a float or Decimal with no fraction (2.0, 3e9); not a bool."""
+    match value:
+        case bool():
+            return False
+        case int():
+            return True
+        case float():
+            return value.is_integer()
+        case Decimal():
+            return value.is_finite() and value == value.to_integral_value()
+        case _:
+            return False
+
+
 def _too_big(column: ColumnBase, value: object) -> list[int]:
-    """The ints in ``value`` that ``column``'s integer type cannot hold."""
+    """The whole numbers in ``value`` that ``column``'s integer type cannot hold; 3e9 too
+    (H08)."""
     limit, values = _ints(column, value)
     if limit is None:
         return []
-    ints = (v for v in values if isinstance(v, int))
+    ints = (int(cast("int | float | Decimal", v)) for v in values if _whole(v))
     return [v for v in ints if not -limit <= v < limit]
+
+
+def _as_ints(value: object) -> object:
+    """``value`` with each whole float or Decimal as an int, nested lists too: the integer
+    type a too big one is sent as must get an int (H08)."""
+    if isinstance(value, list | tuple):
+        return [_as_ints(v) for v in cast("Sequence[object]", value)]
+    if _whole(value) and not isinstance(value, int):
+        return int(cast("float | Decimal", value))
+    return value
 
 
 def _name(column: ColumnBase) -> str:
@@ -186,7 +212,10 @@ def _bound(column: ColumnBase, value: object) -> object:
 
 def _encode(column: ColumnBase, value: object) -> object:
     """``value`` encoded by ``column``. A fraction or a bool next to an integer column is
-    refused: the driver sent 1.9 as the integer 1, so eq(n, 1.9) matched n = 1 (F30)."""
+    refused: the driver sent 1.9 as the integer 1, so eq(n, 1.9) matched n = 1 (F30).
+    So is a value insert() refuses that the driver would coerce (H10): a float next to
+    numeric (sent as its exact binary value), a datetime next to a date (truncated), a
+    bool next to a number (1.0)."""
     limit, values = _ints(column, value)
     for item in values if limit is not None else ():
         if (
@@ -198,6 +227,23 @@ def _encode(column: ColumnBase, value: object) -> object:
                 f"{_name(column)} is an integer column; a {type(item).__name__} "
                 "next to it would be truncated. Pass an int, or cast() the column"
             )
+    if limit is not None:
+        return column.encode(_as_ints(value))
+    base = column.base_column()
+    accepts = base.accepts
+    if (
+        accepts is not None
+        and object not in accepts
+        and isinstance(value, bool | float | datetime.date)
+    ):
+        coerced = (
+            (isinstance(value, bool) and bool not in accepts)
+            or (isinstance(value, float) and float not in accepts)
+            or (isinstance(value, datetime.datetime) and datetime.datetime not in accepts)
+        )
+        if coerced:
+            expected = " | ".join(t.__name__ for t in accepts)
+            raise QueryError(f"{_name(column)} expects {expected}; got {type(value).__name__}")
     return column.encode(value)
 
 
@@ -215,17 +261,28 @@ def _wider_int(column: ColumnBase, value: object) -> str | None:
 _QUOTED = re.compile(r"'(?:[^']|'')*'|\"(?:[^\"]|\"\")*\"")
 _GROUP = re.compile(r"\([^()]*\)")
 _QUANTIFIER = re.compile(r"^(?i:any|all|some)\s*(?=\()")
-_ONE_OPERAND = re.compile(r"[\w.$:\[\]]*")
+_ONE_OPERAND = re.compile(r"[\w.$:\[\]\x00]*")
+# Word operators: NOT(a) is not a call, (a)OR(b) is not one operand (H04).
+_OPERATOR_WORDS = frozenset(
+    ("not", "and", "or", "is", "isnull", "notnull", "in", "like", "ilike", "similar", "between")
+)
+# A LIKE pattern's ESCAPE clause, which must stay outside the pattern's parentheses (H07).
+_ESCAPE = re.compile(r"(?is)(.*\S)(\s+ESCAPE\s+'(?:[^']|'')*'\s*)")
 
 
 def _grouped(text: str) -> str:
     """Raw SQL used as an operand, in parentheses unless it is one operand already (a
     name, a parameter, a call, a group, ``ANY (...)``): flag <> a AND b was read as
     (flag <> a) AND b (G32). Such text keeps its form, so DDL written before is unchanged."""
+    escape = _ESCAPE.fullmatch(text)
+    if escape and "'" not in _QUOTED.sub("", escape[1]):  # not inside a string literal
+        return _grouped(escape[1]) + escape[2]
     rest = _QUANTIFIER.sub("", _QUOTED.sub("q", text.strip()), count=1)
-    while (inner := _GROUP.sub("", rest)) != rest:
+    while (inner := _GROUP.sub("\x00", rest)) != rest:  # NUL: no SQL text holds one
         rest = inner
-    return text if _ONE_OPERAND.fullmatch(rest) else f"({text})"
+    words = {w.lower() for w in cast("list[str]", re.findall(r"\w+", rest))}
+    one = _ONE_OPERAND.fullmatch(rest) and not words & _OPERATOR_WORDS
+    return text if one else f"({text})"
 
 
 def no_nul(text: str) -> str:
@@ -390,6 +447,8 @@ class Compiler:
                 return (
                     "'NaN'" if math.isnan(value) else ("'-Infinity'" if value < 0 else "'Infinity'")
                 )
+            case float() if value == 0.0 and math.copysign(1.0, value) < 0:
+                return "'-0'"  # -0.0 is the numeric literal 0 (H11)
             case Decimal() if not value.is_finite():
                 if value.is_snan():
                     raise QueryError("cannot write a signaling NaN as an SQL literal")
@@ -479,7 +538,9 @@ class Compiler:
             # Encoded by the column it fills, as in where(): an IntEnum or vector value
             # was sent raw (C33).
             value = replace(value, column=column)
-        return self.visit(value) if isinstance(value, Node) else self.bind(column.encode(value))
+        if isinstance(value, Node):
+            return self.visit(typed_case(value, column))  # a CASE of enum members (H06)
+        return self.bind(column.encode(value))
 
     # -- expressions ------------------------------------------------------------------
 
@@ -499,7 +560,8 @@ class Compiler:
         for scope in reversed(self._scopes):
             if node.table in scope:
                 return f"{self.quote(scope[node.table])}.{self.column_name(node)}"
-        return f"{self.quote(node.table.__table__.name)}.{self.column_name(node)}"
+        # With its schema: "items"."id" was ambiguous next to another schema's items.
+        return f"{self.table_name(node.table)}.{self.column_name(node)}"
 
     def visit_Param(self, node: Param) -> str:
         # The same node twice (an expression both selected and grouped by) binds once, so
@@ -668,7 +730,9 @@ class Compiler:
                 parts.append(self.visit(part))
             else:
                 self._context = None
-                parts.append(self.visit(part))
+                # An expression keeps its meaning next to the raw text: NOT {} of a OR b
+                # was NOT a OR b (H02). Raw text in a slot stays as written.
+                parts.append(self.visit(part) if isinstance(part, Raw) else self.operand_of(part))
         self._context = None
         return "".join(parts)
 
@@ -678,7 +742,7 @@ class Compiler:
     def visit_Identifier(self, node: Identifier) -> str:
         return self.quote(node.name)
 
-    def visit_Excluded(self, node: Excluded) -> str:
+    def visit_Excluded(self, node: Excluded[object]) -> str:
         return f"excluded.{self.column_name(node.column)}"
 
     def visit_Operation(self, node: Operation) -> str:
@@ -761,8 +825,16 @@ class Compiler:
 
     def visit_CteColumn(self, node: CteColumn) -> str:
         if not self.qualify_columns:
-            names = self._output_names or {}
-            return self.quote(names.get(_output_key(node), node.name))
+            if self._output_names is None:
+                return self.quote(node.name)
+            name = self._output_names.get(_output_key(node))
+            if name is None:  # as for a table column (G31, H03)
+                raise QueryError(
+                    f"{node.cte.alias or node.cte.name}.{node.name} is not selected by the "
+                    "first query of the UNION/INTERSECT/EXCEPT, so its ORDER BY cannot "
+                    "refer to it"
+                )
+            return self.quote(name)
         return f"{self.quote(node.cte.alias or node.cte.name)}.{self.quote(node.name)}"
 
     def visit_CompoundBase(self, node: CompoundBase) -> str:

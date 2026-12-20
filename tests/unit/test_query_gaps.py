@@ -160,7 +160,7 @@ def test_subquery_in_from_and_join(qb: QueryBuilder) -> None:
         'SELECT "users"."email", "counts"."n" FROM "users" INNER JOIN (SELECT "posts"."author_id" '
         'AS "author", count(*) AS "n" FROM "posts" WHERE "posts"."title" = $1 GROUP BY '
         '"posts"."author_id") AS "counts" ON "counts"."author" = "users"."id" '
-        'WHERE "counts"."n" = $2',
+        'WHERE "counts"."n" = CAST($2 AS bigint)',
         ("x", 2),
     )
     roles = qb.select(Users.id, Users.role).from_(Users).subquery("r")

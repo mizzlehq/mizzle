@@ -797,7 +797,9 @@ async def test_pull_keeps_index_order_and_collation_and_key_columns(
 
 async def test_odd_literal_defaults_apply_and_show_no_drift(driver: PostgresDriver) -> None:
     # C44: DEFAULT inf read as a column name. C45: interval and bytea defaults were refused.
+    # H11: a -0.0 default was written as 0.0.
     import datetime
+    import math
 
     from mizzle.pg import bytea, double_precision, numeric
 
@@ -807,6 +809,7 @@ async def test_odd_literal_defaults_apply_and_show_no_drift(driver: PostgresDriv
         hi = double_precision().default(float("inf"))
         lo = double_precision().default(float("-inf"))
         nan = double_precision().default(float("nan"))
+        negz = double_precision().default(-0.0)
         big = numeric().default(Decimal("Infinity"))
         day = interval().default(datetime.timedelta(days=1))
         back = interval().default(datetime.timedelta(days=-1, hours=1, microseconds=500))
@@ -818,6 +821,7 @@ async def test_odd_literal_defaults_apply_and_show_no_drift(driver: PostgresDriv
     [row] = await execute(driver, "INSERT INTO mg.odd (id) VALUES (1) RETURNING *")
     assert row["hi"] == float("inf") and row["lo"] == float("-inf") and row["nan"] != row["nan"]
     assert row["big"] == Decimal("Infinity")
+    assert math.copysign(1.0, cast(float, row["negz"])) == -1.0
     assert row["day"] == datetime.timedelta(days=1)
     assert row["back"] == datetime.timedelta(days=-1, hours=1, microseconds=500)
     assert row["zero"] == datetime.timedelta() and row["raw"] == b"\x00\xff"

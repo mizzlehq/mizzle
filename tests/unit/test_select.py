@@ -55,7 +55,7 @@ def test_mapping_projection_with_group_by(qb: QueryBuilder) -> None:
     )
     assert q.to_sql() == (
         'SELECT "posts"."author_id" AS "author", count(*) AS "n" FROM "posts" '
-        'GROUP BY "posts"."author_id" HAVING count(*) > $1',
+        'GROUP BY "posts"."author_id" HAVING count(*) > CAST($1 AS bigint)',
         (2,),
     )
 

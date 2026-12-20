@@ -599,7 +599,8 @@ ranked2 = await db.select(Users.id, sql("{} * 2", Users.id)).from_(Users)
 ```
 
 - Each `{}` is a bind parameter (never pasted into the SQL text). A column or expression
-  in a slot is compiled in place.
+  in a slot is compiled in place; a condition or operator expression is put in
+  parentheses, so `sql("NOT {}", or_(a, b))` negates the whole `OR`.
 - Without arguments, the text is used as written, so braces in regexes or JSON need no
   escaping.
 - On Python 3.14 you can write a t-string: `sql(t"... WHERE id = {user_id}")`.
