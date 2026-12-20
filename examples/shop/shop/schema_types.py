@@ -15,7 +15,7 @@ class UsersRow(TypedDict):
     name: str
     phone: str | None
     role: UserRole
-    tags: list[Any]
+    tags: list[str | None]
     prefs: Any
     created_at: datetime.datetime
     updated_at: datetime.datetime
@@ -27,7 +27,7 @@ class UsersInsert(TypedDict):
     name: str
     phone: NotRequired[str | None]
     role: NotRequired[UserRole]
-    tags: NotRequired[list[Any]]
+    tags: NotRequired[list[str | None]]
     prefs: NotRequired[Any]
     created_at: NotRequired[datetime.datetime]
     updated_at: NotRequired[datetime.datetime]
@@ -39,7 +39,7 @@ class UsersUpdate(TypedDict, total=False):
     name: str
     phone: str | None
     role: UserRole
-    tags: list[Any]
+    tags: list[str | None]
     prefs: Any
     created_at: datetime.datetime
     updated_at: datetime.datetime
@@ -74,7 +74,7 @@ class ProductsRow(TypedDict):
     name: str
     details: str | None
     price: decimal.Decimal
-    tags: list[Any]
+    tags: list[str | None]
     attrs: Any
     active: bool
     search: str | None
@@ -89,7 +89,7 @@ class ProductsInsert(TypedDict):
     name: str
     details: NotRequired[str | None]
     price: decimal.Decimal
-    tags: NotRequired[list[Any]]
+    tags: NotRequired[list[str | None]]
     attrs: NotRequired[Any]
     active: NotRequired[bool]
     created_at: NotRequired[datetime.datetime]
@@ -103,7 +103,7 @@ class ProductsUpdate(TypedDict, total=False):
     name: str
     details: str | None
     price: decimal.Decimal
-    tags: list[Any]
+    tags: list[str | None]
     attrs: Any
     active: bool
     created_at: datetime.datetime
