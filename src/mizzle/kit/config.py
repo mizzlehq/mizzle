@@ -22,6 +22,7 @@ from mizzle.core.naming import Casing
 from mizzle.core.schema.column import ColumnBase
 from mizzle.core.schema.constraints import Role
 from mizzle.core.schema.table import Table
+from mizzle.core.sql.alias import TableAlias
 from mizzle.dialects.base import Dialect
 from mizzle.dialects.postgres import PostgresDialect
 
@@ -97,6 +98,7 @@ class Config:
             if (
                 isinstance(value, type)
                 and issubclass(value, Table)
+                and not issubclass(value, TableAlias)
                 and "__table__" in vars(value)  # not Table or View themselves
                 and value not in tables
             ):

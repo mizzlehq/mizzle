@@ -284,6 +284,10 @@ class Session(QueryBuilder):
 
     # -- Runner protocol --------------------------------------------------------------
 
+    @property
+    def casing(self) -> Casing | None:
+        return self._casing
+
     def compile(self, node: Node) -> CompiledQuery:
         return self._dialect.compiler(self._casing).compile(node)
 

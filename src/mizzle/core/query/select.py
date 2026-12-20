@@ -29,15 +29,19 @@ from mizzle.core.schema.table import Table
 from mizzle.core.sql.alias import alias_table, real_table
 from mizzle.core.sql.functions import column_of
 from mizzle.core.sql.nodes import (
+    Cast,
     Condition,
     CteColumn,
     Cube,
     Expr,
     ExprBase,
     Frame,
+    Func,
     GroupingSets,
     Node,
+    Nullable,
     OrderBy,
+    Over,
     Placeholder,
     Rollup,
     TypedCteColumn,
@@ -101,41 +105,30 @@ class Cte(Node):
         query = self.query
         while isinstance(query, CompoundBase):
             query = query.left  # output columns are named by the first query
-        if isinstance(query, Returning):
-            if query.projection is not None:
-                projection = query.projection
-                if isinstance(projection, dict):
-                    node = projection.get(name)
-                    return None if node is None else column_of(node)
-                for expr_node in projection:
-                    column = column_of(expr_node)
-                    if column is not None and name in _output_names(column):
-                        return column
-                return None
-            for column in query.table.__table__.columns.values():
-                if name in _output_names(column):
-                    return column
-            return None
         if isinstance(query.projection, dict):
             node = query.projection.get(name)
             return None if node is None else column_of(node)
-        for slot in query.slots():
-            if isinstance(slot, type):
-                columns: tuple[ExprBase, ...] = tuple(slot.__table__.columns.values())
-            else:
-                columns = (slot,)
+        slots: tuple[Slot, ...]
+        if isinstance(query, Returning):
+            slots = query.projection if query.projection is not None else (query.table,)
+        else:
+            slots = query.slots()
+        # Only the emitted SQL name identifies the result. An attribute or its
+        # snake_case spelling can be a different column's explicit SQL name.
+        for slot in slots:
+            columns = tuple(slot.__table__.columns.values()) if isinstance(slot, type) else (slot,)
             for item in columns:
-                if isinstance(item, ColumnBase) and name in _output_names(item):
-                    return item
-                if isinstance(item, CteColumn) and item.name == name:
+                # CAST retains its input column's name but changes its decoder.
+                source: Node = item
+                while isinstance(source, Nullable | Cast):
+                    source = source.expr
+                if isinstance(source, ColumnBase) and source.db_name(query.runner.casing) == name:
+                    return column_of(item)
+                if isinstance(source, Over):
+                    source = source.func
+                if isinstance(source, CteColumn | Func) and source.name == name:
                     return column_of(item)
         return None
-
-
-def _output_names(column: ColumnBase) -> tuple[str, ...]:
-    """The names a column may have in a CTE's output: ``snake_case`` casing renames
-    ``userRole`` to ``user_role`` (C40)."""
-    return (column.attr, column.db_name(), column.db_name("snake_case"))
 
 
 def _hint_types(hint: object) -> list[type[object]] | None:

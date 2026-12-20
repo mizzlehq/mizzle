@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- Writes from Pydantic models retain explicitly set fields when serialization
+  aliases are enabled. CTEs and subqueries decode projected values by SQL name.
+- Adding an identity to a populated table respects its start, direction and
+  increment. Schema discovery ignores query aliases.
+- Migration planning distinguishes enum casts from unrelated names and
+  strings, and recognizes escaped identifiers in generated expressions.
+- Enum arrays retain their dimensions in generated Python types. Enum names
+  containing brackets or matching built-in types work in migrations and casts.
+- JSON and JSONB arrays support exact decimals. Nested JSONB defaults compare
+  consistently with PostgreSQL, and JSON array defaults preserve exponents.
+
 - Comparisons on the left of `IN` and `NOT IN` keep their parentheses, so
   nested filters select and update the intended rows.
 - Migrations preserve stored values when removing a generated expression

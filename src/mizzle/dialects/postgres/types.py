@@ -150,11 +150,35 @@ class JsonText(str):
     __slots__: tuple[str, ...] = ()
 
 
+def encode_json(value: object) -> str:
+    if isinstance(value, JsonText):  # Q4-5
+        return value
+    try:
+        return _jsonlib.dumps(value)
+    except TypeError:  # a Decimal, or a value JSON has no form for
+        return _json_exact(value)
+
+
+def _json_exact(value: object) -> str:
+    """``_jsonlib.dumps`` with a finite Decimal in its exact digits, as ``json_text`` writes a
+    DDL default (Q6-6). Anything else JSON has no form for still raises TypeError."""
+    match value:
+        case Decimal() if value.is_finite():
+            return format(value, "f")
+        case dict():
+            pairs = cast(dict[object, object], value).items()
+            keys = [(k if isinstance(k, str) else _jsonlib.dumps(k), v) for k, v in pairs]
+            return "{" + ", ".join(f"{_jsonlib.dumps(k)}: {_json_exact(v)}" for k, v in keys) + "}"
+        case list() | tuple():
+            items = cast(Sequence[object], value)
+            return "[" + ", ".join(_json_exact(v) for v in items) + "]"
+        case _:
+            return _jsonlib.dumps(value)
+
+
 def _json_documents(values: object) -> object:
     # A str is one array element to asyncpg; a list would be another array dimension (Q4-5).
-    return [
-        None if v is None else JsonText(_jsonlib.dumps(v)) for v in cast(Iterable[object], values)
-    ]
+    return [None if v is None else JsonText(encode_json(v)) for v in cast(Iterable[object], values)]
 
 
 class _JsonColumn[T](Column[T | None]):
@@ -381,8 +405,14 @@ def pg_enum[E: enum.Enum](
         encoder=_enum_encoder(enum_cls),
         decoder=_enum_decoder(enum_cls),
     )
+    # pg_catalog precedes public even for quoted names. Match the DDL
+    # spelling when casting to an enum named like a built-in (e.g. jsonb).
+    from mizzle.dialects.postgres.ddl import BUILTIN_TYPES, DEFAULT_SCHEMA
+
     column.enum = enum_cls
-    column.enum_schema = schema
+    column.enum_schema = (
+        DEFAULT_SCHEMA if schema is None and column.sql_type in BUILTIN_TYPES else schema
+    )
     return column
 
 

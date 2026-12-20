@@ -9,6 +9,7 @@ from typing import Protocol, cast, overload
 
 from mizzle.core.compiler import CompiledQuery
 from mizzle.core.errors import QueryError
+from mizzle.core.naming import Casing
 from mizzle.core.schema.column import ColumnBase
 from mizzle.core.schema.table import Table
 from mizzle.core.sql.nodes import Node
@@ -45,6 +46,8 @@ def evolve[N: Node](node: N, **changes: object) -> N:
 class Runner(Protocol):
     """What a statement needs to run: a compiler and a connection. ``Session`` implements it."""
 
+    @property
+    def casing(self) -> Casing | None: ...
     def compile(self, node: Node) -> CompiledQuery: ...
     def fetch(self, query: CompiledQuery, *, read_only: bool = False) -> Awaitable[list[Row]]:
         """``read_only=True`` marks a read that may go to a read replica, unless the

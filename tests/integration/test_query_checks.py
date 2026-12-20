@@ -420,3 +420,52 @@ async def test_raw_conditions_keep_their_or_inside_and(db: Database) -> None:
         two[0],
     }
     assert not await db.select().from_(Users).where(not_(either))
+
+
+async def test_cte_decodes_by_sql_name(db: Database) -> None:
+    from tests.models import Role
+
+    class Member(Table, name="users"):
+        email = pg_enum(Role, "role")
+        address = text("email")
+
+    await db.insert(Users).values(email="hello")
+    sub = db.select().from_(Member).subquery("s")
+    assert await db.select(sub.c("email", str)).from_(sub) == [("hello",)]
+    cte = db.insert(Member).values(address="bye").returning().cte("r")
+    assert await db.with_(cte).select(cte.c("email", str)).from_(cte) == [("bye",)]
+
+
+async def test_nullable_cte_projection_preserves_decoder(db: Database) -> None:
+    from mizzle import nullable
+    from tests.models import Role
+
+    await db.insert(Users).values(email="hello")
+    cte = db.select(nullable(Users.role)).from_(Users).cte("c")
+    [(role,)] = await db.with_(cte).select(cte.c("role", Role)).from_(cte)
+    assert role is Role.USER
+
+
+async def test_cast_in_cte_uses_input_name_and_output_type(db: Database) -> None:
+    from mizzle import cast
+    from tests.models import Role
+
+    await db.insert(Users).values(email="user")
+    cte = db.select(cast(Users.email, pg_enum(Role))).from_(Users).cte("c")
+    [(role,)] = await db.with_(cte).select(cte.c("email", Role)).from_(cte)
+    assert role is Role.USER
+
+
+async def test_cte_decodes_implicit_function_names(db: Database) -> None:
+    from mizzle import array_agg, first_value, max_
+    from tests.models import Role
+
+    await db.insert(Users).values(email="user")
+    cte = db.select(max_(Users.role), array_agg(Users.role)).from_(Users).cte("c")
+    [(highest, values)] = (
+        await db.with_(cte).select(cte.c("max", Role), cte.c("array_agg", list)).from_(cte)
+    )
+    assert highest is Role.USER and values[0] is Role.USER
+    sub = db.select(first_value(Users.role).over()).from_(Users).subquery("s")
+    [(first,)] = await db.select(sub.c("first_value", Role)).from_(sub)
+    assert first is Role.USER

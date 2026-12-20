@@ -208,6 +208,13 @@ class ColumnBase(ExprBase):
     def decode(self, value: object) -> object:
         return value if value is None or self.decoder is None else self.decoder(value)
 
+    def base_column(self) -> ColumnBase:
+        """The scalar element beneath all array dimensions, or the column itself."""
+        column: ColumnBase = self
+        while column.item is not None:
+            column = column.item
+        return column
+
     def array_column(self) -> ColumnBase:
         """This column's array type (``integer[]``, ``color[]``), encoding and decoding each
         element through the column. ``mizzle.pg.array`` delegates here."""

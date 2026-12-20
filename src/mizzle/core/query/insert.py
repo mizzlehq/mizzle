@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Literal, Protocol, Self, cast, override
+from typing import TYPE_CHECKING, Literal, Protocol, Self, cast, override
 
 from mizzle.core.compiler import CompiledQuery
 from mizzle.core.errors import QueryError
@@ -14,6 +14,9 @@ from mizzle.core.query.select import CompoundBase, Cte, SelectBase
 from mizzle.core.schema.column import MISSING, ColumnBase
 from mizzle.core.schema.table import Table
 from mizzle.core.sql.nodes import Expr
+
+if TYPE_CHECKING:
+    from pydantic import BaseModel
 
 
 class ModelLike(Protocol):
@@ -38,7 +41,13 @@ def as_mapping(value: RowLike, table: type[Table]) -> Mapping[str, object]:
         return value
     columns = table.__table__.columns
     out: dict[str, object] = {}
-    for key, dumped in value.model_dump().items():
+    # model_fields_set always contains Python names, even with serialize_by_alias.
+    # Keep the no-argument protocol for other model-like objects.
+    if getattr(type(value), "model_config", {}).get("serialize_by_alias"):
+        fields = cast("BaseModel", value).model_dump(by_alias=False)
+    else:
+        fields = value.model_dump()
+    for key, dumped in fields.items():
         if key in value.model_fields_set:
             column = columns.get(key)
             held = getattr(value, key, dumped)

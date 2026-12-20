@@ -737,10 +737,10 @@ _VECTOR = re.compile(r"(?:vector|halfvec)\(\d+\)")
 
 
 def _py_type(column: ColumnBase, imports: set[str], enum_name: Callable[[type], str]) -> str:
-    if column.enum is not None:
+    if column.item is not None:
+        base = f"list[{_py_type(column.item, imports, enum_name)}]"
+    elif column.enum is not None:
         base = enum_name(column.enum)
-        if column.sql_type.endswith("[]"):
-            base = f"list[{base}]"
     elif _VECTOR.fullmatch(column.sql_type):
         base = "list[float]"
     elif column.sql_type.startswith("sparsevec("):

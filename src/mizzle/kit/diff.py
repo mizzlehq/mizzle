@@ -68,6 +68,7 @@ from mizzle.core.steps import (
     Step,
 )
 from mizzle.dialects.postgres.ddl import MAX_IDENTIFIER, enum_type
+from mizzle.kit.sqltext import expression_tokens
 
 type RenameKind = Literal["table", "column", "value"]
 
@@ -160,7 +161,7 @@ def no_renames(
 class _Plan:
     schemas: list[Step] = field(default_factory=list[Step])
     enums: list[Step] = field(default_factory=list[Step])
-    replaced_types: set[str] = field(default_factory=set[str])  # references in SQL expressions
+    replaced_types: set[tuple[str, str]] = field(default_factory=set[tuple[str, str]])
     renames: list[Step] = field(default_factory=list[Step])
     drop_policies: list[Step] = field(default_factory=list[Step])
     drop_views: list[Step] = field(default_factory=list[Step])
@@ -262,7 +263,7 @@ def _diff_enums(
             old_name = _temporary_enum_name(schema, name, taken)
             taken.add(key(schema, old_name))
             plan.enums.append(ReplaceEnum(enum, old_name, tuple(removed)))
-            plan.replaced_types.add(name)
+            plan.replaced_types.add((schema, name))
             plan.drop_enums.append(DropEnum(schema, old_name))
             replaced[enum_type(schema, name)] = enum_type(schema, old_name)
             continue
@@ -322,14 +323,13 @@ def _retype_replaced(
                 del table["foreign_keys"][fname]
         # An expression can cast a literal to an enum even when no column
         # in this table has that type (S51).
-        dependencies = mine | plan.replaced_types
         for cname, check in list(table["checks"].items()):
-            if _mentions(check["expression"], dependencies):
+            if _mentions(check["expression"], mine, plan.replaced_types):
                 plan.drop_constraints.append(DropConstraint(schema, name, cname, "check"))
                 del table["checks"][cname]
         for iname, index in list(table["indexes"].items()):
             texts = (index.get("expression"), index["where"])
-            if any(_mentions(t, dependencies) for t in texts):
+            if any(_mentions(t, mine, plan.replaced_types) for t in texts):
                 plan.drop_indexes.append(DropIndex(schema, iname))
                 del table["indexes"][iname]
 
@@ -557,7 +557,7 @@ def _diff_table(
                 # Also when its own type changes with the source's (B10): ALTER of the
                 # source fails while the generated column still uses it.
                 (generated := old["columns"][c].get("generated")) is not None
-                and _mentions(generated["expression"], (old_sources - {c}) | plan.replaced_types)
+                and _mentions(generated["expression"], old_sources - {c}, plan.replaced_types)
             )
         )
     ]:
@@ -643,7 +643,7 @@ def _diff_table(
                 AlterColumnNullability(schema, name, cname, column["not_null"])
             )
         if _default(old_default) != _default(column["default"]) or _mentions(
-            old_default, plan.replaced_types
+            old_default, (), plan.replaced_types
         ):
             plan.alter_columns.append(AlterColumnDefault(schema, name, cname, column["default"]))
         if before.get("collation") != column.get("collation") and before["type"] == column["type"]:
@@ -847,7 +847,7 @@ def diff(
         ]
     _recreate_dependent_fks(old_tables, new, plan)
     _diff_roles(old, new, plan, drop_unlisted=compare_expressions)
-    touched = _changed_tables(plan) | plan.replaced_types
+    touched = _changed_tables(plan)
     touched |= _diff_views(old, new, plan, touched)
     for k, table in new["tables"].items():
         if (before := old_tables.get(k)) is not None:
@@ -860,13 +860,49 @@ def diff(
 # -- views, policies ----------------------------------------------------------------
 
 
-def _mentions(text: str | None, names: Iterable[str]) -> bool:
-    """Whether SQL ``text`` may use any of ``names``. A plain word search: it can only
-    over-report, which recreates an object that did not need it."""
-    if not text:
+def _identifier(token: str) -> str:
+    return token[1:-1].replace('""', '"') if token.startswith('"') else token
+
+
+def _mentions(
+    text: str | None, names: Iterable[str], types: set[tuple[str, str]] | None = None
+) -> bool:
+    """Match SQL identifiers, ignoring comments and literal contents. A type can
+    share its name with an unrelated column, so check the cast context too."""
+    targets = set(names)
+    if not text or not (targets or types):
         return False
-    # Unquoted identifiers fold to lower case (K4-2).
-    return any(re.search(rf"(?<![\w$]){re.escape(n)}(?![\w$])", text, re.I) for n in names)
+    tokens = list(expression_tokens(text))
+    # A regtype/regclass constant stores an object ID, so its quoted text
+    # can also name a dependency. Allow schema prefixes and escaped names.
+    for kind, candidates in (
+        ("regtype", {t for _, t in types} if types else set[str]()),
+        ("regclass", targets),
+    ):
+        if candidates and (kind in tokens or f'"{kind}"' in tokens):
+            unescaped = text.replace('""', '"').replace("''", "'").lower()
+            if any(name.lower() in unescaped for name in candidates):
+                return True
+    for i, token in enumerate(tokens):
+        name = _identifier(token)
+        if name in targets:
+            return True
+        if not types:
+            continue
+        # ::schema.type, CAST(x AS type), type 'literal' and type(x).
+        qualified = i >= 2 and tokens[i - 1] == "."
+        start = i - 2 if qualified else i
+        if not (
+            (start and tokens[start - 1] in ("::", "as"))
+            or (i + 1 < len(tokens) and tokens[i + 1] in ("'", "("))
+        ):
+            continue
+        if qualified:
+            if (_identifier(tokens[start]), name) in types:
+                return True
+        elif any(name == t for _, t in types):
+            return True
+    return False
 
 
 def _empty_like(table: TableSnap) -> TableSnap:
@@ -977,7 +1013,11 @@ def _diff_views(old: Snapshot, new: Snapshot, plan: _Plan, touched: set[str]) ->
             )
     while True:  # views using what changes, and views using those
         names |= {before[k]["name"] for k in redo}
-        more = {k for k, v in before.items() if k not in redo and _mentions(v["definition"], names)}
+        more = {
+            k
+            for k, v in before.items()
+            if k not in redo and _mentions(v["definition"], names, plan.replaced_types)
+        }
         if not more:
             break
         redo |= more
@@ -1048,7 +1088,7 @@ def _diff_security(old: TableSnap, new: TableSnap, plan: _Plan, touched: set[str
         if prev is None:
             plan.create_policies.append(CreatePolicy(schema, name, policy))
             continue
-        blocked = _mentions(f"{prev['using']} {prev['with_check']}", touched)
+        blocked = _mentions(f"{prev['using']} {prev['with_check']}", touched, plan.replaced_types)
         if prev == policy and not blocked:
             continue
         if (

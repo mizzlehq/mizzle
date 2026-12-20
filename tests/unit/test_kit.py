@@ -654,3 +654,67 @@ def test_typegen_distinct_enum_imports(tmp_path: Path, monkeypatch: pytest.Monke
     for module, name in zip(modules, ("ShopItem", "ArchiveItem"), strict=True):
         for suffix in ("Row", "Insert", "Update"):
             assert get_type_hints(namespace[name + suffix])["state"] is module.Status
+
+
+def test_config_ignores_query_aliases(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import sys
+    from types import ModuleType
+
+    from mizzle import alias
+
+    schema = ModuleType("alias_schema")
+    vars(schema).update(users=Users, manager=alias(Users, "manager"))
+    monkeypatch.setitem(sys.modules, schema.__name__, schema)
+    (tmp_path / "mizzle.toml").write_text('schema = "alias_schema"')
+    assert load_config(cwd=tmp_path).load_tables() == [Users]
+
+
+@pytest.mark.parametrize(
+    "expression,depends",
+    [
+        ("'mood' <> label", False),
+        ("$$mood$$ <> label", False),
+        ('"mood" <> label', False),
+        ("label IS NOT NULL /* mood */", False),
+        ("'a'::other.mood < 'b'::other.mood", False),
+        ("'a'::public.mood < 'b'::public.mood", True),
+        ("'a'::/* comment */mood < 'b'::mood", True),
+        ("CAST('a' AS \"mood\") < CAST('b' AS \"mood\")", True),
+        ("mood 'a' < mood 'b'", True),
+    ],
+)
+def test_enum_type_references(expression: str, depends: bool) -> None:
+    from mizzle.core.steps import DropColumn
+    from mizzle.kit.dsl import to_snapshot
+
+    old = to_snapshot(
+        "enum mood { a,b }\ntable tags {\n mood text\n label text\n ok bool @generated(true)\n}"
+    )
+    generated = old["tables"]["public.tags"]["columns"]["ok"].get("generated")
+    assert generated is not None
+    generated["expression"] = expression
+    new = copy.deepcopy(old)
+    new["enums"]["public.mood"]["values"].reverse()
+    assert any(isinstance(step, DropColumn) for step in diff(old, new)) is depends
+
+
+def test_typegen_preserves_array_dimensions_and_element_nullability() -> None:
+    from typing import get_type_hints
+
+    from mizzle.kit.codegen import render_types_module
+    from mizzle.pg import array, integer, pg_enum
+    from tests.models import Role
+
+    class Demo(Table, name="demo"):
+        matrix = array(array(pg_enum(Role)).not_null()).not_null()
+        scalar = pg_enum(Role, type_name="state[]").not_null()
+        numbers = array(integer()).not_null()
+
+    scope = {}
+    exec(render_types_module([Demo]), scope)
+    for suffix in ("Row", "Insert", "Update"):
+        assert get_type_hints(scope["Demo" + suffix]) == {
+            "matrix": list[list[Role | None]],
+            "scalar": Role,
+            "numbers": list[int | None],
+        }

@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterator
+from string import ascii_lowercase, ascii_uppercase
 
 # PostgreSQL's dolq_start / dolq_cont: any non-ASCII character counts as a letter.
 _DOLLAR = re.compile(r"\$[A-Za-z_\x80-\U0010ffff][A-Za-z0-9_\x80-\U0010ffff]*\$|\$\$")
@@ -179,3 +180,37 @@ def transaction_control(text: str) -> str | None:
             depth = 0
         start, prev, i = False, word, j
     return None
+
+
+# In UTF-8 databases PostgreSQL folds only ASCII A-Z in unquoted names.
+_FOLD_NAME = str.maketrans(ascii_uppercase, ascii_lowercase)
+
+
+def expression_tokens(text: str) -> Iterator[str]:
+    """Names and punctuation for dependency checks. Keep identifiers quoted to
+    distinguish keywords, and represent each literal by a single quote."""
+    i = 0
+    while i < len(text):
+        ch = text[i]
+        if (end := _skip(text, i)) is not None:
+            if ch == '"':
+                yield text[i:end]
+            elif ch in "'$":
+                yield "'"
+            i = end
+        elif ch in "Ee" and text.startswith("'", i + 1):
+            # The E prefix belongs to an escape string, e.g. mood E'happy'.
+            i += 1
+        elif _is_ident_char(text, i):
+            end = i + 1
+            while end < len(text) and _is_ident_char(text, end):
+                end += 1
+            yield text[i:end].translate(_FOLD_NAME)
+            i = end
+        elif text.startswith("::", i):
+            yield "::"
+            i += 2
+        else:
+            if not ch.isspace():
+                yield ch
+            i += 1

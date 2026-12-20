@@ -394,10 +394,13 @@ async def test_after_rollback_hook_error_keeps_the_original_context(pg_url: str)
 async def test_connect_retry_gives_up_on_a_wrong_password(pg_url: str) -> None:
     # R4: a bad password does not fix itself; retrying only delays the error.
     import time
+    from urllib.parse import urlsplit
 
     from mizzle.core.errors import ConnectionError as DbConnectionError
 
-    bad = pg_url.replace("mizzle:mizzle@", "mizzle:wrong-password@")
+    parts = urlsplit(pg_url)
+    user, _, host = parts.netloc.rpartition("@")
+    bad = parts._replace(netloc=f"{user.partition(':')[0]}:wrong-password@{host}").geturl()
     started = time.monotonic()
     with pytest.raises(DbConnectionError):
         await Database.connect(bad, schema=[Users, Posts], connect_retries=3, connect_backoff=1.0)

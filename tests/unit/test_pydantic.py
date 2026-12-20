@@ -347,3 +347,21 @@ def test_scale_larger_than_precision() -> None:
     for value in ("0.01", "-0.0100", "0.00001"):
         with pytest.raises(pydantic.ValidationError):
             model(n=value)
+
+
+def test_serialization_alias_keeps_explicit_values(qb: QueryBuilder) -> None:
+    class Payload(pydantic.BaseModel):
+        model_config = pydantic.ConfigDict(serialize_by_alias=True)
+        email: str
+        bio: str = pydantic.Field(serialization_alias="about")
+        role: Role = Role.ADMIN
+
+        @pydantic.field_serializer("bio")
+        def serialize_bio(self, value: str) -> str:
+            return value.strip()
+
+    payload = Payload(email="a@example.org", bio=" hello ")
+    assert (
+        qb.insert(Users).values(payload).to_sql()
+        == qb.insert(Users).values(email=payload.email, bio="hello").to_sql()
+    )

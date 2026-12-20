@@ -332,8 +332,8 @@ def cast[T](expr: ExprBase, to: Column[T], /) -> Expr[T]:
     non-nullable."""
     sql_type = _SERIALS.get(to.sql_type, to.sql_type)
     if to.enum is not None:  # a user-defined type name: quote it
-        base = sql_type.removesuffix("[]")
-        sql_type = '"' + base.replace('"', '""') + '"' + sql_type[len(base) :]
+        base = to.base_column().sql_type
+        sql_type = '"' + base.replace('"', '""') + '"' + ("[]" if to.item is not None else "")
         if to.enum_schema is not None:
             sql_type = '"' + to.enum_schema.replace('"', '""') + '".' + sql_type
     return TypedCast[T](expr, sql_type, to)

@@ -4,7 +4,7 @@ import json
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import unquote, urlsplit, urlunsplit
 
 import pytest
 from starlette.testclient import TestClient
@@ -564,7 +564,8 @@ def test_read_only_refuses_a_privileged_role(pg_url: str, ro_url: str) -> None:
 
 async def test_privileged_roles_for_the_cli_check(pg_url: str, ro_url: str) -> None:
     # The start-up check `mizzle studio --read-only` runs before serving (B18).
-    assert "mizzle (superuser)" in await server.privileged_roles(PostgresDialect(), pg_url)
+    user = unquote(urlsplit(pg_url).username or "")
+    assert f"{user} (superuser)" in await server.privileged_roles(PostgresDialect(), pg_url)
     assert await server.privileged_roles(PostgresDialect(), ro_url) == []
     with pytest.raises(MizzleError, match="could not connect"):  # the CLI prints it
         await server.privileged_roles(PostgresDialect(), "postgresql://x@127.0.0.1:1/x")

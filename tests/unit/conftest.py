@@ -13,6 +13,8 @@ from mizzle.dialects.postgres.compiler import PostgresCompiler
 class FakeRunner:
     """Compiles with the Postgres compiler and returns canned rows instead of hitting a DB."""
 
+    casing = None
+
     def __init__(self) -> None:
         self.rows: list[tuple[Any, ...]] = []
         self.rowcount = 0

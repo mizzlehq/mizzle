@@ -298,8 +298,9 @@ def enum_type(schema: str, name: str) -> str:
 
 def column_type(column: ColumnBase) -> str:
     if column.enum is not None:
-        base, array = _array_base(column.sql_type)
-        return enum_type(column.enum_schema or DEFAULT_SCHEMA, base) + array
+        base = column.base_column().sql_type
+        suffix = "[]" if column.item is not None else ""
+        return enum_type(column.enum_schema or DEFAULT_SCHEMA, base) + suffix
     return normalize_type(column.sql_type)
 
 
@@ -711,18 +712,23 @@ def _alter_identity(step: AlterColumnIdentity, sql_type: str) -> str:
         return f"{col} DROP IDENTITY"
     if old is None:
         add = f"{col} ADD {_identity(new, sql_type)}"
-        if new["increment"] < 0:
-            return add
-        # The sequence starts at START even when the column holds rows already, so the
-        # next insert hit a duplicate key (C29). Move it past the largest value.
+        # Advance past existing IDs, staying on START + k * INCREMENT (S54).
+        # div truncates toward zero. Count full steps from the value one step
+        # before START, clamping empty tables and values behind START to zero.
+        # Numeric arithmetic avoids overflow across the full bigint range.
         table = qualified(step.schema, step.table)
         name = quote(step.column)
         sequence = f"pg_catalog.pg_get_serial_sequence({literal(table)}, {literal(step.column)})"
-        start = new["start"]
+        start, inc = new["start"], new["increment"]
+        extreme = "max" if inc > 0 else "min"
+        steps = (
+            f"greatest(0, pg_catalog.div(pg_catalog.{extreme}({name})::pg_catalog.numeric "
+            f"OPERATOR(pg_catalog.-) ({start - inc}), {inc}))"
+        )
         return (
-            f"{add};\nSELECT pg_catalog.setval({sequence}, greatest(coalesce("
-            f"pg_catalog.max({name}) OPERATOR(pg_catalog.+) 1, {start}), {start}), false) "
-            f"FROM {table}"
+            f"{add};\nSELECT pg_catalog.setval({sequence}, "
+            f"({start} OPERATOR(pg_catalog.+) ({steps} OPERATOR(pg_catalog.*) ({inc})))"
+            f"::pg_catalog.int8, false) FROM {table}"
         )
     actions: list[str] = []
     if old["always"] != new["always"]:

@@ -185,9 +185,7 @@ def _json_list(value: Json, what: str) -> list[Json]:
 
 def _array_converter(item: ColumnBase) -> Converter:
     """Decode at the leaves of a PostgreSQL array, whatever its dimensions (B18)."""
-    while item.item is not None:
-        item = item.item
-    convert = _json_converter(item)
+    convert = _json_converter(item.base_column())
 
     def decode(value: Json) -> object:
         if isinstance(value, list):

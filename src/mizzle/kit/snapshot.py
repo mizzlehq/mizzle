@@ -401,7 +401,7 @@ def _add_named[S](found: dict[str, S], name: str, item: S, table: str, what: str
 
 def _add_enum(snapshot: Snapshot, schema: str, column: ColumnBase) -> None:
     assert column.enum is not None
-    name = column.sql_type.removesuffix("[]")
+    name = column.base_column().sql_type
     values = [str(cast(object, member.value)) for member in column.enum]
     existing = snapshot["enums"].get(key(schema, name))
     if existing is not None and existing["values"] != values:

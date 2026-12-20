@@ -53,7 +53,7 @@ from mizzle.dialects.base import (
     ResetMode,
 )
 from mizzle.dialects.postgres.pool import Pool
-from mizzle.dialects.postgres.types import JsonText
+from mizzle.dialects.postgres.types import encode_json
 
 log = logging.getLogger("mizzle")
 
@@ -630,32 +630,6 @@ def _retryable(exc: BaseException) -> bool:
     return not code.startswith(_PERMANENT_SQLSTATES)
 
 
-def _json_text(value: object) -> str:
-    if isinstance(value, JsonText):  # Q4-5
-        return value
-    try:
-        return json.dumps(value)
-    except TypeError:  # a Decimal, or a value JSON has no form for
-        return _json_exact(value)
-
-
-def _json_exact(value: object) -> str:
-    """``json.dumps`` with a finite Decimal in its exact digits, as ``json_text`` writes a
-    DDL default (Q6-6). Anything else JSON has no form for still raises TypeError."""
-    match value:
-        case Decimal() if value.is_finite():
-            return format(value, "f")
-        case dict():
-            pairs = cast(dict[object, object], value).items()
-            keys = [(k if isinstance(k, str) else json.dumps(k), v) for k, v in pairs]
-            return "{" + ", ".join(f"{json.dumps(k)}: {_json_exact(v)}" for k, v in keys) + "}"
-        case list() | tuple():
-            items = cast(Sequence[object], value)
-            return "[" + ", ".join(_json_exact(v) for v in items) + "]"
-        case _:
-            return json.dumps(value)
-
-
 def _json_loads(data: bytes) -> object:
     # Not orjson: its loads() can give a value to the wrong key when two keys' hashes collide
     # (CVE-2026-111182; no fixed release yet). json values often hold user input.
@@ -663,7 +637,7 @@ def _json_loads(data: bytes) -> object:
 
 
 def _jsonb_encode(value: object) -> bytes:
-    return b"\x01" + _json_text(value).encode()  # binary jsonb: a version byte, then text
+    return b"\x01" + encode_json(value).encode()  # binary jsonb: a version byte, then text
 
 
 def _jsonb_decode(data: bytes) -> object:
@@ -671,7 +645,7 @@ def _jsonb_decode(data: bytes) -> object:
 
 
 def _json_encode(value: object) -> bytes:
-    return _json_text(value).encode()
+    return encode_json(value).encode()
 
 
 async def _init_connection(conn: asyncpg.Connection) -> None:

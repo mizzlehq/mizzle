@@ -592,3 +592,178 @@ async def test_replaced_enum_in_expression(kit_url: str, extra: str) -> None:
     if "ok" in expected["columns"]:
         await execute(kit_url, "UPDATE demo SET n=0")
         assert (await fetch_one(kit_url, "SELECT ok FROM demo"))[0] is False
+
+
+@pytest.mark.parametrize(
+    "increment, start, existing, expected",
+    [
+        (-1, -1, -1, -2),
+        (5, 1, 1, 6),
+        (-4, -2, -7, -10),
+        (5, 8, 7, 8),
+        (5, 1, 2147483647, 2147483651),
+        (-7, -3, None, -3),
+        (3, 1, -(2**63), 1),
+    ],
+)
+async def test_add_identity_respects_progression(
+    kit_url: str, increment: int, start: int, existing: int | None, expected: int
+) -> None:
+    from mizzle.kit.dsl import to_snapshot
+
+    old = to_snapshot("table jobs { id bigint @id }")
+    new = to_snapshot(
+        f"table jobs {{ id bigint @id @identity(start: {start}, increment: {increment}) }}"
+    )
+    await migrate(kit_url, empty_snapshot("postgresql"), old)
+    if existing is not None:
+        await execute(kit_url, f"INSERT INTO jobs VALUES ({existing})")
+    await migrate(kit_url, old, new)
+    assert (await fetch_one(kit_url, "INSERT INTO jobs DEFAULT VALUES RETURNING id"))[0] == expected
+
+
+@pytest.mark.parametrize("expression", ["lower(mood)", "coalesce(label, 'mood')"])
+async def test_enum_reorder_leaves_unrelated_generated_columns(
+    kit_url: str, expression: str
+) -> None:
+    from mizzle.kit.dsl import to_snapshot
+
+    src = f"""enum mood {{ a,b }}
+    table tags {{
+        mood text
+        display text @generated({expression})
+        label text
+    }}"""
+    old = to_snapshot(src)
+    await migrate(kit_url, empty_snapshot("postgresql"), old)
+    await execute(kit_url, "GRANT SELECT(display) ON tags TO PUBLIC")
+    await migrate(kit_url, old, to_snapshot(src.replace("a,b", "b,a")))
+
+
+@pytest.mark.parametrize(("name", "reference"), [('n"items', '"n""items"'), ("Äpfel", "Äpfel")])
+async def test_generated_source_identifier(kit_url: str, name: str, reference: str) -> None:
+    from mizzle.pg import bigint
+
+    def snapshot(wide: bool) -> Snapshot:
+        class Demo(Table, name="demo"):
+            n = (bigint if wide else integer)(name)
+            doubled = bigint().generated_always_as(sql(f"{reference} * 2"))
+
+        return build_snapshot([Demo], dialect)
+
+    old = snapshot(False)
+    await migrate(kit_url, empty_snapshot("postgresql"), old)
+    await migrate(kit_url, old, snapshot(True))
+
+
+async def test_enum_array_dimensions_and_literal_brackets(kit_url: str) -> None:
+    from mizzle.pg import array
+    from tests.models import Role
+
+    class Demo(Table, name="demo"):
+        matrix = array(array(pg_enum(Role, type_name="mood")))
+        scalar = pg_enum(Role, type_name="state[]")
+
+    snapshot = build_snapshot([Demo], dialect)
+    await migrate(kit_url, empty_snapshot("postgresql"), snapshot)
+    await execute(kit_url, "INSERT INTO demo VALUES ('{{user,admin}}','user')")
+    assert (await live(kit_url))["enums"] == snapshot["enums"]
+
+
+@pytest.mark.parametrize("binary", [False, True])
+async def test_json_array_decimal_default_and_write(kit_url: str, binary: bool) -> None:
+    from decimal import Decimal
+
+    from mizzle.pg import array, json, jsonb
+
+    price = "1.00000000000000000001"
+    docs = [{"price": Decimal(price)}]
+
+    class Demo(Table, name="demo"):
+        data = array(jsonb() if binary else json()).default(docs)
+
+    snapshot = build_snapshot([Demo], dialect)
+    await migrate(kit_url, empty_snapshot("postgresql"), snapshot)
+    async with await Database.connect(kit_url) as db:
+        await db.insert(Demo).values(data=docs)
+        await db.execute(sql("INSERT INTO demo DEFAULT VALUES"))
+        assert (
+            await db.execute(sql("SELECT data[1]->>'price' AS p FROM demo")) == [{"p": price}] * 2
+        )
+
+
+async def test_cast_enum_dimensions(kit_url: str) -> None:
+    from mizzle import cast as sql_cast
+    from mizzle.pg import array
+    from tests.models import Role
+
+    class Demo(Table, name="demo"):
+        matrix = array(array(pg_enum(Role, type_name="mood")))
+        scalar = pg_enum(Role, type_name="state[]")
+
+    await migrate(kit_url, empty_snapshot("postgresql"), build_snapshot([Demo], dialect))
+    await execute(kit_url, "INSERT INTO demo VALUES ('{{user,admin}}','user')")
+    async with await Database.connect(kit_url) as db:
+        [(matrix, scalar)] = await db.select(
+            sql_cast(Demo.matrix, Demo.matrix), sql_cast(Demo.scalar, Demo.scalar)
+        ).from_(Demo)
+        assert matrix == [[Role.USER, Role.ADMIN]]
+        assert scalar is Role.USER
+
+
+async def test_json_array_default_preserves_float(kit_url: str) -> None:
+    from mizzle.pg import array, json
+
+    class Demo(Table, name="demo"):
+        data = array(json[float]()).default([1e20])
+
+    await migrate(kit_url, empty_snapshot("postgresql"), build_snapshot([Demo], dialect))
+    await execute(kit_url, "INSERT INTO demo DEFAULT VALUES")
+    assert (await fetch_one(kit_url, "SELECT data[1]::text FROM demo"))[0] == "1e+20"
+
+
+async def test_nested_jsonb_array_default_matches_catalog(kit_url: str) -> None:
+    from mizzle.pg import array, jsonb
+
+    class Demo(Table, name="demo"):
+        data = array(array(jsonb[object]())).default([[{"b": 2, "a": "ü"}]])
+
+    snapshot = build_snapshot([Demo], dialect)
+    await migrate(kit_url, empty_snapshot("postgresql"), snapshot)
+    assert diff(await live(kit_url), snapshot) == []
+
+
+@pytest.mark.parametrize("name", ["json", "jsonb"])
+async def test_enum_named_like_json_defaults(kit_url: str, name: str) -> None:
+    from mizzle import cast as sql_cast
+    from mizzle.pg import array
+    from tests.models import Role
+
+    class Demo(Table, name="demo"):
+        scalar = pg_enum(Role, type_name=name).default(Role.USER)
+        roles = array(pg_enum(Role, type_name=name)).default([Role.ADMIN])
+
+    snapshot = build_snapshot([Demo], dialect)
+    await migrate(kit_url, empty_snapshot("postgresql"), snapshot)
+    row = await fetch_one(kit_url, "INSERT INTO demo DEFAULT VALUES RETURNING scalar, roles[1]")
+    assert tuple(row) == ("user", "admin")
+
+    async with await Database.connect(kit_url) as db:
+        [(role,)] = await db.select(sql_cast(sql("'user'"), Demo.scalar)).from_(Demo)
+        assert role is Role.USER
+
+
+@pytest.mark.parametrize(
+    ("expression", "expected"),
+    [("'mood'::regtype::text", "mood"), ("mood E'a'::text", "a")],
+)
+async def test_enum_replacement_rebinds_typed_literals(
+    kit_url: str, expression: str, expected: str
+) -> None:
+    from mizzle.kit.dsl import to_snapshot
+
+    src = f"enum mood {{a,b}}\ntable tags {{ v text @default({expression}) }}"
+    old = to_snapshot(src)
+    await migrate(kit_url, empty_snapshot("postgresql"), old)
+    await migrate(kit_url, old, to_snapshot(src.replace("a,b", "b,a")))
+    assert (await fetch_one(kit_url, "INSERT INTO tags DEFAULT VALUES RETURNING v"))[0] == expected

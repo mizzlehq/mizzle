@@ -114,9 +114,20 @@ def json_text(value: object, jsonb: bool = True) -> str:
             return json.dumps(value, ensure_ascii=False, default=pg_text)
 
 
-def _unjson(value: object) -> object:
-    """An element already encoded as a JSON document, decoded: not JSON-encoded twice (Q5-1)."""
-    return cast(object, json.loads(value)) if isinstance(value, JsonText) else value
+def _json_element(value: object, jsonb: bool) -> object:
+    # The encoder has already wrapped each document (including JSON lists)
+    # in JsonText, so any remaining list is another SQL array dimension.
+    if isinstance(value, list | tuple):
+        return [_json_element(v, jsonb) for v in cast(Sequence[object], value)]
+    if value is None:
+        return None
+    if isinstance(value, JsonText):
+        # JSON preserves its input spelling (including exponents). JSONB
+        # normalizes it, so sort keys and expand numbers without rounding.
+        if not jsonb:
+            return value
+        value = cast(object, json.loads(value, parse_float=Decimal))
+    return json_text(value, jsonb)
 
 
 def array_text(values: Sequence[object]) -> str:
@@ -207,14 +218,15 @@ class PostgresCompiler(Compiler):
         # array as '{a}', which takes the column's type where ARRAY['a'] is text[] (Q4-1).
         if value is None:
             return "NULL"
-        if column.sql_type in ("json", "jsonb"):  # JSON text, even 5 (Q10)
+        if column.enum is None and column.sql_type in ("json", "jsonb"):
             text = json_text(value, column.sql_type == "jsonb")
             return f"{self.literal(text)}::{column.sql_type}"
         if column.item is not None and isinstance(value, list | tuple):
             items = cast(Sequence[object], value)
-            if column.item.sql_type in ("json", "jsonb"):  # a list item is JSON, not a dimension
-                jsonb = column.item.sql_type == "jsonb"
-                items = [None if v is None else json_text(_unjson(v), jsonb) for v in items]
+            base = column.base_column().sql_type
+            if column.enum is None and base in ("json", "jsonb"):
+                jsonb = base == "jsonb"
+                items = [_json_element(v, jsonb) for v in items]
             return self.literal(array_text(items))
         if isinstance(value, datetime.date | datetime.time):
             return self.literal(temporal_text(value))
@@ -311,10 +323,7 @@ class PostgresCompiler(Compiler):
             # (Q9-2).
             return f"to_json({ref})::text"
         if column.item is not None:
-            element = column.item
-            while element.item is not None:
-                element = element.item
-            item = self.json_value("x.v", element)
+            item = self.json_value("x.v", column.base_column())
             if item == "x.v":
                 return ref  # elements are exact in JSON already
             # Convert each element, keeping order and NULL arrays (ARRAY(...) is never NULL);
