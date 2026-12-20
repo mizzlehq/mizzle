@@ -109,6 +109,12 @@ def test_old_servers_name_the_version_needed(sql: str, word: str, needs: str) ->
     assert "needs PostgreSQL" not in str(map_error(other, "selec 1"))
 
 
+def test_only_values_asyncpg_could_not_decode_are_unreadable() -> None:
+    # H37: a ValueError from the caller's own code is not a value that cannot be read.
+    assert map_error(ValueError("hour must be in 0..23"), "select 1") is None
+    assert map_error(OverflowError("date value out of range"), "select 1") is None
+
+
 @pytest.mark.parametrize("reason", ["transaction timeout", "idle-in-transaction timeout"])
 def test_a_session_ended_by_a_timeout_is_a_query_timeout(reason: str) -> None:
     # F32: not a lost connection: retrying the read and replacing the pool cannot help.

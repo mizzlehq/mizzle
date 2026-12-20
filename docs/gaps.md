@@ -143,8 +143,18 @@ migrations: drop first, then rename or create.
 ## Values Python cannot hold
 
 A `time` or `timetz` of `24:00:00` (PostgreSQL allows it) cannot be read as a Python
-`time`, which ends at 23:59:59.999999: the read raises `DatabaseError`. Select the column
-`::text` with `sql()`.
+`time`, which ends at 23:59:59.999999. Nor can a BC date or timestamp, a year past 9999,
+or an interval of more than 999,999,999 days. Reading one raises `DatabaseError` (in a
+relational query too). Select the column `::text` with `sql()`.
+
+Some values read as a close Python value, so writing it back changes what is stored:
+
+- **json and jsonb numbers with a fraction read as `float`.** Digits past a float's are
+  lost: `1.00000000000000000001` reads as `1.0`. Integers stay exact. Keep exact numbers
+  as strings in the document, or in a `numeric` column.
+- **An interval with months or years reads as a `timedelta`** of 30-day months and
+  365-day years: `1 mon` reads as 30 days, and writing that back stores `30 days`. To
+  keep the months, select the column `::text`. Studio shows intervals as text.
 
 ## Savepoints belong to one task
 

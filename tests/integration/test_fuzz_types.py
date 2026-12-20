@@ -339,3 +339,46 @@ async def test_time_24_00_raises_a_clear_error(pg_url: str, type_: str) -> None:
             await db.execute(sql(f"SELECT '24:00:00+02'::{type_} AS v"))
         [row] = await db.execute(sql(f"SELECT '24:00:00+02'::{type_}::text AS v"))
         assert str(row["v"]).startswith("24:00:00")
+
+
+@pytest.mark.parametrize(
+    ("column", "value"),
+    [
+        ("clock", "24:00:00"),
+        ("clock_tz", "24:00:00+02"),
+        ("day", "0044-03-15 BC"),
+        ("day", "10000-01-01"),
+        ("at", "0001-01-01 BC"),
+        ("at_tz", "20000-01-01"),
+        ("span", "100000000 years"),
+    ],
+)
+def test_values_python_cannot_hold_raise_a_clear_error(
+    runner: tuple[asyncio.Runner, Database], column: str, value: str
+) -> None:
+    # H36/H37 (G04): only a plain read of 24:00 was mapped. A BC date, a year past 9999 or
+    # a huge interval raised a raw ValueError/OverflowError quoting the value, and a nested
+    # (with_=) read of 24:00 raised one too, or became 00:00 on Python 3.14.
+    loop, db = runner
+
+    async def scenario() -> None:
+        [owner] = await db.insert(Owners).values({}).returning()
+        try:
+            await db.execute(
+                sql(f"INSERT INTO fuzz_things (owner_id, {column}) VALUES ({owner.id}, '{value}')")
+            )
+            reads = {
+                "select": lambda: db.select().from_(Things).where(eq(Things.owner_id, owner.id)),
+                "with_": lambda: db.query(Owners).find_many(
+                    where=eq(Owners.id, owner.id), with_={"things": True}
+                ),
+            }
+            for how, read in reads.items():
+                with pytest.raises(DatabaseError, match=r"cannot be read.*::text") as info:
+                    await read()
+                message = str(info.value)
+                assert value.split()[0] not in message or value.startswith("24:"), (how, message)
+        finally:
+            await db.delete(Owners).where(eq(Owners.id, owner.id))
+
+    loop.run(scenario())

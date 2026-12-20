@@ -17,7 +17,7 @@ from decimal import Decimal
 from typing import TypedDict, cast, override
 
 from mizzle.core.compiler import CompiledQuery
-from mizzle.core.errors import QueryError
+from mizzle.core.errors import DatabaseError, QueryError
 from mizzle.core.query.base import (
     Converter,
     Executable,
@@ -135,8 +135,27 @@ def build_plan(
 # -- decoding -------------------------------------------------------------------------
 
 
+# Values PostgreSQL holds and Python cannot (G04). The value is not quoted: the driver's
+# messages can hold it, so they stay on ``.original`` only.
+TIME_24 = (
+    "a time of 24:00:00 cannot be read as a Python time (it ends at 23:59:59.999999); "
+    "select the column ::text"
+)
+UNREADABLE = (
+    "a value cannot be read as a Python value (a BC date, a year past 9999 or a huge "
+    "interval; value hidden); select it ::text"
+)
+
+
 def _from_json(column: ColumnBase, value: Json) -> object:
     """Turn a JSON value back into the column's Python type (before ``column.decode``)."""
+    try:
+        return _parse_json(column, value)
+    except (ValueError, OverflowError) as exc:  # BC, a year past 9999, a huge interval (H36)
+        raise DatabaseError(UNREADABLE, original=exc) from None
+
+
+def _parse_json(column: ColumnBase, value: Json) -> object:
     if value is None:
         return None
     if column.json_decoder is not None:  # point, line, cidr, bit string (C30)
@@ -160,6 +179,8 @@ def _from_json(column: ColumnBase, value: Json) -> object:
     if kind is datetime.date:
         return datetime.date.fromisoformat(text)
     if kind is datetime.time:
+        if text.startswith("24:"):  # Python 3.14's fromisoformat reads it as 00:00 (H36)
+            raise DatabaseError(TIME_24)
         return datetime.time.fromisoformat(text)
     if kind is datetime.timedelta:
         # Same day count as asyncpg's interval codec: a year is 365 days, a month 30.

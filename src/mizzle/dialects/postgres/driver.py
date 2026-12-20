@@ -24,6 +24,7 @@ from collections.abc import (
 )
 from contextlib import asynccontextmanager
 from decimal import Decimal
+from traceback import walk_tb
 from typing import BinaryIO, Self, cast, final
 from urllib.parse import parse_qsl, urlsplit
 
@@ -44,6 +45,7 @@ from mizzle.core.errors import (
 )
 from mizzle.core.errors import ConnectionError as DbConnectionError
 from mizzle.core.query.base import Row
+from mizzle.core.query.relational import TIME_24, UNREADABLE
 from mizzle.dialects.base import (
     CopyFormat,
     CopyOutput,
@@ -142,14 +144,12 @@ def map_error(exc: BaseException, sql: str, server: int | None = None) -> Mizzle
             return DatabaseError(message, sql=sql, original=exc)
         case asyncpg.PostgresError():
             return DatabaseError(exc.message, sql=sql, original=exc)
-        case ValueError() if str(exc).startswith("hour must be in 0..23"):
-            # A time or timetz of 24:00:00, which PostgreSQL allows (G04).
-            return DatabaseError(
-                "a time of 24:00:00 cannot be read as a Python time (it ends at "
-                "23:59:59.999999); select the column ::text",
-                sql=sql,
-                original=exc,
-            )
+        case ValueError() | OverflowError() if _decoding(exc):
+            # A value PostgreSQL holds and Python cannot: 24:00:00, a BC date, a year past
+            # 9999, a huge interval (G04, H37). Messages such as "year 10000 is out of
+            # range" quote the value.
+            time_24 = str(exc).startswith("hour must be in 0..23")
+            return DatabaseError(TIME_24 if time_24 else UNREADABLE, sql=sql, original=exc)
         case _:
             return None
 
@@ -195,6 +195,14 @@ def _needs_newer_server(message: str, sql: str, server: int | None = None) -> st
         if f'AT OR NEAR "{word}"' in near and shape.search(sql):
             return f"{feature} needs PostgreSQL {version} or later"
     return None
+
+
+def _decoding(exc: BaseException) -> bool:
+    """Raised by asyncpg while decoding a result row, not by the caller's own code (nor
+    while encoding parameters: asyncpg raises those as DataError)."""
+    return any(
+        frame.f_code.co_name.endswith("_decode_row") for frame, _ in walk_tb(exc.__traceback__)
+    )
 
 
 _BROKEN_CONNECTION = ("closed", "another operation", "switch to state", "released back")
