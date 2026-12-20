@@ -1102,7 +1102,7 @@ class _Writer:
     def render(self) -> str:
         extra = set(self.snapshot) - {
             *("version", "dialect", "id", "prev_id", "tables", "enums", "schemas"),
-            *("views", "roles"),
+            *("views", "roles", "existing_roles"),  # an existing role is not declared
         }
         self.missing += [f"{k}" for k in sorted(extra)]
         for r in self.snapshot.get("roles", {}).values():

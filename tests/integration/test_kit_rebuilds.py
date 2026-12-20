@@ -896,6 +896,21 @@ async def test_an_identity_min_value_raised_above_its_current_value(kit_url: str
     assert (await fetch_one(kit_url, "INSERT INTO t DEFAULT VALUES RETURNING id"))[0] == 121
 
 
+async def test_an_identity_whose_value_stays_inside_new_bounds_keeps_counting(
+    kit_url: str,
+) -> None:
+    # F07 follow-up: narrowing the bounds restarted the sequence even when its value was
+    # still inside them, so the ids of deleted rows (here 3..5) came back.
+    src = "table t {\n id integer @id @identity(by_default OPTS)\n v text?\n}"
+    await migrated(
+        kit_url,
+        src.replace("OPTS", ""),
+        src.replace("OPTS", ", max_value: 1000"),
+        "INSERT INTO t (v) SELECT 'x' FROM generate_series(1, 5); DELETE FROM t WHERE id > 2",
+    )
+    assert (await fetch_one(kit_url, "INSERT INTO t DEFAULT VALUES RETURNING id"))[0] == 6
+
+
 async def test_a_renamed_not_valid_constraint_is_validated(kit_url: str) -> None:
     # F08: renaming the column renamed the foreign key and the check, and removing not_valid
     # with it emitted only RENAME CONSTRAINT: both stayed NOT VALID.

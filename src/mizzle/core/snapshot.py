@@ -174,6 +174,8 @@ class Snapshot(TypedDict):
     tables: dict[str, TableSnap]  # "schema.name" -> table
     # Absent unless used, so snapshots written before these fields existed compare equal.
     roles: NotRequired[dict[str, RoleSnap]]  # name -> role (managed ones only)
+    # Roles declared existing=True: managed elsewhere, so never dropped (F06). Sorted.
+    existing_roles: NotRequired[list[str]]
     views: NotRequired[dict[str, ViewSnap]]  # "schema.name" -> view
 
 

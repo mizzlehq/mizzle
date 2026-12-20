@@ -9,6 +9,23 @@
 - Added: a [stability policy](https://mizzle.readthedocs.io/en/latest/stability/):
   what is public, versioning, deprecations, and what 1.0 needs.
 - mizzle is now marked Beta.
+- Fixed: migrations that failed on apply: foreign keys whose columns change
+  type, generated columns added or dropped with their sources, LOGGED/UNLOGGED
+  on linked tables, names moving between tables, views and enums, identity
+  bounds. Names longer than 63 bytes are refused.
+- Fixed: `pull` no longer drops foreign keys into schemas outside
+  `schema_filter`, follows `casing`, and reads PostgreSQL 18 NOT ENFORCED.
+- Fixed: `migrate` works without CREATE on the database; a squashed name is
+  never reused; `init`, `.env` and `check --fix` edge cases.
+- Fixed: SQL grouping of JSON operators, NOT EXISTS, `nullable()` and IS
+  NULL; `+` on text helpers; `in_` with `None` and fractions next to integer
+  columns now raise.
+- Fixed: array elements are checked; timetz keeps offset seconds; a server
+  `transaction_timeout` is a `QueryTimeout`.
+- Fixed: `.mizzle` comments inside `( )`, lists over several lines, and
+  error lines.
+- Fixed: Studio read-only blocks more writing functions; the console shows
+  PostgreSQL's own text; domain keys and filters.
 
 ## 0.4.2
 

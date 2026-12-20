@@ -107,6 +107,13 @@ Migrations only go forward. To undo one, generate a new migration that
 changes the schema back. On a development database, `mizzle reset` drops what mizzle
 manages and runs every migration again.
 
+## A name that moves in one migration
+
+A table, view or enum may take the name of one dropped in the same migration. Two cases
+still fail when the migration runs: renaming or moving a table onto the name of a table
+dropped in that migration, and dropping a view that a policy uses so a table can take its
+name. Split such a change into two migrations: drop first, then rename or create.
+
 ## Values of custom() columns
 
 - **No operators for ranges, geometry and other extension types.** `contains`,
@@ -153,6 +160,8 @@ plain select. A `transaction_timeout` on a single query is a `QueryTimeout`.
   signal other backends (a superuser, `pg_read_server_files`...). Connect it as a plain
   role with `SELECT` rights.
 - Composite columns are shown read-only.
+- A key or filter on an array of a domain compares as the domain type, so the domain's
+  check still runs on the value you filter by.
 
 ## Less common server settings
 

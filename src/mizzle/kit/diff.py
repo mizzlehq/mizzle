@@ -987,13 +987,15 @@ def _diff_roles(old: Snapshot, new: Snapshot, plan: _Plan, drop_unlisted: bool) 
         elif prev != role:
             plan.roles.append(AlterRole(role))
     # A live database lists every role on the server: only roles a previous snapshot
-    # managed are ever dropped. Not one a policy still names: it became existing=True (F06).
+    # managed are ever dropped. Not one a policy still names, nor one now declared
+    # existing=True: something else manages it (F06).
     named = {
         r
         for t in new["tables"].values()
         for p in t.get("policies", {}).values()
         for r in p["roles"]
     }
+    named.update(new.get("existing_roles", []))
     if drop_unlisted:
         plan.drop_roles += [DropRole(n) for n in before if n not in after and n not in named]
 

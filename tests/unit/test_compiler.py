@@ -156,3 +156,13 @@ def test_raw_sql_without_values_is_literal() -> None:
         "name ~ '^[a-z]{3,32}$' and data @> '{\"a\": 1}'",
         (),
     )
+
+
+def test_a_placeholder_int_too_big_for_its_column_is_a_clear_error() -> None:
+    # F28 follow-up: a literal too big for an integer column is cast to bigint, but a
+    # placeholder's type is fixed when the query is compiled: the driver failed with a
+    # DataError that hid the value. It is a QueryError naming the column.
+    query = PostgresCompiler().compile(eq(Users.id, placeholder("id")))
+    with pytest.raises(QueryError, match=r"Users\.id.*too big"):
+        query.bind({"id": 3_000_000_000})
+    assert query.bind({"id": 7}).params == (7,)

@@ -934,3 +934,20 @@ def test_a_name_longer_than_postgres_keeps_is_refused(spell: str) -> None:
     to_snapshot(spell.format(L="x" * 62))  # 63 bytes: kept as written
     with pytest.raises(SchemaError, match="is too long"):
         to_snapshot(spell.format(L="é" * 32))
+
+
+def test_a_role_switched_to_existing_is_not_dropped() -> None:
+    # F06 follow-up: a role no policy names, switched to existing=True, was still dropped:
+    # the snapshot did not say it is now managed elsewhere.
+    from mizzle.core.schema.constraints import Role as DbRole
+
+    def schema(reader: DbRole) -> Snapshot:
+        class Docs(Table, name="docs"):
+            id = serial().primary_key()
+
+        return build_snapshot([Docs], dialect, objects=[reader])
+
+    old, new = schema(role("f06_x")), schema(role("f06_x", existing=True))
+    assert new.get("existing_roles") == ["f06_x"]
+    assert diff(old, new) == []
+    assert diff(old, schema(role("f06_y"))) != []  # a removed role is still dropped

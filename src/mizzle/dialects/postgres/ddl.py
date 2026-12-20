@@ -742,13 +742,28 @@ def _alter_identity(step: AlterColumnIdentity, sql_type: str) -> str:
         return identity.get("min_value", low), identity.get("max_value", high)
 
     (old_low, old_high), (new_low, new_high) = bounds(old), bounds(new)
-    flipped = (new["increment"] > 0) != (old["increment"] > 0)
-    if flipped or new_low > old_low or new_high < old_high:
-        # The current value may be on the wrong side of the new bounds, or outside them
-        # (F07): start over, past the rows.
-        # ponytail: also restarts a sequence that was still inside; deleted IDs can return.
-        return f"{col} {' '.join([*actions, 'RESTART'])}{past_rows}"
-    return f"{col} {' '.join(actions)}"
+    keep = f"{col} {' '.join(actions)}"
+    restart = f"{col} {' '.join([*actions, 'RESTART'])}"
+    if (new["increment"] > 0) != (old["increment"] > 0):
+        return f"{restart}{past_rows}"  # on the wrong side now: start over, past the rows
+    if new_low > old_low or new_high < old_high:
+        # F07: a current value outside the new bounds fails the ALTER, so start over, past
+        # the rows. One still inside keeps counting: a restart would reuse deleted ids.
+        seq = f"{sequence}{REGCLASS}"
+        current = (
+            f"coalesce(pg_catalog.pg_sequence_last_value({seq}), "
+            f"(SELECT seqstart FROM pg_catalog.pg_sequence WHERE seqrelid {EQ} {seq}))"
+        )
+        setval = past_rows.removeprefix(";\nSELECT ")
+        return (
+            "DO $mizzle$ BEGIN\n"
+            f"IF {current} OPERATOR(pg_catalog.<) {new_low} "
+            f"OR {current} OPERATOR(pg_catalog.>) {new_high} THEN\n"
+            f"  EXECUTE {literal(escape_backslashes(restart))};\n"
+            f"  PERFORM {setval};\n"
+            f"ELSE\n  EXECUTE {literal(escape_backslashes(keep))};\nEND IF;\nEND $mizzle$"
+        )
+    return keep
 
 
 def _alter_generated(step: AlterColumnGenerated) -> str:

@@ -430,7 +430,11 @@ def _add_enum(snapshot: Snapshot, schema: str, column: ColumnBase) -> None:
 
 
 def _add_role(snapshot: Snapshot, role: Role) -> None:
-    if role.existing:  # managed elsewhere: only referenced by name
+    if role.existing:  # managed elsewhere: only referenced by name, never dropped (F06)
+        names = snapshot.setdefault("existing_roles", [])
+        if role.name not in names:
+            names.append(role.name)
+            names.sort()
         return
     snap = RoleSnap(
         name=role.name,

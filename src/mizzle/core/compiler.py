@@ -108,7 +108,7 @@ class CompiledQuery:
         params = tuple(
             value
             if p is None
-            else (_encode(p.column, values[p.name]) if p.column else values[p.name])
+            else (_bound(p.column, values[p.name]) if p.column else values[p.name])
             for value, p in zip(self.params, self.placeholders, strict=True)
         )
         return CompiledQuery(
@@ -133,6 +133,19 @@ _INT_LIMITS = {
     "bigint": 2**63,
     "bigserial": 2**63,
 }
+
+
+def _bound(column: ColumnBase, value: object) -> object:
+    """A placeholder's value. Its type was fixed at compile time, so an int too big for the
+    integer column cannot be cast as a literal is (F28): a clear error, not a DataError."""
+    limit = _INT_LIMITS.get(column.sql_type)
+    whole = isinstance(value, int) and not isinstance(value, bool)
+    if limit is not None and whole and not -limit <= cast(int, value) < limit:
+        raise QueryError(
+            f"{column.qualified_name} is a {column.sql_type} column; the placeholder "
+            "value is too big for it. Pass it as a literal, or cast() the column"
+        )
+    return _encode(column, value)
 
 
 def _encode(column: ColumnBase, value: object) -> object:
