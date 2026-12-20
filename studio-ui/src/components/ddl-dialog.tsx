@@ -14,6 +14,13 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select"
 import { api, type DdlColumnInput, type DdlOperation, type DdlStatement } from "@/lib/api"
 
 export type DdlKind = "create_table" | "add_column" | "alter_column" | "drop_table" | "drop_column"
@@ -31,6 +38,8 @@ export type ColumnInfo = { name: string; type: string; not_null: boolean; defaul
 type Props = {
   kind: DdlKind
   schema: string
+  /** The schemas a new table may go in (H23). */
+  schemas?: string[]
   table: string
   column?: ColumnInfo
   open: boolean
@@ -65,8 +74,18 @@ const TITLES: Record<DdlKind, string> = {
   drop_column: "Drop column",
 }
 
-export function DdlDialog({ kind, schema, table, column, open, onOpenChange, onApplied }: Props) {
+export function DdlDialog({
+  kind,
+  schema,
+  schemas,
+  table,
+  column,
+  open,
+  onOpenChange,
+  onApplied,
+}: Props) {
   const [tableName, setTableName] = useState(table)
+  const [newSchema, setNewSchema] = useState(schema)
   const [columns, setColumns] = useState<ColumnDraft[]>([emptyColumn()])
   const [draft, setDraft] = useState<ColumnDraft>(
     column ? { ...column, primary_key: false, default: column.default ?? "" } : emptyColumn()
@@ -81,7 +100,7 @@ export function DdlDialog({ kind, schema, table, column, open, onOpenChange, onA
       if (cols.length === 0) return "Add at least one column"
       return {
         operation: "create_table",
-        schema,
+        schema: newSchema,
         name: tableName.trim(),
         columns: cols.map(toInput),
       }
@@ -228,6 +247,27 @@ export function DdlDialog({ kind, schema, table, column, open, onOpenChange, onA
             ))
           ) : kind === "create_table" ? (
             <>
+              {schemas && schemas.length > 1 && (
+                <div className="grid gap-1 text-sm">
+                  <span className="font-medium">Schema</span>
+                  <Select
+                    value={newSchema}
+                    onValueChange={(v) => setNewSchema(String(v))}
+                    items={schemas.map((s) => ({ label: s, value: s }))}
+                  >
+                    <SelectTrigger size="sm" aria-label="Schema">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      {schemas.map((s) => (
+                        <SelectItem key={s} value={s}>
+                          {s}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                </div>
+              )}
               <label className="grid gap-1 text-sm">
                 <span className="font-medium">Table name</span>
                 <Input

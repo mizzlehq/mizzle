@@ -1,7 +1,7 @@
 // node --test src/lib/pg-text.test.ts (Node 24 runs TypeScript as is)
 import assert from "node:assert/strict"
 import { test } from "node:test"
-import { jsonArrayToPg, newRow, toDbText } from "./pg-text.ts"
+import { enteredText, jsonArrayToPg, newRow, toDbText } from "./pg-text.ts"
 
 const column = (type: string) => ({ name: "c", type, not_null: false, default: null })
 
@@ -70,4 +70,11 @@ test("a new row keeps a column named __proto__ (F44)", () => {
   assert.equal(JSON.stringify(newRow(columns, typed)), '{"id":"1","__proto__":"typed"}')
   // Untyped and empty fields are left out, so the default applies.
   assert.equal(JSON.stringify(newRow(columns, new Map([["id", ""]]))), "{}")
+})
+
+test("Enter on an untouched NULL cell keeps it NULL (H20)", () => {
+  assert.equal(enteredText(true, ""), null)
+  assert.equal(enteredText(true, "x"), "x")
+  // An empty string that was opened as one stays an empty string.
+  assert.equal(enteredText(false, ""), "")
 })

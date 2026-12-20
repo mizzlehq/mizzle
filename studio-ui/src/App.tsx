@@ -10,6 +10,7 @@ import { TableSidebar, type View } from "@/components/table-sidebar"
 import { Toaster } from "@/components/ui/sonner"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { ApiError, api, type Meta, type TableInfo, tableKey } from "@/lib/api"
+import { keptSelection, newTableSchema } from "@/lib/selection"
 
 export function App() {
   const [meta, setMeta] = useState<Meta | null>(null)
@@ -24,7 +25,7 @@ export function App() {
       const [m, t] = await Promise.all([api.meta(), api.tables()])
       setMeta(m)
       setTables(t.tables)
-      setSelected((current) => current ?? (t.tables[0] ? tableKey(t.tables[0]) : null))
+      setSelected((current) => keptSelection(current, t.tables.map(tableKey)))
       setError(null)
     } catch (e) {
       setError(
@@ -119,7 +120,8 @@ export function App() {
       {createOpen && (
         <DdlDialog
           kind="create_table"
-          schema="public"
+          schema={newTableSchema(meta?.schemas ?? [], table)}
+          schemas={meta?.schemas}
           table=""
           open
           onOpenChange={(open) => setCreateOpen(open)}

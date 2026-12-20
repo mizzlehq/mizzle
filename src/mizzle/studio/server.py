@@ -65,7 +65,7 @@ from mizzle.core.errors import DatabaseError, MigrationError, MizzleError
 from mizzle.core.query.base import Row
 from mizzle.core.snapshot import ColumnSnap, EnumSnap, TableSnap
 from mizzle.dialects.base import Connection, Dialect, Driver
-from mizzle.dialects.postgres.ddl import SERIAL_TYPES, literal, quote
+from mizzle.dialects.postgres.ddl import SERIAL_TYPES, enum_type, literal, quote
 from mizzle.kit.config import Config
 from mizzle.kit.migrate import apply_statements
 from mizzle.kit.sqltext import first_token, split_statements
@@ -809,7 +809,9 @@ async def _table(
 
 
 async def meta(studio: Studio, _request: Request) -> Response:
-    return JSONResponse({"read_only": studio.read_only, "dialect": studio.dialect.name})
+    return JSONResponse(
+        {"read_only": studio.read_only, "dialect": studio.dialect.name, "schemas": studio.schemas}
+    )
 
 
 async def tables(studio: Studio, _request: Request) -> Response:
@@ -1377,10 +1379,15 @@ async def _current_table(studio: Studio, data: dict[str, object]) -> TableSnap |
     name = data.get(field)
     if not isinstance(schema, str) or not isinstance(name, str):
         return None
-    current = (await studio.load_snapshot()).get((schema, name))
-    if current is None:
-        current = (await studio.load_snapshot(refresh=True)).get((schema, name))
-    return current
+    # Re-read: steps built from a stale snapshot hid data loss and refused real changes (H18).
+    return (await studio.load_snapshot(refresh=True)).get((schema, name))
+
+
+def _enum_names(studio: Studio) -> frozenset[str]:
+    """The enums as a column's type spells them (loaded by ``_current_table``)."""
+    return frozenset(studio.enums) | frozenset(
+        enum_type(e["schema"], e["name"]) for e in studio.enums.values()
+    )
 
 
 def _configured_schema(studio: Studio, data: Mapping[str, object]) -> None:
@@ -1402,7 +1409,8 @@ async def ddl_preview(studio: Studio, request: Request) -> Response:
     """Generate the SQL for an operation without running it (the review screen)."""
     data = await _body(request)
     _configured_schema(studio, data)
-    steps = build_steps(studio.dialect, data, await _current_table(studio, data))
+    current = await _current_table(studio, data)
+    steps = build_steps(studio.dialect, data, current, _enum_names(studio))
     return JSONResponse({"statements": statement_rows(studio.dialect, steps)})
 
 
@@ -1410,7 +1418,8 @@ async def ddl_apply(studio: Studio, request: Request) -> Response:
     _writable(studio)
     data = await _body(request)
     _configured_schema(studio, data)
-    steps = build_steps(studio.dialect, data, await _current_table(studio, data))
+    current = await _current_table(studio, data)
+    steps = build_steps(studio.dialect, data, current, _enum_names(studio))
     # S8-2: tables are named with their schema ("public"."t", never a "$user" schema's t),
     # and everything else in the DDL (a default's uuid_generate_v4(), a type) resolves
     # through the role's own path, as psql would. Only pg_temp is moved, to the end:
