@@ -597,3 +597,46 @@ class Items(Table,name="items"):
     cli(tmp_path, "push", "--force", fails=True)
     with sqlite3.connect(tmp_path / "data.db") as conn:
         assert conn.execute("SELECT id FROM items").fetchone() == (None,)
+
+
+async def test_sqlite_json_array_paths_in_check_constraints() -> None:
+    from mizzle import CheckViolation, Constraint, check, eq, get_path_text
+    from mizzle.sqlite import json
+
+    class Tagged(Table, name="tagged"):
+        data = json[object]()
+
+        @classmethod
+        def config(cls) -> list[Constraint]:
+            return [check("first", eq(get_path_text(cls.data, ["tags", "0"]), "a"))]
+
+    async with await Database.connect("sqlite:///:memory:", schema=[Tagged]) as db:
+        await create_all(db)
+        for tags in (["a"], {"0": "a"}):
+            await db.insert(Tagged).values(data={"tags": tags})
+        for tags in (["b"], {"0": "b"}):
+            with pytest.raises(CheckViolation):
+                await db.insert(Tagged).values(data={"tags": tags})
+
+
+async def test_sqlite_extrema_in_generated_columns() -> None:
+    from mizzle import greatest, least
+
+    class Scores(Table, name="scores"):
+        a = integer()
+        b = integer()
+        c = integer()
+        high = integer().generated_always_as(greatest(a, b, c))
+        low = integer().generated_always_as(least(a, b, c))
+
+    async with await Database.connect("sqlite:///:memory:", schema=[Scores]) as db:
+        await create_all(db)
+        for values, expected in [
+            ((None, 4, 9), (9, 4)),
+            ((7, None, 1), (7, 1)),
+            ((None, None, None), (None, None)),
+        ]:
+            a, b, c = values
+            assert await db.insert(Scores).values(a=a, b=b, c=c).returning(
+                Scores.high, Scores.low
+            ) == [expected]

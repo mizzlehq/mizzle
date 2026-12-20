@@ -137,6 +137,13 @@ class SQLiteCompiler(Compiler):
                     else 2**31
                 )
                 offset = self._json_index(index)
+                if self.inline_literals:
+                    # Schema expressions cannot use subqueries. Exactly one of
+                    # the two paths can match, even for a JSON null.
+                    if len(source) > 1_000_000:
+                        raise QueryError("SQLite JSON path is too large for a schema expression")
+                    source = f"coalesce({source} -> {field}, {source} -> {offset})"
+                    continue
                 source = (
                     f"(SELECT v -> CASE json_type(v) WHEN 'array' THEN {offset} "
                     f"ELSE {field} END FROM (SELECT {source} AS v))"
@@ -199,6 +206,13 @@ class SQLiteCompiler(Compiler):
             fn = "max" if node.name == "greatest" else "min"
             if len(node.args) == 1:
                 return self.visit(node.args[0])
+            if self.inline_literals:
+                # CHECK and generated expressions prohibit subqueries. Replace
+                # missing arguments with another input, preserving all-NULL.
+                args = [self.visit(a) for a in node.args]
+                fallback = f"coalesce({', '.join(args)})"
+                filled = ", ".join(f"ifnull({arg}, {fallback})" for arg in args)
+                return f"{fn}({filled})"
             rows = " UNION ALL ".join(f"SELECT {self.visit(a)} AS v" for a in node.args)
             return f"(SELECT {fn}(v) FROM ({rows}))"
         names = {
