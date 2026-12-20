@@ -99,6 +99,8 @@ class Everything(Table, name="everything"):
 - Every column is nullable until you call `.not_null()`, so its value type is `T | None`.
   `serial` columns are `NOT NULL` already.
 - `timestamp(tz=True)` values always come back as aware datetimes in UTC.
+  A naive datetime you write to one means local time, as in Python: it is converted
+  with the app's time zone. Pass aware datetimes (`datetime.now(UTC)`) to be exact.
 - `precision=` keeps 0 to 6 digits of fractional seconds (default 6).
 - The pgvector types need the `vector` extension. See [Extensions](extensions.md).
 - `tsvector()` and `tsquery()` hold full-text search values as their text (see
