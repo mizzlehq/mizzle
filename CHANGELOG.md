@@ -26,6 +26,20 @@
   error lines.
 - Fixed: Studio read-only blocks more writing functions; the console shows
   PostgreSQL's own text; domain keys and filters.
+- Fixed: a failed migration that adds an enum value can run again; new enum
+  values, identity changes and freed names are applied in a safe order.
+- Fixed: values next to `excluded()`, in integer arrays, `any_()` lists and
+  `in_()` placeholders are checked like other values; raw `sql()` keeps its
+  meaning next to operators; `UNION ... ORDER BY` refuses columns it does not
+  select.
+- Fixed: `copy_into()` raises your rows' own errors; `listen()` reports a
+  dropped notification and closes cleanly; `time` 24:00 gives a clear error.
+- Fixed: `.mizzle` reads `$$` strings, `/* */` comments and `E''` strings
+  inside `( )`.
+- Fixed: the Studio console runs a statement once; Add column can add a
+  primary key.
+- Fixed: `pull` and `push` leave tables with no columns alone; `drop` works
+  for a read-only role.
 
 ## 0.4.2
 
