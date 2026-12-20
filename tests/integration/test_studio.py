@@ -2304,6 +2304,27 @@ def test_console_runs_a_failing_returning_statement_once(client: TestClient) -> 
         _sql(client, "drop table st_once; drop sequence st_once_seq")
 
 
+def test_console_runs_a_query_once_when_a_function_raises_25001(client: TestClient) -> None:
+    # A function inside a query that raised 25001 made the console run the query again
+    # outside a transaction, so nextval() ran twice. Only a statement PostgreSQL refuses
+    # inside a transaction (VACUUM, CREATE DATABASE...) runs again on its own.
+    _sql(
+        client,
+        "drop function if exists st_25001(); drop sequence if exists st_25001_seq; "
+        "create sequence st_25001_seq; "
+        "create function st_25001() returns int language plpgsql as $$ begin "
+        "raise exception 'no' using errcode = '25001'; end $$",
+    )
+    try:
+        sql = "select nextval('st_25001_seq'), st_25001()"
+        response = client.post("/api/sql", json={"sql": sql}, headers=AUTH)
+        assert response.status_code == 400, response.text
+        assert _query(client, "select nextval('st_25001_seq')") == [[2]]
+        assert _query(client, "vacuum") == []  # still runs on its own
+    finally:
+        _sql(client, "drop function st_25001(); drop sequence st_25001_seq")
+
+
 def test_console_shows_postgres_text_for_merge_and_data_modifying_with(
     client: TestClient,
 ) -> None:

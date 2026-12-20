@@ -1090,6 +1090,10 @@ _TX_CONTROL = re.compile(
 # A procedure call or an anonymous block: either may COMMIT, which only works outside a
 # transaction block.
 _RUNS_ALONE = re.compile(r"(?:CALL|DO)\b", re.IGNORECASE)
+# Commands PostgreSQL refuses inside a transaction (VACUUM, CREATE DATABASE, CREATE INDEX
+# CONCURRENTLY, ALTER SYSTEM...). Only these run again on their own after 25001: a query
+# whose function raised 25001 had already run part way (nextval() ran twice).
+_UTILITY = re.compile(r"(?:VACUUM|CREATE|DROP|ALTER|REINDEX|CLUSTER)\b", re.IGNORECASE)
 
 
 def _reject_read_only(statements: Sequence[str]) -> None:
@@ -1298,7 +1302,7 @@ async def run_sql(studio: Studio, request: Request) -> Response:
             async with conn.transaction():
                 return await first_rows(conn, statement)
         except DatabaseError as exc:
-            if exc.sqlstate != _NO_TRANSACTION_BLOCK:
+            if exc.sqlstate != _NO_TRANSACTION_BLOCK or not _UTILITY.match(body):
                 raise
             # VACUUM, CREATE DATABASE, ...: refused before they started, so running them on
             # their own is safe. They return no rows.
