@@ -557,3 +557,43 @@ async def test_sqlite_deferral_is_per_foreign_key() -> None:
         keys = live["tables"]["main.child"]["foreign_keys"]
         assert keys["fk1"].get("initially_deferred")
         assert not keys["fk2"].get("deferrable")
+
+
+def test_sqlite_rowids_survive_adding_and_removing_integer_key(tmp_path: Path) -> None:
+    cli(tmp_path, "init", "--dialect", "sqlite")
+    path = tmp_path / "db/schema.py"
+    original = """from mizzle import Table
+from mizzle.sqlite import integer, text
+class Logs(Table,name="logs"):
+    message=text()
+"""
+    path.write_text(original)
+    cli(tmp_path, "push", "--force")
+    with sqlite3.connect(tmp_path / "data.db") as conn:
+        conn.execute("INSERT INTO logs(rowid,message) VALUES(42,'event')")
+    path.write_text(original + "    id=integer().primary_key()\n")
+    cli(tmp_path, "push", "--force")
+    with sqlite3.connect(tmp_path / "data.db") as conn:
+        assert conn.execute("SELECT id FROM logs").fetchone() == (42,)
+    path.write_text(original)
+    cli(tmp_path, "push", "--force", "--allow-data-loss")
+    with sqlite3.connect(tmp_path / "data.db") as conn:
+        assert conn.execute("SELECT rowid FROM logs").fetchone() == (42,)
+
+
+def test_sqlite_rebuild_cannot_assign_an_id_to_existing_null(tmp_path: Path) -> None:
+    cli(tmp_path, "init", "--dialect", "sqlite")
+    path = tmp_path / "db/schema.py"
+    path.write_text("""from mizzle import Table
+from mizzle.sqlite import integer, text
+class Items(Table,name="items"):
+    label=text()
+    id=integer()
+""")
+    cli(tmp_path, "push", "--force")
+    with sqlite3.connect(tmp_path / "data.db") as conn:
+        conn.execute("INSERT INTO items(label) VALUES('old')")
+    path.write_text(path.read_text().replace("id=integer()", "id=integer().primary_key()"))
+    cli(tmp_path, "push", "--force", fails=True)
+    with sqlite3.connect(tmp_path / "data.db") as conn:
+        assert conn.execute("SELECT id FROM items").fetchone() == (None,)

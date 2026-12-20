@@ -138,10 +138,6 @@ def plan(old: Snapshot, new: Snapshot, resolve: RenameResolver) -> list[Step]:
     return steps + indexes
 
 
-def _implicit_rowid(table: TableSnap) -> bool:
-    return "without_rowid" not in table.get("options", {}) and rowid_column(table) is None
-
-
 def _rowid_alias(table: TableSnap) -> str:
     taken = {identifier_key(c) for c in table["columns"]}
     for alias in ("rowid", "_rowid_", "oid"):
@@ -162,13 +158,32 @@ def _rebuild(step: Rebuild) -> list[str]:
         for n, c in table["columns"].items()
         if "generated" not in c and inverse.get(n, n) in old
     ]
-    if _implicit_rowid(step.before) and _implicit_rowid(table):
-        # A plain INSERT SELECT would renumber rows after deletes. SQLite exposes
-        # the hidden rowid under three names unless a user column shadows them.
-        pairs.append((_rowid_alias(table), _rowid_alias(step.before)))
+    identity = rowid_column(table)
+    if (
+        "without_rowid" not in step.before.get("options", {})
+        and "without_rowid" not in table.get("options", {})
+        and not any(dest == identity for dest, _ in pairs)
+    ):
+        # Preserve gaps after deletes, even when the rowid gains or loses
+        # an explicit INTEGER PRIMARY KEY name.
+        pairs.append(
+            (
+                identity or _rowid_alias(table),
+                rowid_column(step.before) or _rowid_alias(step.before),
+            )
+        )
     if not pairs:
         raise MigrationError(f"rebuilding {name} has no columns to copy, use a custom migration")
-    source = ", ".join("src." + quote(src) for _, src in pairs)
+
+    def copy_value(dest: str, src: str) -> str:
+        ref = "src." + quote(src)
+        if dest == identity and src in old and not old[src]["not_null"]:
+            # NULL in an INTEGER PRIMARY KEY silently generates a new ID.
+            # Use a non-integer sentinel so SQLite aborts the copy instead.
+            return f"ifnull({ref}, 'NULL primary key')"
+        return ref
+
+    source = ", ".join(copy_value(dest, src) for dest, src in pairs)
     sequence: list[str] = []
     if any(c["type"] == "INTEGER AUTOINCREMENT" for c in table["columns"].values()):
         # Copy the historical high-water mark even if the largest row was deleted.
