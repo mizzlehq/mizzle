@@ -57,6 +57,7 @@ async def test_apply_statements_transactional_runs_once() -> None:
         "CREATE TABLE a (id int)",
         "CREATE TABLE b (id int)",
         "insert history",
+        "RESET search_path",  # H40
     ]
 
 
@@ -76,5 +77,6 @@ async def test_apply_statements_batches_around_nontransactional() -> None:
         "ALTER TYPE t ADD VALUE 'x'",
         "CREATE TABLE d (id int)",
         "insert history",
+        "RESET search_path",  # H40
     ]
     assert fake.transactions == 2  # two transactional batches; the odd one runs alone
