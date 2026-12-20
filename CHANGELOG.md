@@ -40,6 +40,16 @@
   primary key.
 - Fixed: `pull` and `push` leave tables with no columns alone; `drop` works
   for a read-only role.
+- Fixed: `migrate` never applies a migration twice: the history table is
+  always schema-qualified and recorded with the last batch; `search_path` set
+  by one migration no longer reaches the next.
+- Fixed: values next to integer math, aggregates and `excluded()` are typed
+  and checked; `sql()` slots keep their grouping; joins of same-named tables
+  in two schemas.
+- Fixed: migrations that rename, swap or reuse names, and narrow identities.
+- Fixed: Studio's structure editor reads the live table; an untouched NULL
+  cell stays NULL.
+- Fixed: the language server survives bad messages; `.mizzle` error lines.
 
 ## 0.4.2
 
