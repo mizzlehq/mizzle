@@ -32,7 +32,7 @@ import enum
 import inspect
 import re
 import types
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Literal, cast, final
 
@@ -79,13 +79,14 @@ from mizzle.kit.snapshot import _truncate, build_snapshot  # pyright: ignore[rep
 type SchemaObject = Role | ColumnBase
 _DIALECT = PostgresDialect()
 
-_TOKEN = re.compile(
-    r"""(?P<nl>\n)|(?P<ws>[ \t\r]+)|(?P<comment>//[^\n]*)
+_TOKENS = r"""(?P<nl>\n)|(?P<ws>[ \t\r]+)|(?P<comment>COMMENT[^\n]*)
     |(?P<str>"(?:[^"\\\n]|\\.)*"|'(?:[^'\n]|'')*')|(?P<quoted>`(?:[^`\n]|``)*`)
     |(?P<num>\d+(?:\.\d+)?)|(?P<name>[A-Za-z_][A-Za-z0-9_]*)
-    |(?P<op>->|@@|::|[@{}()\[\],?.:;=+*/<>!|%#~&^$-])""",
-    re.VERBOSE,
-)
+    |(?P<op>->|@@|::|[@{}()\[\],?.:;=+*/<>!|%#~&^$-])"""
+_TOKEN = re.compile(_TOKENS.replace("COMMENT", "//"), re.VERBOSE)
+# Inside ( ) the text is SQL: -- starts a comment there (left out of the SQL), // does not
+# (F34, F35).
+_SQL_TOKEN = re.compile(_TOKENS.replace("COMMENT", "--"), re.VERBOSE)
 # Common short names for the builders in mizzle.pg.
 _ALIASES = {
     "int": "integer",
@@ -190,6 +191,21 @@ class _Parsed:
     roles: list[tuple[str, _Attrs, int]] = field(default_factory=list[tuple[str, _Attrs, int]])
 
 
+def _scan(text: str, depth: int = 0) -> Iterator[re.Match[str]]:
+    """The tokens of text that starts inside ``depth`` ( ); unreadable characters are
+    skipped."""
+    at = 0
+    while at < len(text):
+        m = (_SQL_TOKEN if depth > 0 else _TOKEN).match(text, at)
+        if m is None:
+            at += 1
+            continue
+        if m.lastgroup == "op" and m.group() in "()":
+            depth += 1 if m.group() == "(" else -1
+        yield m
+        at = m.end()
+
+
 def _unquote(text: str) -> str:
     if text.startswith("`"):
         return text[1:-1].replace("``", "`")
@@ -198,17 +214,20 @@ def _unquote(text: str) -> str:
 
 @final
 class _Parser:
-    def __init__(self, text: str, path: str) -> None:
+    def __init__(self, text: str, path: str, line: int = 1, depth: int = 0) -> None:
+        text = text.removeprefix("\ufeff")  # (F40)
         self.text: str = text
         self.path: str = path
         self.pos: int = 0
         self.toks: list[_Tok] = []
-        line, at = 1, 0
+        at = 0
         while at < len(text):
-            m = _TOKEN.match(text, at)
+            m = (_SQL_TOKEN if depth > 0 else _TOKEN).match(text, at)
             if m is None:
                 raise self.error(line, f"unexpected character {text[at]!r}")
             kind = cast(str, m.lastgroup)
+            if kind == "op" and m.group() in "()":
+                depth += 1 if m.group() == "(" else -1
             if kind not in ("ws", "comment"):
                 self.toks.append(_Tok(kind, m.group(), line, m.start(), m.end()))
             line += kind == "nl"
@@ -235,7 +254,7 @@ class _Parser:
     def expect(self, text: str) -> _Tok:
         tok = self.next()
         if tok.text != text or tok.kind not in ("op", "name"):
-            found = "end of line" if tok.kind == "nl" else repr(tok.text) or "end of file"
+            found = {"nl": "end of line", "eof": "end of file"}.get(tok.kind, repr(tok.text))
             raise self.error(tok.line, f"expected {text!r}, found {found}")
         return tok
 
@@ -259,7 +278,8 @@ class _Parser:
             self.pos += 1
 
     def raw(self) -> str:
-        """The source text between balanced ( ), after the opening one."""
+        """The source text between balanced ( ), after the opening one, without its --
+        comments: on the last line one would comment out the ")" the DDL adds (F34)."""
         depth, first = 1, self.peek()
         while True:
             tok = self.next()
@@ -268,7 +288,10 @@ class _Parser:
             if tok.kind == "op":
                 depth += (tok.text == "(") - (tok.text == ")")
             if depth == 0:
-                return self.text[first.start : tok.start].strip()
+                text = ""
+                for m in _scan(self.text[first.start : tok.start], 1):
+                    text = text.rstrip(" \t") if m.lastgroup == "comment" else text + m.group()
+                return text.strip()
 
     def attrs(self, into: _Attrs) -> None:
         while self.accept("@"):
@@ -438,26 +461,30 @@ def _items(raw: str | None, path: str, line: int) -> list[tuple[str, str | None]
     """``a, b: 5, c: "x"`` -> [("a", None), ("b", "5"), ("c", '"x"')]."""
     if not raw:
         return []
-    parser = _Parser(raw, path)
+    # Lines count from the line of the ( ) (F37), and a list may span lines (F38).
+    parser = _Parser(raw, path, line, depth=1)
     items: list[tuple[str, str | None]] = []
-    while parser.peek().kind != "eof":
+    while True:
+        parser.skip_lines()
+        if parser.peek().kind == "eof":
+            return items
         tok = parser.next()
         if tok.kind in ("str", "quoted") and tok.text[0] in '"`':
             key = _unquote(tok.text)
         elif tok.kind in ("name", "num"):
             key = tok.text
         else:
-            raise SchemaError(f"{path}:{line}: unexpected {tok.text!r} in ({raw})")
+            raise parser.error(tok.line, f"unexpected {tok.text!r} in ({raw.strip()})")
         value: str | None = None
         if parser.accept(":"):
-            start = parser.peek().start
-            while parser.peek().kind != "eof" and parser.peek().text != ",":
-                parser.next()
-            value = raw[start : parser.peek().start].strip()
+            start = end = parser.peek().start
+            while parser.peek().kind not in ("eof", "nl") and parser.peek().text != ",":
+                end = parser.next().end
+            value = raw[start:end]
         items.append((key, value))
+        parser.skip_lines()
         if parser.peek().kind != "eof":
             parser.expect(",")
-    return items
 
 
 def _string(raw: str | None, path: str, line: int, what: str) -> str:
@@ -510,9 +537,30 @@ class _Builder:
             self.specs[key] = t
         self.classes: dict[str, type[Table]] = {}
         self.attr_of: dict[str, dict[str, str]] = {}  # table -> column -> Python attribute
+        self.index_lines: dict[str, int] = {}  # index name -> its @@index line
 
     def error(self, line: int, message: str) -> SchemaError:
         return SchemaError(f"{self.path}:{line}: {message}")
+
+    def located(self, exc: SchemaError, line: int | None = None) -> SchemaError:
+        """An error from mizzle's builders at the line it is about, naming the table and
+        column as the file does, not as the Python class (F39)."""
+        message = str(exc)
+        if message.startswith(f"{self.path}:"):
+            return exc
+        if line is not None:
+            return self.error(line, message)
+        word = message.partition(" ")[0].removesuffix(":")  # OrderItems.b, t, index
+        for key, spec in self.specs.items():
+            cls = self.classes[key].__name__
+            if word in (cls, spec.name):
+                return self.error(spec.line, key + message[len(word) :])
+            for c in spec.columns:
+                if word == f"{cls}.{self.attr_of[key][c.name]}":
+                    return self.error(c.line, f"{key}.{_name(c.name)}{message[len(word) :]}")
+        if (m := re.match(r"index '(.*?)'", message)) and m.group(1) in self.index_lines:
+            return self.error(self.index_lines[m.group(1)], message)
+        return exc
 
     def check_attrs(self, attrs: _Attrs, allowed: set[str], line: int, where: str) -> None:
         if unknown := [a for a in attrs if a not in allowed]:
@@ -563,9 +611,12 @@ class _Builder:
                 self.check_attrs(c.attrs, set(), c.line, f"view column {c.name!r}")
                 if c.ref is not None:
                     raise self.error(c.line, f"view column {c.name!r} takes no -> reference")
-            body[attr_of[c.name]] = (
-                self.column(c, name) if spec.kind == "table" else self.typed(c, name)
-            )
+            try:
+                body[attr_of[c.name]] = (
+                    self.column(c, name) if spec.kind == "table" else self.typed(c, name)
+                )
+            except SchemaError as exc:
+                raise self.located(exc, c.line) from exc
         makers = [self.directive(key, spec, d) for d in spec.directives]
         unnamed_checks = 0
         for d, maker in zip(spec.directives, makers, strict=True):
@@ -579,7 +630,13 @@ class _Builder:
             def cols(names: Sequence[str]) -> list[ColumnBase]:
                 return [cast(ColumnBase, getattr(cls, attr_of[n])) for n in names]
 
-            return [m.make(cols) for m in makers]
+            made: list[Constraint] = []
+            for m in makers:
+                try:
+                    made.append(m.make(cols))
+                except SchemaError as exc:
+                    raise self.located(exc, m.d.line) from exc
+            return made
 
         if makers:
             body["config"] = classmethod(config)
@@ -924,6 +981,7 @@ class _Maker:
         if name is None:
             suffix = "key" if "unique" in d.attrs else "idx"
             name = _made_name(f"{self.spec.name}_{'_'.join(self.columns)}_{suffix}")
+        b.index_lines[name] = d.line
         nulls = self.flags(("nulls_not_distinct",))
         item = (unique_index if self.flags(("unique",))["unique"] else index)(name, **nulls)
         ops = _items(d.attrs.get("ops"), b.path, d.line)
@@ -976,8 +1034,12 @@ def load(text: str, path: str = "schema.mizzle") -> list[type[Table]]:
 
 
 def to_snapshot(text: str, path: str = "schema.mizzle") -> Snapshot:
-    tables, objects = load_schema(text, path)
-    return build_snapshot(tables, PostgresDialect(), objects=objects)
+    builder = _Builder(path, _Parser(text, path).parse())
+    tables, objects = builder.build()
+    try:
+        return build_snapshot(tables, PostgresDialect(), objects=objects)
+    except SchemaError as exc:
+        raise builder.located(exc) from exc
 
 
 def to_python(text: str, path: str = "schema.mizzle") -> str:
@@ -1372,6 +1434,7 @@ def format_mizzle(text: str, path: str = "schema.mizzle") -> str:
     the columns of a table lined up, at most one blank line in a row. Text inside ( ) is
     SQL and stays as written. A file that does not load is an error; the result is checked
     to describe the same schema."""
+    text = text.removeprefix("\ufeff")  # (F40)
     before = to_snapshot(text, path)
     out: list[tuple[str, bool]] = []  # (line, kept as written)
     group: list[tuple[int, str, list[str]]] = []  # a run of column lines: (index, indent, parts)
@@ -1387,15 +1450,23 @@ def format_mizzle(text: str, path: str = "schema.mizzle") -> str:
             out[i] = (indent + " ".join(padded), False)
         group.clear()
 
+    def track(kind: str, tok: str) -> None:
+        nonlocal parens, braces
+        if kind == "op" and tok in "()":
+            parens += 1 if tok == "(" else -1
+        elif kind == "op" and tok in "{}" and parens == 0:
+            braces += 1 if tok == "{" else -1
+
     for raw in text.split("\n"):
         if parens > 0:  # inside ( ): SQL, as written
             flush()
             out.append((raw, True))
-            parens += _paren_change(raw)
+            for m in _scan(raw, parens):  # a { or } after the ")" counts too (F36)
+                track(cast(str, m.lastgroup), m.group())
             continue
         parts: list[str] = []  # the line's words; text inside ( ) stays in one word
         depth, first, gap = braces, "", True
-        for m in _TOKEN.finditer(raw):
+        for m in _scan(raw):
             kind, tok = cast(str, m.lastgroup), m.group()
             if kind == "comment":
                 tok = tok.rstrip()
@@ -1410,11 +1481,7 @@ def format_mizzle(text: str, path: str = "schema.mizzle") -> str:
             else:
                 parts[-1] += tok
             gap = False
-            if kind == "op" and tok in "(){}":
-                if tok in "()":
-                    parens += 1 if tok == "(" else -1
-                elif parens == 0:
-                    braces += 1 if tok == "{" else -1
+            track(kind, tok)
         if not parts:
             flush()
             out.append(("", False))
@@ -1451,11 +1518,3 @@ def format_mizzle(text: str, path: str = "schema.mizzle") -> str:
     if {**after, "id": ""} != {**before, "id": ""}:  # pragma: no cover - a formatter bug
         raise SchemaError(f"{path}: formatting would change the schema; please report this")
     return formatted
-
-
-def _paren_change(line: str) -> int:
-    change = 0
-    for m in _TOKEN.finditer(line):
-        if m.lastgroup == "op" and m.group() in "()":
-            change += 1 if m.group() == "(" else -1
-    return change
