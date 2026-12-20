@@ -749,16 +749,15 @@ def _alter_identity(step: AlterColumnIdentity, sql_type: str) -> str:
     if new_low > old_low or new_high < old_high:
         # F07: a current value outside the new bounds fails the ALTER, so start over, past
         # the rows. One still inside keeps counting: a restart would reuse deleted ids.
-        seq = f"{sequence}{REGCLASS}"
-        current = (
-            f"coalesce(pg_catalog.pg_sequence_last_value({seq}), "
-            f"(SELECT seqstart FROM pg_catalog.pg_sequence WHERE seqrelid {EQ} {seq}))"
-        )
+        # last_value from the sequence itself: pg_sequence_last_value() is NULL until the
+        # next nextval after a setval(..., false) or RESTART, and the ALTER checks it (G37).
         setval = past_rows.removeprefix(";\nSELECT ")
         return (
-            "DO $mizzle$ BEGIN\n"
-            f"IF {current} OPERATOR(pg_catalog.<) {new_low} "
-            f"OR {current} OPERATOR(pg_catalog.>) {new_high} THEN\n"
+            "DO $mizzle$ DECLARE current pg_catalog.int8; BEGIN\n"
+            f"EXECUTE pg_catalog.format('SELECT last_value FROM %s', {sequence}{REGCLASS}) "
+            "INTO current;\n"
+            f"IF current OPERATOR(pg_catalog.<) {new_low} "
+            f"OR current OPERATOR(pg_catalog.>) {new_high} THEN\n"
             f"  EXECUTE {literal(escape_backslashes(restart))};\n"
             f"  PERFORM {setval};\n"
             f"ELSE\n  EXECUTE {literal(escape_backslashes(keep))};\nEND IF;\nEND $mizzle$"
@@ -880,7 +879,13 @@ def render_step(step: Step) -> Statement:
 
     match step:
         case CreateSchema(name=name):
-            return Statement(f"CREATE SCHEMA IF NOT EXISTS {quote(name)}")
+            # CREATE SCHEMA IF NOT EXISTS checks CREATE on the database even when the schema
+            # exists: a role owning a schema a DBA made could not migrate (F12, G18).
+            return Statement(
+                "DO $mizzle$ BEGIN IF NOT EXISTS (SELECT FROM pg_catalog.pg_namespace WHERE "
+                f"nspname {EQ} {literal(name)}) THEN CREATE SCHEMA {quote(name)}; END IF; "
+                "END $mizzle$"
+            )
         case CreateEnum(enum=enum):
             values = ", ".join(literal(v) for v in enum["values"])
             return Statement(

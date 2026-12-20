@@ -188,7 +188,10 @@ def _guard_data_loss(steps: Sequence[Step], allow: bool) -> None:
 
 def lock_warnings(steps: Sequence[Step]) -> list[str]:
     """The steps that lock a table that exists already for as long as it is big."""
+    from mizzle.core.steps import CreateView  # a new materialized view's indexes (G42)
+
     created = {(s.table["schema"], s.table["name"]) for s in steps if isinstance(s, CreateTable)}
+    created |= {(s.view["schema"], s.view["name"]) for s in steps if isinstance(s, CreateView)}
     return [
         f"{s.describe()}: {hint}"
         for s in steps

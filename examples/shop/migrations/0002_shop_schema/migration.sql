@@ -45,7 +45,7 @@
 -- create policy notifications_support on notifications
 DO $mizzle$ BEGIN IF NOT EXISTS (SELECT FROM pg_catalog.pg_roles WHERE rolname OPERATOR(pg_catalog.=) 'shop_support') THEN CREATE ROLE "shop_support"; END IF; ALTER ROLE "shop_support" NOLOGIN NOCREATEDB NOCREATEROLE INHERIT; END $mizzle$;
 -- mizzle:breakpoint
-CREATE SCHEMA IF NOT EXISTS "shop_audit";
+DO $mizzle$ BEGIN IF NOT EXISTS (SELECT FROM pg_catalog.pg_namespace WHERE nspname OPERATOR(pg_catalog.=) 'shop_audit') THEN CREATE SCHEMA "shop_audit"; END IF; END $mizzle$;
 -- mizzle:breakpoint
 CREATE TYPE "user_role" AS ENUM ('customer', 'seller', 'admin');
 -- mizzle:breakpoint

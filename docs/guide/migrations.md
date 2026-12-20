@@ -30,8 +30,9 @@ CREATE TABLE "users" (
 
 `migrate` records applied migrations in `__mizzle_migrations`. Each migration runs in its
 own transaction: it applies fully or not at all. (One exception: `ALTER TYPE ... ADD VALUE`
-for a new enum value runs on its own, since PostgreSQL cannot use the value in the
-transaction that adds it.) Running `migrate` again prints `Database is up to date.`
+for a new enum value runs on its own, first, since PostgreSQL cannot use the value in the
+transaction that adds it. It can run again, so a migration that fails later can be fixed
+and run again.) Running `migrate` again prints `Database is up to date.`
 
 `migrate` raises `MigrationTampered` when a `migration.sql` changed after it was applied:
 restore the file and put the change in a new migration. It also stops when a migration

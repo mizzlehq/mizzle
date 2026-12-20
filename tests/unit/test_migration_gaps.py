@@ -68,7 +68,8 @@ def test_table_moves_use_the_rename_resolver() -> None:
         diff(old, new, StrictRenames())
     moved = diff(old, new, StrictRenames({"one.a": "two.a"}))
     assert [s.sql for s in dialect.render(moved)] == [
-        'CREATE SCHEMA IF NOT EXISTS "two"',
+        "DO $mizzle$ BEGIN IF NOT EXISTS (SELECT FROM pg_catalog.pg_namespace WHERE nspname "
+        "OPERATOR(pg_catalog.=) 'two') THEN CREATE SCHEMA \"two\"; END IF; END $mizzle$",
         'ALTER TABLE "one"."a" SET SCHEMA "two"',
     ]
 

@@ -770,7 +770,9 @@ def test_lock_warnings_name_steps_that_block_an_existing_table() -> None:
         AddForeignKey("public", "posts", fk),
         AddPrimaryKey("public", "posts", {"name": "posts_pkey", "columns": ["id"]}),
         SetTableLogged("public", "posts", unlogged=True),
-        AddColumn("public", "posts", {**column, "default": "now()"}),  # stable: no
+        AddColumn(
+            "public", "posts", {**column, "type": "timestamptz", "default": "now()"}
+        ),  # stable: no
         AddColumn("public", "posts", {**column, "default": "gen_random_uuid()"}),
         AlterColumnCollation("public", "posts", "title", "text", "C"),
         AlterColumnIdentity(
@@ -993,3 +995,55 @@ def test_url_target_decodes_the_database_name() -> None:
     from mizzle.kit.cli import _url_target
 
     assert _url_target("postgresql://u@db%2Dhost:5/rv2%5Fcli%5Fe") == ("db-host:5", "rv2_cli_e")
+
+
+@pytest.mark.parametrize("sql_type", ["serial", "smallserial", "bigserial"])
+def test_adding_a_serial_column_warns_of_a_rewrite(sql_type: str) -> None:
+    # G19: ADD COLUMN serial fills every row from the sequence (relfilenode changes), but
+    # without a default in the snapshot no warning was given.
+    from mizzle.kit.cli import lock_warnings
+    from mizzle.kit.dsl import to_snapshot
+
+    old = to_snapshot("table t {\n id integer\n}")
+    new = to_snapshot(f"table t {{\n id integer\n n {sql_type}\n}}")
+    assert lock_warnings(diff(old, new)) == [
+        "add column t.n: rewrites the table while it blocks reads and writes"
+    ]
+
+
+def test_an_index_on_a_new_materialized_view_gives_no_lock_warning() -> None:
+    # G42: only CreateTable targets counted as new, so an index on a materialized view made
+    # in the same migration was told to use CREATE INDEX CONCURRENTLY.
+    from mizzle.kit.cli import lock_warnings
+    from mizzle.kit.dsl import to_snapshot
+
+    old = to_snapshot("table t {\n id serial @id\n}")
+    new = to_snapshot(
+        "table t {\n id serial @id\n}\n"
+        "view mv @materialized {\n id integer\n @@index(id)\n} as (SELECT id FROM t)"
+    )
+    assert lock_warnings(diff(old, new)) == []
+
+
+@pytest.mark.parametrize("existing", [False, True])
+def test_a_role_name_longer_than_postgres_keeps_is_refused(existing: bool) -> None:
+    # G41: a policy TO a 70-byte role (or an existing role that long) was kept as written,
+    # so the policy drifted on every generate: PostgreSQL stores the shortened name.
+    from mizzle.core.schema.constraints import Role as DbRole
+
+    def schema(name: str) -> Snapshot:
+        reader: DbRole | str = role(name, existing=True) if existing else name
+
+        class Docs(Table, name="docs"):
+            id = serial().primary_key()
+
+            @classmethod
+            @override
+            def config(cls) -> list[Constraint]:
+                return [rls(), policy("p", to=[reader], using=sql("true"))]
+
+        return build_snapshot([Docs], dialect)
+
+    schema("r" * 63)
+    with pytest.raises(SchemaError, match="is too long"):
+        schema("r" * 64)

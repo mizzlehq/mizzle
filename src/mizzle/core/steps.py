@@ -79,6 +79,7 @@ _VOLATILE = re.compile(
     r"\s*\(",
     re.IGNORECASE,
 )
+_SERIAL = ("smallserial", "serial", "bigserial")
 _REWRITE = "rewrites the table while it blocks reads and writes"
 _SCAN_ALL = "checks every row while it blocks reads and writes"
 _SCAN_WRITES = "checks every row while it blocks writes"
@@ -253,7 +254,8 @@ class AddColumn(Step):
     @override
     def lock_hint(self) -> str | None:
         c = self.column
-        if "identity" in c or c.get("generated", {}).get("stored"):
+        # A serial column fills every row from its sequence (G19).
+        if "identity" in c or c.get("generated", {}).get("stored") or c["type"] in _SERIAL:
             return _REWRITE
         default = c["default"]
         return _REWRITE if default is not None and _VOLATILE.search(default) else None

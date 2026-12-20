@@ -264,13 +264,14 @@ def build_snapshot(
 def _check_name_lengths(snapshot: Snapshot, dialect: Dialect) -> None:
     """The database would shorten a longer name, so the schema never matched it (F09).
     Generated names are shortened already (``_truncate``): this catches given ones."""
-    names = [*snapshot["schemas"], *snapshot.get("roles", {})]
+    names = [*snapshot["schemas"], *snapshot.get("roles", {}), *snapshot.get("existing_roles", [])]
     names += [e["name"] for e in snapshot["enums"].values()]
     for view in snapshot.get("views", {}).values():
         names += [view["name"], *view["columns"], *view.get("indexes", {})]
     for t in snapshot["tables"].values():
         names += [t["name"], *t["columns"], *t["indexes"], *t["uniques"], *t["checks"]]
         names += [*t["foreign_keys"], *t.get("policies", {})]
+        names += [r for p in t.get("policies", {}).values() for r in p["roles"]]  # (G41)
         if t["primary_key"]:
             names.append(t["primary_key"]["name"])
     for name in names:
