@@ -234,4 +234,4 @@ export function editText(value: unknown): string {
   return String(value)
 }
 
-export { jsonArrayToPg, toDbText } from "./pg-text"
+export { jsonArrayToPg, newRow, toDbText } from "./pg-text"

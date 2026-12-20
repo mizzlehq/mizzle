@@ -116,6 +116,10 @@ _READ_ONLY_DENIED_CALLS = re.compile(
     r"|pg_notify|pg_\w*replication_slot\w*|pg_logical_\w+|pg_log_backend_memory_contexts"
     r"|lo_import|lo_export|dblink|dblink_exec|pg_file_write|pg_file_rename|pg_file_unlink"
     r"|query_to_xml\w*"
+    # PostgreSQL 18 statistics and index maintenance write persistently (F41).
+    r"|pg_restore_relation_stats|pg_restore_attribute_stats|pg_clear_relation_stats"
+    r"|pg_clear_attribute_stats|brin_summarize_new_values|brin_summarize_range"
+    r"|brin_desummarize_range|gin_clean_pending_list"
     # These run a query given as text, so any blocked call hides inside the string (C2).
     r"|ts_stat|ts_rewrite|cursor_to_xml\w*)\b"
     r"|\bU&\"",
@@ -403,13 +407,13 @@ def _relation(table: TableSnap) -> str:
     return f"{quote(table['schema'])}.{quote(table['name'])}"
 
 
-def _cast_type(column: ColumnSnap, base: str) -> str:
+def _cast_type(type_name: str, base: str) -> str:
     """The column's type without its modifier. An explicit CAST to varchar(5) or
     numeric(5,2) cuts or rounds the value silently, so an insert stored "qwert" and a key
     filter matched the wrong row (C4). Without it, the column's own assignment and
     comparison check the value."""
     # Introspected types come from format_type(), which already quotes when needed.
-    full = SERIAL_TYPES.get(column["type"], column["type"])
+    full = SERIAL_TYPES.get(type_name, type_name)
     bare = _TYPMOD.sub(lambda m: m.group(0) if m.group(0).startswith('"') else "", full)
     # Array suffixes only: a "[]" inside a quoted name ("a[]b") is part of the name (S7-6).
     arrays = 0
@@ -507,7 +511,9 @@ WHERE t.typtype OPERATOR(pg_catalog.<>) 'd' AND t.typcategory OPERATOR(pg_catalo
 _JSON_TYPE = re.compile(r"jsonb?")
 
 
-def _param(params: list[object], column: ColumnSnap, value: object, base: str) -> str:
+def _param(params: list[object], type_name: str, value: object, base: str) -> str:
+    """``value`` cast to ``type_name``: the column's type for a value written,
+    ``_compared_type`` for one compared."""
     if not _JSON_TYPE.fullmatch(base) and isinstance(value, dict | list):
         # S4-8: an array (or a composite in a filter) as the grid has it (to_jsonb's JSON).
         # Its text form is not the type's input syntax ("[1, 2]"), so the server's own
@@ -516,10 +522,17 @@ def _param(params: list[object], column: ColumnSnap, value: object, base: str) -
         return (
             "(SELECT x.v FROM pg_catalog.jsonb_to_record(pg_catalog.jsonb_build_object("
             f"'v', ${len(params)}::pg_catalog.text::pg_catalog.jsonb)) "
-            f"AS x(v {_cast_type(column, base)}))"
+            f"AS x(v {_cast_type(type_name, base)}))"
         )
     params.append(_as_text(value))
-    return f"CAST(${len(params)}::pg_catalog.text AS {_cast_type(column, base)})"
+    return f"CAST(${len(params)}::pg_catalog.text AS {_cast_type(type_name, base)})"
+
+
+def _compared_type(column: ColumnSnap, base: str) -> str:
+    """F43: a key or filter value is cast to the base type, so a domain's CHECK does not run
+    on it (a key failing a NOT VALID check could not be edited). An array of a domain keeps
+    its own type: its = has no cast to the base type's array."""
+    return column["type"] if column["type"].endswith("[]") else base
 
 
 def _compare(op: str, ref: str, value: str, ops: Ops | None) -> str:
@@ -553,7 +566,8 @@ def _where(
         ref = f"t.{quote(column['name'])}"
         op = f.get("op")
         if isinstance(op, str) and op in _COMPARE:
-            value = _param(params, column, f.get("value"), base[column["name"]])
+            b = base[column["name"]]
+            value = _param(params, _compared_type(column, b), f.get("value"), b)
             parts.append(_compare(op, ref, value, ops.get(column["name"])))
         elif op in ("like", "ilike"):
             params.append(_as_text(f.get("value")) or "")
@@ -582,12 +596,13 @@ def _key_match(
     values = _object(key_values, "key")
     if set(values) != set(pk["columns"]):
         raise StudioError(f"key must give exactly the primary key columns {pk['columns']}")
-    return " AND ".join(
-        _compare(
-            "eq", f"t.{quote(c)}", _param(params, _column(table, c), values[c], base[c]), ops.get(c)
+    parts: list[str] = []
+    for c in pk["columns"]:
+        to = _compared_type(_column(table, c), base[c])
+        parts.append(
+            _compare("eq", f"t.{quote(c)}", _param(params, to, values[c], base[c]), ops.get(c))
         )
-        for c in pk["columns"]
-    )
+    return " AND ".join(parts)
 
 
 # S4-9: built-in types with no default ordering (and arrays of them).
@@ -984,7 +999,7 @@ async def insert_row(studio: Studio, request: Request) -> Response:
         columns = [_column(table, c) for c in values]
         names = ", ".join(quote(c["name"]) for c in columns)
         placeholders = ", ".join(
-            _param(params, c, values[c["name"]], base[c["name"]]) for c in columns
+            _param(params, c["type"], values[c["name"]], base[c["name"]]) for c in columns
         )
         sql = f"INSERT INTO {target} ({names}) VALUES ({placeholders}) RETURNING {returning}"
     else:
@@ -1008,7 +1023,7 @@ async def update_row(studio: Studio, request: Request) -> Response:
     match = _key_match(table, base, body.get("key"), params, studio.operators(table))
     key_params = list(params)  # the key's placeholders come first, so ``match`` reuses them
     sets = ", ".join(
-        f"{quote(c['name'])} = {_param(params, c, values[c['name']], base[c['name']])}"
+        f"{quote(c['name'])} = {_param(params, c['type'], values[c['name']], base[c['name']])}"
         for c in (_column(table, name) for name in values)
     )
     target = f"{_relation(table)} AS t"
@@ -1088,6 +1103,76 @@ def _reject_read_only(statements: Sequence[str]) -> None:
             raise StudioError(f"{call.group(0)} is not allowed in read-only mode", 403)
 
 
+# F42: a plain query's rows as PostgreSQL's own text, as the grid reads them. The driver's
+# Python values failed (a BC date, year 10000, 24:00) or changed (an interval, infinity,
+# jsonb digits, a real). to_json gives the names (duplicates kept) and keeps integers and
+# booleans JSON; every other value is the column's text from the record's.
+_CONSOLE_ROW = (
+    "SELECT pg_catalog.to_json(mizzle_row.*)::pg_catalog.text, "
+    "pg_catalog.record_out(mizzle_row.*)::pg_catalog.text FROM (\n{}\n) mizzle_row"
+)
+
+
+def _record_fields(text: str) -> list[str | None]:
+    """The fields of a record's text, as in ``(1,"a b",)``. An empty unquoted field is
+    NULL; a quoted one doubles its quotes and escapes backslashes."""
+    fields: list[str | None] = []
+    i, end = 1, len(text) - 1  # inside the parentheses
+    while True:
+        if i < end and text[i] == '"':
+            chunk: list[str] = []
+            i += 1
+            while text[i] != '"' or text[i + 1] == '"':
+                skip = 2 if text[i] == "\\" or text[i] == '"' else 1
+                chunk.append(text[i + skip - 1])
+                i += skip
+            fields.append("".join(chunk))
+            i += 1
+        else:
+            j = text.find(",", i, end)
+            j = end if j < 0 else j
+            fields.append(text[i:j] or None)
+            i = j
+        if i >= end:
+            return fields
+        i += 1
+
+
+type _Shown = tuple[list[str], list[list[JSON]]]
+
+
+def _text_rows(rows: list[Row]) -> _Shown:
+    """Rows of ``_CONSOLE_ROW``: column names and values."""
+    columns: list[str] = []
+    shown: list[list[JSON]] = []
+    for row_json, record in rows:
+        # A long integer stays text: int() refuses more than 4300 digits.
+        pairs = cast(
+            list[tuple[str, object]],
+            json.loads(
+                cast(str, row_json),
+                object_pairs_hook=list,
+                parse_int=lambda s: int(s) if len(s) <= 17 else s,
+            ),
+        )
+        texts = _record_fields(cast(str, record)) if pairs else []
+        columns = [name for name, _ in pairs]
+        shown.append(
+            [
+                jsonable(value) if isinstance(value, int) else text
+                for (_, value), text in zip(pairs, texts, strict=True)
+            ]
+        )
+    return columns, shown
+
+
+def _decoded(rows: list[Row]) -> _Shown:
+    """Rows as the driver decoded them (statements that are not plain queries)."""
+    # By position: a dict would merge two columns with the same name (C9).
+    columns = list(cast(_Named, cast(object, rows[0])).keys()) if rows else []
+    return columns, [[jsonable(v) for v in r] for r in rows]
+
+
 async def run_sql(studio: Studio, request: Request) -> Response:
     text = (await _body(request)).get("sql")
     if not isinstance(text, str) or not text.strip():
@@ -1099,7 +1184,7 @@ async def run_sql(studio: Studio, request: Request) -> Response:
     if studio.read_only:
         _reject_read_only(statements)
 
-    async def first_rows(conn: Connection, statement: str) -> list[Row]:
+    async def first_rows(conn: Connection, statement: str) -> _Shown:
         """At most MAX_SQL_ROWS + 1 rows, with the statement run to its end. A huge result
         is never loaded whole, whatever its first word (C5, S6).
 
@@ -1112,18 +1197,21 @@ async def run_sql(studio: Studio, request: Request) -> Response:
         cursor = f"mizzle_studio_{secrets.token_hex(8)}"
         try:
             async with conn.transaction():  # a savepoint: DECLARE may refuse the statement
-                await conn.fetch(f"DECLARE {cursor} NO SCROLL CURSOR FOR {statement}", [])
+                query = _CONSOLE_ROW.format(statement)
+                await conn.fetch(f"DECLARE {cursor} NO SCROLL CURSOR FOR {query}", [])
         except DatabaseError:
             none: list[Row] = []
             async with aclosing(conn.cursor(statement, [], MAX_SQL_ROWS + 1)) as batches:
-                return await anext(batches, none)
+                return _decoded(await anext(batches, none))
         rows = await conn.fetch(f"FETCH {MAX_SQL_ROWS + 1} FROM {cursor}", [])
         if len(rows) > MAX_SQL_ROWS:
+            # ponytail: MOVE also builds _CONSOLE_ROW's text for rows it skips; split the
+            # cursor if a huge console query's run time matters.
             await conn.execute(f"MOVE FORWARD ALL IN {cursor}", [])
         await conn.execute(f"CLOSE {cursor}", [])
-        return rows
+        return _text_rows(rows)
 
-    async def statement_rows(conn: Connection, statement: str) -> list[Row]:
+    async def statement_rows(conn: Connection, statement: str) -> _Shown:
         body = statement[first_token(statement) :]
         if studio.read_only:  # already inside the READ ONLY transaction
             return await first_rows(conn, statement)
@@ -1132,7 +1220,7 @@ async def run_sql(studio: Studio, request: Request) -> Response:
             # transaction of ours (which committed the rows the user rolled back). S5-5: so
             # do CALL and DO, which may COMMIT themselves (inside a BEGIN of the user's they
             # run in it, as in psql). They return at most one row.
-            return await conn.fetch(statement, [])
+            return _decoded(await conn.fetch(statement, []))
         # A cursor needs a transaction; each statement commits on its own (a savepoint
         # inside a BEGIN of the user's).
         try:
@@ -1143,13 +1231,13 @@ async def run_sql(studio: Studio, request: Request) -> Response:
                 raise
             # VACUUM, CREATE DATABASE, ...: refused before they started, so running them on
             # their own is safe. They return no rows.
-            return await conn.fetch(statement, [])
+            return _decoded(await conn.fetch(statement, []))
 
     async def run(conn: Connection) -> list[dict[str, object]]:
         results: list[dict[str, object]] = []
         for statement in statements:
             try:
-                rows = await statement_rows(conn, statement)
+                columns, rows = await statement_rows(conn, statement)
             except DatabaseError as exc:
                 if exc.sql is None or exc.sql == statement:
                     raise
@@ -1157,13 +1245,11 @@ async def run_sql(studio: Studio, request: Request) -> Response:
                 message = str(exc).removesuffix(f"\nSQL: {exc.sql}")
                 raise DatabaseError(message, sql=statement, original=exc.original) from exc
             shown = rows[:MAX_SQL_ROWS]
-            # By position: a dict would merge two columns with the same name (C9).
-            columns = list(cast(_Named, cast(object, rows[0])).keys()) if rows else []
             results.append(
                 {
                     "statement": statement,
                     "columns": columns,
-                    "rows": [[jsonable(v) for v in r] for r in shown],
+                    "rows": shown,
                     "truncated": len(rows) > MAX_SQL_ROWS,
                     "count": len(shown),
                 }

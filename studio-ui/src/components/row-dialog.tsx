@@ -11,7 +11,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
-import { api, type Row, type TableInfo, toDbText } from "@/lib/api"
+import { api, newRow, type TableInfo } from "@/lib/api"
 
 type Props = {
   table: TableInfo
@@ -21,7 +21,8 @@ type Props = {
 }
 
 export function RowDialog({ table, open, onOpenChange, onCreated }: Props) {
-  const [values, setValues] = useState<Record<string, string>>({})
+  // A Map: a plain object read values["__proto__"] as its prototype (F44).
+  const [values, setValues] = useState(new Map<string, string>())
   const [saving, setSaving] = useState(false)
   const columns = Object.values(table.columns)
 
@@ -29,15 +30,9 @@ export function RowDialog({ table, open, onOpenChange, onCreated }: Props) {
     event.preventDefault()
     setSaving(true)
     try {
-      // Empty fields are left out, so the database default (or NULL) applies.
-      const row: Row = {}
-      for (const column of columns) {
-        const text = values[column.name]
-        if (text !== undefined && text !== "") row[column.name] = toDbText(column, text)
-      }
-      await api.insert(table, row)
+      await api.insert(table, newRow(columns, values))
       toast.success("Row added")
-      setValues({})
+      setValues(new Map())
       onCreated()
     } catch (e) {
       toast.error(e instanceof Error ? e.message : String(e))
@@ -69,8 +64,8 @@ export function RowDialog({ table, open, onOpenChange, onCreated }: Props) {
                     )}
                 </span>
                 <Input
-                  value={values[column.name] ?? ""}
-                  onChange={(e) => setValues({ ...values, [column.name]: e.target.value })}
+                  value={values.get(column.name) ?? ""}
+                  onChange={(e) => setValues(new Map(values).set(column.name, e.target.value))}
                   placeholder={column.default ? `default: ${column.default}` : ""}
                   className="font-mono text-xs"
                 />

@@ -2127,3 +2127,100 @@ def test_studio_reports_array_domain_base(client: TestClient) -> None:
         assert col["type"] == "st_json_doc[]" and col["base_type"] == "jsonb[]"
     finally:
         _sql(client, "drop table st_docs; drop domain st_json_doc")
+
+
+def test_read_only_refuses_statistics_and_index_maintenance_calls(ro_url: str) -> None:
+    # F41: these write persistently, and a READ ONLY transaction does not stop them.
+    calls = [
+        "pg_restore_relation_stats('schemaname', 'public', 'relname', 'users')",
+        "pg_restore_attribute_stats('schemaname', 'public', 'relname', 'users')",
+        "pg_clear_relation_stats('public', 'users')",
+        "pg_clear_attribute_stats('public', 'users', 'id', false)",
+        "brin_summarize_new_values('users_pkey'::regclass)",
+        "brin_summarize_range('users_pkey'::regclass, 0)",
+        "brin_desummarize_range('users_pkey'::regclass, 0)",
+        "gin_clean_pending_list('users_pkey'::regclass)",
+    ]
+    with make_client(ro_url, read_only=True) as client:
+        for call in calls:
+            for sql in (f"select {call}", f'select pg_catalog."{call.replace("(", '"(', 1)}'):
+                response = client.post("/api/sql", json={"sql": sql}, headers=AUTH)
+                assert response.status_code == 403, (sql, response.text)
+
+
+def test_console_shows_postgres_text(client: TestClient) -> None:
+    # F42: console rows were decoded by the driver into Python values: some failed (a BC
+    # date, year 10000, 24:00) and others changed (interval, infinity, jsonb digits, real).
+    sql = (
+        "select '0044-03-15 BC'::date as bc, '10000-01-01'::date as y, '24:00'::time as t, "
+        "'1 year 1 mon'::interval as iv, 'infinity'::date as inf, "
+        "'-infinity'::timestamp as ninf, "
+        """'{"n": 12345678901234567890.5, "x": 1.10}'::jsonb as jb, '1.10'::json as j, """
+        "0.1::real as r, '101'::bit(3) as b, '[(0,0),(1,1)]'::path as p, "
+        "'[1,5)'::int4range as rg, 'NULL' as s, null as n, 1 as i, true as ok, "
+        "'2024-01-02 03:04:05'::timestamp as ts, array[1, 2] as a"
+    )
+    response = client.post("/api/sql", json={"sql": sql}, headers=AUTH)
+    assert response.status_code == 200, response.text
+    result = response.json()
+    assert result["columns"][:3] == ["bc", "y", "t"] and result["columns"][-1] == "a"
+    assert result["rows"] == [
+        [
+            "0044-03-15 BC",
+            "10000-01-01",
+            "24:00:00",
+            "1 year 1 mon",
+            "infinity",
+            "-infinity",
+            '{"n": 12345678901234567890.5, "x": 1.10}',
+            "1.10",
+            "0.1",
+            "101",
+            "[(0,0),(1,1)]",
+            "[1,5)",
+            "NULL",
+            None,
+            1,
+            True,
+            "2024-01-02 03:04:05",
+            "{1,2}",
+        ]
+    ]
+    # Odd output still has its columns: duplicates, quotes and a column named like the alias.
+    odd = client.post(
+        "/api/sql",
+        json={"sql": "select 'a\"b,c' as x, '' as x, row(1, 'q r') as mizzle_row -- end"},
+        headers=AUTH,
+    ).json()
+    assert odd["columns"] == ["x", "x", "mizzle_row"]
+    assert odd["rows"] == [['a"b,c', "", '(1,"q r")']]
+
+
+def test_keys_and_filters_compare_as_the_domains_base_type(client: TestClient) -> None:
+    # F43: compared values were cast to the domain, so its CHECK ran on them: a key that
+    # fails a NOT VALID check could not be edited or deleted, and n <> 0 was an error.
+    _sql(
+        client,
+        "drop table if exists st_dk, st_dp; drop domain if exists st_code, st_pos; "
+        "create domain st_code as text; create table st_dk (id st_code primary key, note text); "
+        "insert into st_dk values ('abc', 'x'), ('XYZ', 'y'); alter domain st_code add "
+        "constraint st_upper check (value ~ '^[A-Z]+$') not valid; "
+        "create domain st_pos as int check (value > 0); "
+        "create table st_dp (id int primary key, n st_pos); insert into st_dp values (1, 1)",
+    )
+    try:
+        path = "/api/tables/public/st_dk/rows"
+        edit = {"key": {"id": "abc"}, "values": {"note": "fixed"}}
+        assert client.patch(path, json=edit, headers=AUTH).status_code == 200
+        gone = client.request("DELETE", path, json={"keys": [{"id": "abc"}]}, headers=AUTH)
+        assert gone.json() == {"deleted": 1}
+        for op, value in (("ne", "0"), ("gt", "-1")):
+            filters = json.dumps([{"column": "n", "op": op, "value": value}])
+            assert [r["id"] for r in _rows(client, "st_dp", filters=filters)] == [1]
+        # Values written are still checked by the domain.
+        bad = client.post(
+            "/api/tables/public/st_dp/rows", json={"values": {"id": 2, "n": 0}}, headers=AUTH
+        )
+        assert bad.status_code == 400
+    finally:
+        _sql(client, "drop table st_dk, st_dp; drop domain st_code, st_pos")

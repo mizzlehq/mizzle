@@ -116,3 +116,17 @@ export function toDbText(column: Column, text: string): string {
   }
   return text
 }
+
+/**
+ * A new row's values from what the user typed; empty fields are left out so the default
+ * applies. Built from entries: assigning row["__proto__"] set the prototype, and the
+ * value never reached the request (F44).
+ */
+export function newRow(columns: Column[], typed: Map<string, string>): Record<string, unknown> {
+  return Object.fromEntries(
+    columns.flatMap((column) => {
+      const text = typed.get(column.name)
+      return text ? [[column.name, toDbText(column, text)]] : []
+    })
+  )
+}
