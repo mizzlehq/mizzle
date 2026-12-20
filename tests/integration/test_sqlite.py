@@ -513,3 +513,201 @@ async def test_sqlite_without_rowid_rejects_autoincrement() -> None:
     async with await Database.connect("sqlite:///:memory:", schema=[Data]) as db:
         with pytest.raises(SchemaError, match="WITHOUT ROWID"):
             await create_all(db)
+
+
+async def test_sqlite_executemany_binds_numbered_parameters_by_position(lite: Database) -> None:
+    await lite.executemany(
+        sql("INSERT INTO authors(name, id) VALUES ($2 || '$1', $1) -- $3"),
+        [(10, "Ada"), (20, "Bo")],
+    )
+    assert await lite.select(Authors.id, Authors.name).from_(Authors).order_by(Authors.id) == [
+        (10, "Ada$1"),
+        (20, "Bo$1"),
+    ]
+
+
+async def test_sqlite_default_only_upserts() -> None:
+    class Items(Table, name="items"):
+        id = integer().primary_key()
+        label = text().unique().default("sample")
+
+    async with await Database.connect("sqlite:///:memory:", schema=[Items]) as db:
+        await create_all(db)
+        skip = db.insert(Items).on_conflict_do_nothing(Items.label)
+        assert await db.insert_many(Items, [{}, {}, {"label": "other"}], on_conflict=skip) == 2
+        [updated] = (
+            await db.insert(Items)
+            .values({})
+            .on_conflict_do_update(target=Items.label, set_={"label": "changed"})
+            .returning()
+        )
+        assert (updated.id, updated.label) == (1, "changed")
+
+
+async def test_sqlite_typed_predicate_results(lite: Database) -> None:
+    [(matches, missing)] = (
+        await lite.insert(Authors)
+        .values(name="Ada")
+        .returning(eq(Authors.name, "Ada"), in_(Authors.id, []))
+    )
+    assert matches is True and missing is False
+    [row] = await lite.select({"same": eq(Authors.id, 1)}).from_(Authors)
+    assert row["same"] is True
+
+
+async def test_sqlite_cast_temporal_columns(lite: Database) -> None:
+    from datetime import date, datetime
+
+    from mizzle import cast
+    from mizzle.sqlite import date as day
+    from mizzle.sqlite import timestamp
+
+    await lite.insert(Authors).values(name="2025-06-21")
+    [(d, dt)] = await lite.select(cast(Authors.name, day()), cast(Authors.name, timestamp())).from_(
+        Authors
+    )
+    assert d == date(2025, 6, 21) and dt == datetime(2025, 6, 21)
+
+
+async def test_sqlite_string_functions(lite: Database) -> None:
+    from mizzle import concat, trim
+
+    await lite.insert(Authors).values(name="  Ada  ")
+    assert await lite.select(concat(trim(Authors.name), "!", sql("NULL"))).from_(Authors) == [
+        ("Ada!",)
+    ]
+
+
+async def test_sqlite_current_time_defaults_and_selection() -> None:
+    from datetime import UTC, date, datetime
+
+    from mizzle import current_date, now
+    from mizzle.sqlite import timestamp
+
+    class Events(Table, name="events"):
+        id = integer().primary_key()
+        created = timestamp(tz=True).default(now())
+
+    async with await Database.connect("sqlite:///:memory:", schema=[Events]) as db:
+        await create_all(db)
+        [event] = await db.insert(Events).values({}).returning()
+        [(d, stamp)] = await db.select(current_date(), now()).from_(Events)
+        assert isinstance(d, date) and isinstance(stamp, datetime)
+        assert event.created and event.created.tzinfo is UTC
+        assert stamp.tzinfo is UTC and d == stamp.date()
+
+
+async def test_sqlite_aggregates_preserve_nulls_and_types(lite: Database) -> None:
+    from mizzle import bool_and, bool_or, every, string_agg
+
+    await lite.insert_many(Authors, [{"name": "Ada"}, {"name": "Bo", "active": False}])
+    q = lite.select(
+        bool_and(Authors.active),
+        bool_or(Authors.active),
+        every(Authors.active).filter(eq(Authors.id, 1)),
+        string_agg(Authors.name, ","),
+    ).from_(Authors)
+    [(all_active, any_active, first, names)] = await q
+    assert all_active is False and any_active is True and first is True
+    assert names and sorted(names.split(",")) == ["Ada", "Bo"]
+    assert await q.where(eq(Authors.id, -1)) == [(None, None, None, None)]
+
+
+async def test_sqlite_on_update_now() -> None:
+    from datetime import UTC
+
+    from mizzle.sqlite import timestamp
+
+    class Item(Table, name="item"):
+        id = integer().primary_key()
+        title = text()
+        updated = timestamp(tz=True).on_update_now()
+
+    async with await Database.connect("sqlite:///:memory:", schema=[Item]) as db:
+        await create_all(db)
+        await db.insert(Item).values(title="A")
+        [item] = await db.update(Item).set(title="B").all_rows().returning()
+        assert item.updated and item.updated.tzinfo is UTC
+
+
+async def test_sqlite_extrema_ignore_nulls(lite: Database) -> None:
+    from mizzle import greatest, least
+
+    await lite.insert(Authors).values(name="A")
+    await lite.insert_many(
+        Posts, [{"title": "a", "authorId": 1}, {"title": "b", "authorId": 1, "score": 2.5}]
+    )
+    assert await lite.select(
+        greatest(Posts.score, 1.0), least(Posts.score, 1.0), greatest(Posts.score)
+    ).from_(Posts).order_by(Posts.id) == [(1.0, 1.0, None), (2.5, 1.0, 2.5)]
+
+
+async def test_sqlite_temporary_table_cannot_redirect_model_writes(lite: Database) -> None:
+    from mizzle import alias
+
+    await lite.insert(Authors).values(name="main")
+    await lite.execute(sql("CREATE TEMP TABLE authors AS SELECT * FROM main.authors"))
+    await lite.execute(sql("UPDATE temp.authors SET name='temp'"))
+    await lite.update(Authors).set(name="changed").where(eq(Authors.id, 1))
+    assert await lite.execute(sql("SELECT name FROM temp.authors")) == [{"name": "temp"}]
+    a = alias(Authors, "a")
+    assert await lite.select(a.name).from_(a) == [("changed",)]
+    assert await lite.delete(Authors).where(eq(Authors.name, "changed")).returning(Authors.id) == [
+        (1,)
+    ]
+    assert await lite.execute(sql("SELECT name FROM main.authors")) == []
+
+
+async def test_sqlite_computed_cte_column_names(lite: Database) -> None:
+    from mizzle import cast, first_value, max_
+
+    await lite.insert(Authors).values(name="Ada")
+    q = (
+        lite.select(cast(Authors.id, text()), first_value(Authors.active).over())
+        .from_(Authors)
+        .cte("c")
+    )
+    [(name, active)] = await lite.with_(q).select(q.c("id", str), q.c("first_value", bool)).from_(q)
+    assert name == "1" and active is True
+    sub = lite.select(max_(Authors.active)).from_(Authors).subquery("s")
+    [(highest,)] = await lite.select(sub.c("max", bool)).from_(sub)
+    assert highest is True
+
+
+async def test_sqlite_json_field_text_is_text_in_queries(lite: Database) -> None:
+    from mizzle import get_field_text
+
+    await lite.insert(Authors).values(name="A")
+    await lite.insert(Posts).values(
+        authorId=1, title="T", data={"n": 12, "active": True, "label": "a", "empty": None}
+    )
+    numeric = get_field_text(Posts.data, "n")
+    rows = (
+        await lite.select(
+            numeric,
+            get_field_text(Posts.data, "active"),
+            get_field_text(Posts.data, "label"),
+            get_field_text(Posts.data, "empty"),
+        )
+        .from_(Posts)
+        .where(eq(numeric, "12"))
+    )
+    assert rows == [("12", "true", "a", None)]
+
+
+async def test_sqlite_computed_types_survive_named_subqueries(lite: Database) -> None:
+    from datetime import date
+
+    from mizzle import current_date
+
+    await lite.insert(Authors).values(name="Ada")
+    source = (
+        lite.select({"matched": eq(Authors.id, 1), "today": current_date()})
+        .from_(Authors)
+        .subquery("s")
+    )
+    [(matched, today)] = await lite.select(
+        source.c("matched", bool), source.c("today", date)
+    ).from_(source)
+    assert matched is True
+    assert isinstance(today, date)

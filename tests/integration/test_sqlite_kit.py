@@ -486,3 +486,21 @@ class Logs(Table,name="logs"):
             "first",
             "second",
         )
+
+
+def test_sqlite_pull_legacy_default_literals(tmp_path: Path) -> None:
+    cli(tmp_path, "init", "--dialect", "sqlite")
+    with sqlite3.connect(tmp_path / "data.db") as conn:
+        conn.execute('''CREATE TABLE labels(
+            name TEXT DEFAULT "O'Reilly ""Team""", state TEXT DEFAULT pending,
+            label TEXT DEFAULT [display name], flag INTEGER DEFAULT true)''')
+    cli(tmp_path, "pull", "--update")
+    cli(tmp_path, "migrate", db="fresh.db")
+    cli(tmp_path, "doctor", db="fresh.db")
+    with sqlite3.connect(tmp_path / "fresh.db") as conn:
+        assert conn.execute("INSERT INTO labels DEFAULT VALUES RETURNING *").fetchone() == (
+            'O\'Reilly "Team"',
+            "pending",
+            "display name",
+            1,
+        )

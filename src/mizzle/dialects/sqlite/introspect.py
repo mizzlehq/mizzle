@@ -24,6 +24,17 @@ _TOKEN = re.compile(
 )
 
 
+def numbered_parameters(sql: str) -> str:
+    """SQLite treats $2 as a name, assigned a slot by order of appearance."""
+
+    def positional(match: re.Match[str]) -> str:
+        token = match[0]
+        return "?" + token[1:] if token.startswith("$") and token[1:].isdecimal() else token
+
+    # Leave quoted strings, comments and identifiers containing dollar signs alone.
+    return _TOKEN.sub(positional, sql)
+
+
 def _spans(sql: str) -> Iterator[tuple[str, int]]:
     """Treat a parenthesized group as one token, including nested expressions."""
     depth = start = 0
@@ -50,6 +61,23 @@ def unquote(name: str) -> str:
     if name.startswith(('"', "'", "`", "[")):
         return name[1:-1].replace(name[-1] * 2, name[-1])
     return name
+
+
+def _default(text: str | None) -> str | None:
+    # In DEFAULT name (without parentheses), SQLite treats a bare identifier
+    # as a string. It would become a column reference in DEFAULT (name).
+    if text is None or text.upper() in (
+        "TRUE",
+        "FALSE",
+        "NULL",
+        "CURRENT_TIMESTAMP",
+        "CURRENT_DATE",
+        "CURRENT_TIME",
+    ):
+        return text
+    if _TOKEN.fullmatch(text) and (text.startswith(('"', "`", "[")) or text.isidentifier()):
+        return "'" + unquote(text).replace("'", "''") + "'"
+    return text
 
 
 def _parts(sql: str) -> Iterator[list[str]]:
@@ -162,7 +190,7 @@ async def _table(conn: Connection, name: str, sql: str) -> TableSnap:
             name=key,
             type=typ,
             not_null=bool(row["notnull"]),
-            default=cast(str | None, row["dflt_value"]),
+            default=_default(cast(str | None, row["dflt_value"])),
         )
         if row["hidden"] in (2, 3):
             col["generated"] = {"stored": row["hidden"] == 3, "expression": ""}

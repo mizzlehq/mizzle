@@ -54,7 +54,9 @@ Import column builders from `mizzle.sqlite`. Use `integer()` for signed 64-bit n
 `text()` for strings, `real()` for floats, `boolean()` for booleans, `blob()` for bytes
 and `json[dict[str, int]]()` for a typed JSON document stored as text. Use `date()` and
 `timestamp()` for calendar dates and naive datetimes. `timestamp(tz=True)` accepts
-timezone-aware datetimes and returns them in UTC.
+timezone-aware datetimes and returns them in UTC. `now()` and `.on_update_now()`
+use SQLite's `CURRENT_TIMESTAMP`, which has second precision and is evaluated
+for each statement. `current_date()` returns a Python date in UTC.
 
 SQLite assigns a row ID when an `integer().primary_key()` column is omitted on insert.
 Use `serial().primary_key()` when deleted IDs must never be reused. This enables
@@ -74,8 +76,11 @@ models in one transaction. It leaves existing definitions unchanged. Foreign key
 are enabled when the connection opens.
 
 Use the usual query builders for joins, common table expressions, upserts, returning
-rows, streaming and relational queries. Use `insert_many()` when rows omit different
+rows, streaming and relational queries. Models use `main` by default, even when a
+temporary table has the same name. Use `insert_many()` when rows omit different
 fields. It splits them into statements so SQLite can apply the appropriate defaults.
+For raw `executemany()` statements, numbered parameters such as `$2` or `?2` refer to
+the second value in each row, regardless of where they first appear in the SQL.
 Use `Database(dialect=SQLiteDialect())` with `SQLiteDialect` from `mizzle.sqlite` to
 compile queries offline.
 

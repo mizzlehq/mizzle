@@ -10,18 +10,31 @@ from typing import TYPE_CHECKING, cast, final, override
 from mizzle.core.compiler import Compiler
 from mizzle.core.errors import QueryError
 from mizzle.core.query.returning import Returning
-from mizzle.core.schema.column import MISSING, ColumnBase
-from mizzle.core.sql.alias import real_table
+from mizzle.core.schema.column import MISSING, NOW, ColumnBase
+from mizzle.core.sql.alias import TableAlias, real_table
 from mizzle.core.sql.functions import column_of
-from mizzle.core.sql.nodes import AnyAll, BinaryOp, InList, Placeholder
+from mizzle.core.sql.nodes import (
+    AnyAll,
+    BinaryOp,
+    Cast,
+    CteColumn,
+    Func,
+    InList,
+    Nullable,
+    Over,
+    Placeholder,
+    PostfixOp,
+    Raw,
+)
 
 if TYPE_CHECKING:
-    from mizzle.core.query.insert import OnConflict
+    from mizzle.core.query.insert import Insert, OnConflict
     from mizzle.core.query.relational import LoadPlan, RelationalStatement
-    from mizzle.core.query.select import CompoundBase, Cte, SelectBase
+    from mizzle.core.query.select import CompoundBase, Cte, SelectBase, Slot
     from mizzle.core.query.update import Delete
     from mizzle.core.schema.relations import Link
     from mizzle.core.schema.table import Table
+    from mizzle.core.sql.nodes import Node
 
 
 def encode_json(value: object) -> str:
@@ -47,6 +60,88 @@ class SQLiteCompiler(Compiler):
         if isinstance(value, bytes):
             return f"X'{value.hex()}'"
         return super().literal(value)
+
+    @override
+    def table_name(self, table: type[Table]) -> str:
+        name = super().table_name(table)
+        if table.__table__.schema or issubclass(table, TableAlias):
+            return name
+        # An unqualified name would resolve to a temporary table first.
+        return f"main.{name}"
+
+    @override
+    def select_slot(self, slot: Slot) -> str:
+        # SQLite otherwise names computed columns after the whole SQL expression.
+        # Match the output names used by Cte.source_column().
+        text = super().select_slot(slot)
+        source: Node | type[Table] = slot
+        while isinstance(source, Nullable | Cast):
+            source = source.expr
+        if isinstance(source, Over):
+            source = source.func
+        if isinstance(source, Func):
+            return f"{text} AS {self.quote(source.name)}"
+        if source is not slot:
+            if isinstance(source, ColumnBase):
+                return f"{text} AS {self.column_name(source)}"
+            if isinstance(source, CteColumn):
+                return f"{text} AS {self.quote(source.name)}"
+        return text
+
+    @override
+    def visit_PostfixOp(self, node: PostfixOp[object]) -> str:
+        if node.op != "->>":
+            return super().visit_PostfixOp(node)
+        # SQLite's ->> returns native numbers, including 0 and 1 for booleans.
+        # Keep JSON's spelling for non-strings, and unquote only strings.
+        raw = super().visit_PostfixOp(replace(node, op="->"))
+        return (
+            f"""CASE WHEN substr({raw}, 1, 1) = '"' """
+            f"THEN json_extract({raw}, '$') ELSE nullif({raw}, 'null') END"
+        )
+
+    @override
+    def visit_Cast(self, node: Cast) -> str:
+        # Bare DATE and TIMESTAMP have numeric affinity: SQLite takes just the year.
+        if node.type in ("date", "timestamp", "timestamptz", "json text"):
+            node = replace(node, type="TEXT")
+        elif node.type == "bytea":
+            node = replace(node, type="BLOB")
+        return super().visit_Cast(node)
+
+    @override
+    def visit_Raw(self, node: Raw) -> str:
+        if node is NOW:  # on_update_now(), not SQL supplied by the caller
+            return "CURRENT_TIMESTAMP"
+        return super().visit_Raw(node)
+
+    @override
+    def visit_Func(self, node: Func) -> str:
+        if node.opaque:
+            return super().visit_Func(node)
+        if node.name == "now":
+            return "CURRENT_TIMESTAMP"
+        if node.name == "concat":
+            # Also works before SQLite 3.44, including NULL arguments.
+            parts = [f"coalesce(CAST({self.visit(a)} AS TEXT), '')" for a in node.args]
+            return "(" + " || ".join(parts) + ")"
+        if node.name in ("greatest", "least"):
+            # Scalar min/max propagate NULL. Their aggregate forms skip it.
+            fn = "max" if node.name == "greatest" else "min"
+            if len(node.args) == 1:
+                return self.visit(node.args[0])
+            rows = " UNION ALL ".join(f"SELECT {self.visit(a)} AS v" for a in node.args)
+            return f"(SELECT {fn}(v) FROM ({rows}))"
+        names = {
+            "btrim": "trim",
+            "string_agg": "group_concat",
+            "bool_and": "min",
+            "every": "min",
+            "bool_or": "max",
+        }
+        if node.name in names:
+            node = replace(node, name=names[node.name])
+        return super().visit_Func(node)
 
     @override
     def value(self, column: ColumnBase, value: object) -> str:
@@ -116,6 +211,20 @@ class SQLiteCompiler(Compiler):
         if conflict.constraint is not None:
             raise QueryError("SQLite upserts need target columns instead of a constraint name")
         return super().on_conflict_clause(table, conflict)
+
+    @override
+    def _insert_text(self, node: Insert[Table]) -> str:
+        if node.conflict and len(node.rows) == 1 and not node.rows[0]:
+            # SQLite has no ON CONFLICT after DEFAULT VALUES. Supply one
+            # declared default explicitly, leaving the rest to the database.
+            from mizzle.dialects.sqlite import SQLiteDialect
+
+            for attr, col in node.table.__table__.columns.items():
+                if not col.read_only:
+                    default = SQLiteDialect().column_default(col, self.casing) or "NULL"
+                    node = replace(node, rows=({attr: Raw((default,))},))
+                    break
+        return super()._insert_text(node)
 
     @override
     def _insert_value(self, column: ColumnBase, value: object) -> str:

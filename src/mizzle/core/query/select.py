@@ -22,6 +22,7 @@ from mizzle.core.query.base import (
     row_decoder,
     table_columns,
     table_decoder,
+    value_decoder,
 )
 from mizzle.core.query.returning import Returning
 from mizzle.core.schema.column import ColumnBase
@@ -102,12 +103,15 @@ class Cte(Node):
 
     def source_column(self, name: str) -> ColumnBase | None:
         """The column whose values the output column ``name`` holds, if known."""
+        return column_of(self.source_expression(name))
+
+    def source_expression(self, name: str) -> ExprBase | None:
+        """Resolve an output back to the expression that supplies its value."""
         query = self.query
         while isinstance(query, CompoundBase):
             query = query.left  # output columns are named by the first query
         if isinstance(query.projection, dict):
-            node = query.projection.get(name)
-            return None if node is None else column_of(node)
+            return query.projection.get(name)
         slots: tuple[Slot, ...]
         if isinstance(query, Returning):
             slots = query.projection if query.projection is not None else (query.table,)
@@ -123,11 +127,11 @@ class Cte(Node):
                 while isinstance(source, Nullable | Cast):
                     source = source.expr
                 if isinstance(source, ColumnBase) and source.db_name(query.runner.casing) == name:
-                    return column_of(item)
+                    return item
                 if isinstance(source, Over):
                     source = source.func
                 if isinstance(source, CteColumn | Func) and source.name == name:
-                    return column_of(item)
+                    return item
         return None
 
 
@@ -433,8 +437,7 @@ class SelectBase(Node):
                 parts.append(_or_none(decode, index, len(columns)) if slot in outer else decode)
                 index += len(columns)
             else:
-                column = column_of(slot)
-                parts.append(_value(index, column.decoder if column is not None else None))
+                parts.append(value_decoder(index, slot))
                 index += 1
         if self.projection is None:
             return parts[0]
@@ -467,17 +470,6 @@ def _or_none(
         return None if all(v is None for v in row[start:stop]) else decode(row)
 
     return decode_or_none
-
-
-def _value(index: int, convert: Callable[[object], object] | None) -> Callable[[Row], object]:
-    if convert is None:
-        return lambda row: row[index]
-
-    def decode(row: Row) -> object:
-        value = row[index]
-        return None if value is None else convert(value)
-
-    return decode
 
 
 class SetOps[R]:

@@ -182,6 +182,10 @@ class SQLiteConnection:
     async def executemany(
         self, sql: str, params: Sequence[Sequence[object]], timeout: float | None = None
     ) -> int:
+        from mizzle.dialects.sqlite.introspect import numbered_parameters
+
+        sql = numbered_parameters(sql)
+
         def batch() -> int:
             with closing(self._db.executemany(sql, params)):
                 return len(params)
