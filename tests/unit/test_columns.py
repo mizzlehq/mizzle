@@ -114,3 +114,15 @@ def test_array_codecs_apply_at_matrix_leaves() -> None:
     assert colors.decode(labels) == matrix
     stamps = array(timestamp(tz=True))
     assert stamps.decode([[datetime.max, None]]) == [[datetime.max.replace(tzinfo=UTC), None]]
+
+
+def test_untyped_custom_array_codecs_apply_at_matrix_leaves() -> None:
+    from mizzle.pg import custom
+
+    # custom() without py_type accepts any value, so a nested list is a dimension.
+    names = array(custom("citext", decode=str.upper, encode=str.lower))
+    assert names.decode([["a", None], ["b", "c"]]) == [["A", None], ["B", "C"]]
+    assert names.encode([["A", None], ["B", "C"]]) == [["a", None], ["b", "c"]]
+    # With py_type=list a list is one value of the element type.
+    vectors = array(custom("my_vector", py_type=list, decode=tuple))
+    assert vectors.decode([[1, 2], [3, 4]]) == [(1, 2), (3, 4)]

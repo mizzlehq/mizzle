@@ -223,10 +223,12 @@ class ColumnBase(ExprBase):
         def nested(value: object) -> bool:
             # PostgreSQL arrays can have extra dimensions. A list that the
             # element itself accepts (e.g. a vector) is still one value (B24).
+            # custom() without py_type accepts object: there a list is a dimension.
+            accepts = item.accepts
             return (
-                item.accepts is not None
+                accepts is not None
                 and isinstance(value, list | tuple)
-                and not isinstance(value, item.accepts)
+                and (object in accepts or not isinstance(value, accepts))
             )
 
         def convert(values: object, leaf: Callable[[object], object]) -> list[object]:
