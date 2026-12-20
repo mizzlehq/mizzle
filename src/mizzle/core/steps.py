@@ -460,6 +460,8 @@ class AlterColumnIdentity(Step):
     old: IdentitySnap | None
     new: IdentitySnap | None
     sql_type: str = "integer"  # the column's (for the sequence's default bounds)
+    # The column's type before, when this runs ahead of a narrowing type change (H15).
+    old_sql_type: str | None = None
 
     @property
     @override

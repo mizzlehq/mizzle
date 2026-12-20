@@ -1108,3 +1108,128 @@ async def test_a_role_owning_its_schema_migrates_without_create_on_the_database(
     finally:
         await execute(kit_url, f"DROP OWNED BY {user}")
         await execute(pg_url, f"DROP ROLE {user}")
+
+
+async def test_a_dropped_tables_index_name_taken_while_its_sequence_is_used(
+    kit_url: str,
+) -> None:
+    # H13: the new index took the name of a's index, so all of DROP TABLE a ran early,
+    # while b.k still had nextval('a_id_seq') as default: "other objects depend on it".
+    # Only the index is dropped early now.
+    await migrated(
+        kit_url,
+        'table a {\n id serial @id\n n integer\n @@index(n) @name("ix")\n}\n'
+        "table b {\n id serial @id\n k bigint @default(nextval('a_id_seq'))\n}",
+        'table c {\n id serial @id\n n integer\n @@index(n) @name("ix")\n}\n'
+        "table b {\n id serial @id\n k bigint @default(0)\n}",
+        "INSERT INTO a (n) VALUES (1); INSERT INTO b DEFAULT VALUES",
+    )
+    assert (await fetch_one(kit_url, "SELECT k FROM b"))[0] == 2
+
+
+_A = 'table a {\n id serial @id\n n integer\n @@index(n) @name("ix")\n}\n'
+_V = "view a { id integer } as (SELECT 1 AS id)\n"
+
+
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [
+        (
+            _A + "table b {\n id serial @id\n n integer\n}",
+            _V + 'table b {\n id serial @id\n n integer\n @@index(n) @name("ix")\n}',
+        ),
+        (
+            _A + 'table b {\n id serial @id\n n integer\n @@index(n) @name("ix_b")\n}',
+            _V + 'table b {\n id serial @id\n n integer\n @@index(n) @name("ix")\n}',
+        ),
+        ("table a {\n id serial @id\n}", _V + "table a_pkey {\n id serial @id\n}"),
+    ],
+    ids=["new-index", "renamed-index", "new-table-named-like-its-key"],
+)
+async def test_a_name_freed_by_a_table_a_view_replaces_is_taken(
+    kit_url: str, before: str, after: str
+) -> None:
+    # H14: the table a view replaces was dropped after the creates and renames that took its
+    # index's or key's name: 'relation "ix" already exists'.
+    await migrated(kit_url, before, after)
+
+
+@pytest.mark.parametrize("increment", [1, -1])
+async def test_an_identity_narrowed_with_the_same_options(kit_url: str, increment: int) -> None:
+    # H15: integer -> smallint with unchanged identity options ran a bare ALTER TYPE while
+    # the sequence stood at 40000: "RESTART value (40000) cannot be greater than MAXVALUE".
+    opts = "by_default" if increment == 1 else "by_default, increment: -1"
+    src = f"table t {{\n id TYPE @id @identity({opts})\n v text?\n}}"
+    await migrated(
+        kit_url,
+        src.replace("TYPE", "integer"),
+        src.replace("TYPE", "smallint"),
+        "INSERT INTO t (v) VALUES ('x');"
+        f"SELECT setval(pg_get_serial_sequence('t', 'id'), {40000 * increment})",
+    )
+    row = await fetch_one(kit_url, "INSERT INTO t (v) VALUES ('y') RETURNING id")
+    assert row[0] == 2 * increment
+
+
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [
+        (
+            '@@unique(code) @name("u_old")\n @@check(a > 0) @name("x")',
+            '@@unique(code) @name("x")',
+        ),
+        (
+            '@@foreign_key(pid) -> p(id) @name("x")\n @@check(a > 0) @name("c_old")',
+            '@@check(a > 0) @name("x")',
+        ),
+    ],
+    ids=["unique-onto-dropped-check", "check-onto-dropped-foreign-key"],
+)
+async def test_a_constraint_renamed_onto_a_dropped_constraints_name(
+    kit_url: str, before: str, after: str
+) -> None:
+    # H16: RENAME CONSTRAINT ran before the drop of the check or foreign key whose name it
+    # took: 'constraint "x" for relation "t" already exists'.
+    src = "table p {\n id serial @id\n}\ntable t {\n id serial @id\n a integer\n code text\n"
+    src += " pid integer\n BODY\n}"
+    await migrated(kit_url, src.replace("BODY", before), src.replace("BODY", after))
+
+
+_X = 'table x {\n id serial @id\n n integer\n @@index(n) @name("IX")\n}\n'
+_Y = 'table y {\n id serial @id\n n integer\n @@index(n) @name("IY")\n}\n'
+
+
+@pytest.mark.parametrize(
+    ("before", "after", "renames"),
+    [
+        (
+            _X.replace("IX", "ix1") + _Y.replace("IY", "ix2"),
+            _X.replace("IX", "ix2") + _Y.replace("IY", "ix3"),
+            None,
+        ),
+        (
+            _X.replace("IX", "ix1") + _Y.replace("IY", "ix2"),
+            _X.replace("IX", "ix2") + _Y.replace("IY", "ix1"),
+            None,
+        ),
+        (
+            "table t {\n id serial @id\n}\n" + _X.replace("IX", "archive"),
+            "table archive {\n id serial @id\n}\n" + _X.replace("IX", "x_n_idx"),
+            {"t": "archive"},
+        ),
+        (
+            _X.replace("IX", "ix1")
+            + _Y.replace("IY", "ix2")
+            + 'table z {\n id serial @id\n n integer\n @@index(n) @name("ix3")\n}\n',
+            _X.replace("IX", "ix2") + _Y.replace("IY", "ix3"),
+            None,
+        ),
+    ],
+    ids=["chain", "swap", "table-onto-index-renamed-away", "chain-onto-a-dropped-name"],
+)
+async def test_renames_onto_names_other_renames_vacate(
+    kit_url: str, before: str, after: str, renames: dict[str, str] | None
+) -> None:
+    # H17: renames ran in table order, so one took a name before the rename that vacates
+    # it: 'relation "ix2" already exists'. A swap goes through a temporary name.
+    await migrated(kit_url, before, after, renames=renames)

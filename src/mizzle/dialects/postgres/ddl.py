@@ -736,12 +736,15 @@ def _alter_identity(step: AlterColumnIdentity, sql_type: str) -> str:
     if old["always"] != new["always"]:
         actions.append(f"SET GENERATED {'ALWAYS' if new['always'] else 'BY DEFAULT'}")
     actions += [f"SET {option}" for option in _sequence_options(new, old, sql_type)]
+    if not actions:  # only the bounds of a narrower type (H15): a no-op keeps it valid
+        actions.append(f"SET GENERATED {'ALWAYS' if new['always'] else 'BY DEFAULT'}")
 
-    def bounds(identity: IdentitySnap) -> tuple[int, int]:
+    def bounds(identity: IdentitySnap, sql_type: str) -> tuple[int, int]:
         low, high = sequence_defaults(sql_type, identity["increment"])
         return identity.get("min_value", low), identity.get("max_value", high)
 
-    (old_low, old_high), (new_low, new_high) = bounds(old), bounds(new)
+    old_low, old_high = bounds(old, step.old_sql_type or sql_type)
+    new_low, new_high = bounds(new, sql_type)
     keep = f"{col} {' '.join(actions)}"
     restart = f"{col} {' '.join([*actions, 'RESTART'])}"
     if (new["increment"] > 0) != (old["increment"] > 0):
