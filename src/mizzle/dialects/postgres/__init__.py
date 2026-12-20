@@ -25,6 +25,12 @@ from mizzle.dialects.postgres.introspect import (
 MIGRATION_LOCK_KEY = 0x6D697A7A6C65  # "mizzle"
 
 
+def _history(schema: str) -> str:
+    """The history table, always schema-qualified: a bare "public" name followed
+    search_path, so a role's own schema or a cleared search_path got another history (H32)."""
+    return f"{ddl.quote(schema)}.{ddl.quote(MIGRATIONS_TABLE)}"
+
+
 class PostgresDialect:
     name: str = "postgresql"
     default_schema: str = ddl.DEFAULT_SCHEMA
@@ -122,7 +128,7 @@ class PostgresDialect:
         await conn.fetch("SELECT pg_catalog.pg_advisory_unlock($1)", [MIGRATION_LOCK_KEY])
 
     async def ensure_migrations_table(self, conn: Connection, schema: str) -> None:
-        table = ddl.qualified(schema, MIGRATIONS_TABLE)
+        table = _history(schema)
         # CREATE SCHEMA checks CREATE on the database even when the schema exists, so a
         # role with CREATE on public alone could not migrate (F12).
         exists = await conn.fetch(
@@ -139,18 +145,18 @@ class PostgresDialect:
         )
 
     async def drop_migrations_table(self, conn: Connection, schema: str) -> None:
-        table = ddl.qualified(schema, MIGRATIONS_TABLE)
+        table = _history(schema)
         await conn.execute(f"DROP TABLE IF EXISTS {table}", [])
 
     async def applied_migrations(self, conn: Connection, schema: str) -> dict[str, str]:
-        table = ddl.qualified(schema, MIGRATIONS_TABLE)
+        table = _history(schema)
         rows = await conn.fetch_dicts(f"SELECT name, hash FROM {table} ORDER BY id", [])
         return {str(row["name"]): str(row["hash"]) for row in rows}
 
     def record_migration(self, schema: str, name: str, hash: str) -> tuple[str, list[object]]:
-        table = ddl.qualified(schema, MIGRATIONS_TABLE)
+        table = _history(schema)
         return f"INSERT INTO {table} (name, hash) VALUES ($1, $2)", [name, hash]
 
     def forget_migration(self, schema: str, name: str) -> tuple[str, list[object]]:
-        table = ddl.qualified(schema, MIGRATIONS_TABLE)
+        table = _history(schema)
         return f"DELETE FROM {table} WHERE name {ddl.EQ} $1", [name]

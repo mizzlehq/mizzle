@@ -2187,3 +2187,117 @@ async def test_drop_as_a_read_only_role(
     finally:
         await execute(kit_url, f"DROP OWNED BY {user}")
         await execute(pg_url, f"DROP ROLE {user}")
+
+
+async def test_the_history_table_does_not_follow_search_path(
+    project: Path, kit_url: str, pg_url: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # H32: the bare history name followed search_path. A role with its own schema ("$user"
+    # comes first) got a new, empty history there and re-ran every migration.
+    assert await cli("generate") == 0
+    assert await cli("migrate") == 0
+    user = f"kit_usr_{uuid.uuid4().hex[:8]}"
+    await execute(kit_url, f"CREATE ROLE {user} LOGIN PASSWORD 'pw'")
+    try:
+        await execute(
+            kit_url,
+            f"CREATE SCHEMA AUTHORIZATION {user}; GRANT CREATE ON SCHEMA public TO {user}; "
+            f"GRANT SELECT, INSERT ON public.__mizzle_migrations TO {user}",
+        )
+        base, _, database = kit_url.rpartition("/")
+        host = base.rpartition("@")[2]
+        monkeypatch.setenv("DATABASE_URL", f"postgresql://{user}:pw@{host}/{database}")
+        assert await cli("migrate") == 0
+        in_own = f"SELECT count(*) FROM pg_class WHERE relnamespace = '{user}'::regnamespace"
+        assert await fetchval(kit_url, in_own) == 0
+    finally:
+        await execute(kit_url, f"DROP OWNED BY {user}")
+        await execute(pg_url, f"DROP ROLE {user}")
+
+
+async def test_a_migration_that_clears_search_path_is_recorded(
+    project: Path, kit_url: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # H32: after pg_dump's set_config('search_path', '', false) the history INSERT failed.
+    assert await cli("generate") == 0
+    assert await cli("generate", "--custom", "--name", "dump") == 0
+    custom = next(project.glob("migrations/0002_dump/migration.sql"))
+    custom.write_text(
+        custom.read_text() + "SELECT pg_catalog.set_config('search_path', '', false);\n"
+        "INSERT INTO public.users (email) VALUES ('x@y.z');\n"
+    )
+    assert await cli("migrate") == 0
+    capsys.readouterr()
+    assert await cli("migrate") == 0
+    assert "Database is up to date." in capsys.readouterr().out
+    assert await fetchval(kit_url, "SELECT count(*) FROM users") == 1
+
+
+async def test_a_failed_record_rolls_back_the_last_batch(
+    project: Path, kit_url: str, pg_url: str
+) -> None:
+    # H33: after a no-transaction chunk, the last batch committed before the history INSERT
+    # ran alone; when that failed the batch's data stayed and the next run applied it again.
+    role = f"kit_nohist_{uuid.uuid4().hex[:8]}"
+    await execute(kit_url, f"CREATE ROLE {role}")
+    try:
+        assert await cli("generate") == 0
+        assert await cli("migrate") == 0
+        await execute(
+            kit_url,
+            f"GRANT INSERT ON users TO {role}; GRANT USAGE ON SEQUENCE users_id_seq TO {role}",
+        )
+        assert await cli("generate", "--custom", "--name", "backfill") == 0
+        custom = next(project.glob("migrations/0002_backfill/migration.sql"))
+        custom.write_text(
+            custom.read_text() + "-- mizzle:no-transaction\n"
+            "CREATE INDEX CONCURRENTLY IF NOT EXISTS users_name_idx ON users (name);\n"
+            "-- mizzle:breakpoint\n"
+            f"SET ROLE {role};\n"
+            "INSERT INTO users (email) VALUES ('x@y.z');\n"
+        )
+        assert await cli("migrate") == 1  # the role cannot write the history
+        assert await fetchval(kit_url, "SELECT count(*) FROM users") == 0
+    finally:
+        await execute(kit_url, f"DROP OWNED BY {role}")
+        await execute(pg_url, f"DROP ROLE {role}")
+
+
+async def test_pull_update_reads_the_schemas_the_project_manages(
+    project: Path, kit_url: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # H34: pull --update read only schema_filter, so a table in another schema the project
+    # manages was recorded as dropped and removed from the module.
+    rewrite_schema(
+        project,
+        V1 + '\nclass Audit(Table, name="audit", schema="ops"):\n    id = serial().primary_key()\n',
+        monkeypatch,
+    )
+    assert await cli("generate") == 0
+    assert await cli("migrate") == 0
+    await execute(kit_url, "ALTER TABLE users ADD COLUMN nickname text")
+    assert await cli("pull", "--update", "--name", "nick") == 0
+    sql = next(project.glob("migrations/0002_nick/migration.sql")).read_text()
+    assert "nickname" in sql and "DROP" not in sql, sql
+    assert 'name="audit"' in schema_file(project).read_text().replace("'", '"')
+
+
+async def test_reset_refuses_a_target_a_connection_service_picks(
+    project: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # H35: the prompt named localhost while ?service= (or PGSERVICE) chose the server.
+    assert await cli("generate") == 0
+    monkeypatch.setenv("DATABASE_URL", "postgresql://u:pw@/appdb?service=prod")
+    capsys.readouterr()
+    assert await cli("reset", "--force") == 1
+    err = capsys.readouterr().err
+    assert "service 'prod'" in err and "localhost" not in err, err
+    monkeypatch.setenv("DATABASE_URL", "postgresql://u:pw@db.internal/appdb")
+    monkeypatch.setenv("PGSERVICE", "prod")
+    assert await cli("reset", "--force") == 1
+    err = capsys.readouterr().err
+    assert "service 'prod'" in err, err
+    # A URL that names the host and port decides the target itself.
+    monkeypatch.setenv("DATABASE_URL", "postgresql://u:pw@db.internal:6543/appdb")
+    assert await cli("reset", "--force") == 1
+    assert "db.internal:6543/appdb" in capsys.readouterr().err
