@@ -2150,3 +2150,35 @@ async def test_reset_names_the_host_from_the_query_or_pghost(
     monkeypatch.setenv("PGPORT", "6544")
     assert await cli("reset", "--force") == 1
     assert "db.pghost:6544/appdb" in capsys.readouterr().err
+
+
+async def test_pull_skips_a_table_without_columns(
+    project: Path, kit_url: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # G20: the class had an empty body, so generate failed with an IndentationError.
+    await execute(kit_url, "CREATE TABLE nocols (); CREATE TABLE t (id int PRIMARY KEY)")
+    module = fresh_project(project, monkeypatch)
+    assert await cli("pull") == 0
+    assert "warning: pull skips table public.nocols (it has no columns)" in capsys.readouterr().err
+    assert "nocols" not in module.read_text()
+    assert await cli("generate") == 0
+    assert "No schema changes." in capsys.readouterr().out
+
+
+async def test_drop_as_a_read_only_role(
+    project: Path, kit_url: str, pg_url: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # G22: drop created the migrations table just to read it, which a read-only role cannot.
+    user = f"kit_ro_{uuid.uuid4().hex[:8]}"
+    await execute(kit_url, f"CREATE ROLE {user} LOGIN PASSWORD 'pw'")
+    try:
+        await execute(kit_url, f"REVOKE CREATE ON SCHEMA public FROM PUBLIC, {user}")
+        assert await cli("generate") == 0
+        base, _, database = kit_url.rpartition("/")
+        host = base.rpartition("@")[2]
+        monkeypatch.setenv("DATABASE_URL", f"postgresql://{user}:pw@{host}/{database}")
+        assert await cli("drop") == 0
+        assert not list(project.glob("migrations/0001_*"))
+    finally:
+        await execute(kit_url, f"DROP OWNED BY {user}")
+        await execute(pg_url, f"DROP ROLE {user}")

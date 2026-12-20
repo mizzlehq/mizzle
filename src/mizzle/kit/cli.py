@@ -16,7 +16,7 @@ import uuid
 from collections.abc import Awaitable, Callable, Sequence
 from pathlib import Path
 from typing import Protocol, cast
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 from mizzle.core.errors import DatabaseError, DataLossBlocked, MigrationError, MizzleError
 from mizzle.core.snapshot import Snapshot, empty_snapshot
@@ -405,10 +405,16 @@ def _url_target(url: str) -> tuple[str, str]:
         raise MigrationError("the database URL must be a postgresql:// URL")
     # Where the driver connects: the URL's host, else ?host=, else PGHOST (F15).
     query = {k: v[-1] for k, v in parse_qs(parsed.query).items()}
-    host = parsed.hostname or query.get("host") or os.environ.get("PGHOST") or "localhost"
+    # The driver percent-decodes the host and database name, so compare them decoded (G23).
+    host = (
+        unquote(parsed.hostname or "")
+        or query.get("host")
+        or os.environ.get("PGHOST")
+        or "localhost"
+    )
     if port := port or query.get("port") or os.environ.get("PGPORT"):
         host = f"{host}:{port}"
-    return host, parsed.path.lstrip("/")
+    return host, unquote(parsed.path.lstrip("/"))
 
 
 def _managed_only(live: Snapshot, managed: Snapshot) -> Snapshot:
@@ -698,6 +704,10 @@ def cmd_pull(config: Config, args: Args) -> int:
             return live, previous
 
     snapshot, previous = asyncio.run(_with_driver(config, run))
+    for key, table in list(snapshot["tables"].items()):
+        if not table["columns"]:  # a Table needs a column: CREATE TABLE t () (G20)
+            print(f"warning: pull skips table {key} (it has no columns)", file=sys.stderr)
+            del snapshot["tables"][key]
     # The file's text first: a .mizzle file that cannot be written must not leave a recorded
     # migration behind (the next pull --update would then see nothing to do).
     if out.suffix == ".mizzle":
@@ -968,19 +978,8 @@ def cmd_drop(config: Config, args: Args) -> int:
     if not migrations:
         raise MigrationError("there are no migrations to drop")
     latest = migrations[-1]
-    try:
-        config.url()
-        has_url = True
-    except MigrationError:
-        has_url = False
-    if has_url:
-
-        async def applied(driver: Driver, dialect: Dialect) -> dict[str, str]:
-            async with driver.acquire() as conn:
-                await dialect.ensure_migrations_table(conn, config.migrations_schema)
-                return await dialect.applied_migrations(conn, config.migrations_schema)
-
-        done = asyncio.run(_with_driver(config, applied))
+    # Read only, so a read-only role can check too (G22).
+    if (done := _applied_now(config)) is not None:
         # A squash the database adopted is applied too, though its own name is not recorded:
         # dropping it deleted the only copy of the history (C21).
         if latest.name in done or squash_adopted(latest, done):

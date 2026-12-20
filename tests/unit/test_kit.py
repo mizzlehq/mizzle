@@ -951,3 +951,45 @@ def test_a_role_switched_to_existing_is_not_dropped() -> None:
     assert new.get("existing_roles") == ["f06_x"]
     assert diff(old, new) == []
     assert diff(old, schema(role("f06_y"))) != []  # a removed role is still dropped
+
+
+def test_init_writes_valid_toml_for_non_bmp_and_control_characters(tmp_path: Path) -> None:
+    # G21: json.dumps wrote "\ud835\udcc1" surrogate escapes, which TOML rejects.
+    from mizzle.kit.init import init_project
+
+    init_project(
+        tmp_path, schema_file=Path("schema.py"), out="mig_\U0001d501\x7f\x01", url_env="DB"
+    )
+    assert load_config(cwd=tmp_path).out == tmp_path / "mig_\U0001d501\x7f\x01"
+
+
+def test_dotenv_skips_a_utf8_bom(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # G24: the BOM became part of the first key, so it was skipped silently.
+    import os
+
+    from mizzle.kit.config import load_dotenv
+
+    (tmp_path / ".env").write_bytes("\ufeffRV_BOM_URL=postgresql://h/db\n".encode())
+    monkeypatch.delenv("RV_BOM_URL", raising=False)
+    load_dotenv(tmp_path / ".env")
+    assert os.environ["RV_BOM_URL"] == "postgresql://h/db"
+
+
+def test_a_syntax_error_in_the_schema_module_is_a_clean_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # G25: only ImportError was caught, so a SyntaxError printed a traceback.
+    module = "broken_schema_g25"
+    (tmp_path / f"{module}.py").write_text("class A:\nx = 1\n")
+    (tmp_path / "mizzle.toml").write_text(f'schema = "{module}"\n')
+    monkeypatch.syspath_prepend(str(tmp_path))
+    config = load_config(cwd=tmp_path)
+    with pytest.raises(MigrationError, match=rf"cannot import schema module '{module}'.*py:2"):
+        config.load_tables()
+
+
+def test_url_target_decodes_the_database_name() -> None:
+    # G23: reset compared --database with the still percent-encoded path.
+    from mizzle.kit.cli import _url_target
+
+    assert _url_target("postgresql://u@db%2Dhost:5/rv2%5Fcli%5Fe") == ("db-host:5", "rv2_cli_e")

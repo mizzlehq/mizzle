@@ -41,15 +41,21 @@ def _module_name(schema_file: Path, root: Path) -> str:
     return ".".join(parts)
 
 
+def _toml_str(value: str) -> str:
+    """A TOML basic string: json.dumps escapes a backslash, quote and C0 control (F17);
+    ensure_ascii=False keeps non-BMP characters out of surrogate escapes, and DEL is a
+    control TOML needs escaped too (G21)."""
+    return json.dumps(value, ensure_ascii=False).replace("\x7f", "\\u007f")
+
+
 def _toml_settings(module: str, out: str, url_env: str) -> str:
-    # json.dumps writes a valid TOML basic string: a backslash or quote is escaped (F17).
     return (
         "# Module(s) with your Table classes.\n"
-        f"schema = {json.dumps(module)}\n"
+        f"schema = {_toml_str(module)}\n"
         "# Migrations folder. Commit it.\n"
-        f"out = {json.dumps(out)}\n"
+        f"out = {_toml_str(out)}\n"
         "# Environment variable holding the database URL (never put the URL in this file).\n"
-        f"url_env = {json.dumps(url_env)}\n"
+        f"url_env = {_toml_str(url_env)}\n"
     )
 
 

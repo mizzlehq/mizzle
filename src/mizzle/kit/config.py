@@ -85,8 +85,13 @@ class Config:
         for module_name in self.schema:
             try:
                 module = importlib.import_module(module_name)
-            except ImportError as exc:
-                raise MigrationError(f"cannot import schema module {module_name!r}: {exc}") from exc
+            except (ImportError, SyntaxError) as exc:  # no traceback for a typo (G25)
+                why = (
+                    f"{exc.msg} ({exc.filename}:{exc.lineno})"
+                    if isinstance(exc, SyntaxError)
+                    else str(exc)
+                )
+                raise MigrationError(f"cannot import schema module {module_name!r}: {why}") from exc
             members += cast(dict[str, object], vars(module)).values()
         return members
 
@@ -163,7 +168,7 @@ def load_dotenv(path: Path) -> None:
     environment win, so ``export DATABASE_URL=...`` overrides the file."""
     if not path.is_file():
         return
-    for raw in path.read_text(encoding="utf-8").splitlines():
+    for raw in path.read_text(encoding="utf-8-sig").splitlines():  # a BOM is not a key (G24)
         line = raw.strip().removeprefix("export ").strip()
         if not line or line.startswith("#"):
             continue
