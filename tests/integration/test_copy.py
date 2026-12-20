@@ -2,6 +2,7 @@
 
 import asyncio
 import io
+from collections.abc import Iterator
 from pathlib import Path
 from typing import final
 
@@ -440,3 +441,21 @@ async def test_copy_into_runs_python_defaults_once_per_row(
     finally:
         async with driver.acquire() as conn:
             await conn.execute("DROP TABLE copy_counted, copy_counted_range", [])
+
+
+@pytest.mark.parametrize("error", [FileNotFoundError("data.csv"), ValueError("bad line 7")])
+async def test_copy_into_raises_the_rows_own_error(db: Database, error: Exception) -> None:
+    # G01: an OSError from the caller's rows looked like a lost connection and expired the
+    # pool; a ValueError became "a COPY value ... cannot be encoded (value hidden)".
+    def failing() -> Iterator[dict[str, object]]:
+        yield from rows(3)
+        raise error
+
+    await db.copy_into(Rows, rows(1, start=10))
+    await asyncio.gather(*(db.execute(sql("SELECT pg_sleep(0.05)")) for _ in range(3)))
+    assert db.pool_stats().idle == 3
+    with pytest.raises(type(error)) as raised:
+        await db.copy_into(Rows, failing())
+    assert raised.value is error
+    # Only the cancelled COPY's own connection is replaced; the others stay pooled.
+    assert db.pool_stats().idle == 2 and await count(db) == 1

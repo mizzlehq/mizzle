@@ -138,6 +138,12 @@ name. Split such a change into two migrations: drop first, then rename or create
   gives (`Range`, `Record`...). `decode=` gets that form too. Read such a column with a
   plain select when you need the driver's value.
 
+## Values Python cannot hold
+
+A `time` or `timetz` of `24:00:00` (PostgreSQL allows it) cannot be read as a Python
+`time`, which ends at 23:59:59.999999: the read raises `DatabaseError`. Select the column
+`::text` with `sql()`.
+
 ## Savepoints belong to one task
 
 Inside a savepoint (`tx.transaction()`), only the task that opened it may run statements:

@@ -6,6 +6,7 @@ import json
 from collections.abc import AsyncGenerator, AsyncIterator
 from decimal import Decimal
 
+import asyncpg
 import pytest
 
 from mizzle import Database, ListenerOverflow, Notification, QueryError, Reconnected, sql
@@ -153,6 +154,38 @@ async def test_a_killed_listener_reconnects_and_says_so(
         assert payloads(await take(events, 1)) == ["after"]
 
 
+async def test_closing_during_a_reconnect_leaves_no_connection(
+    db: Database, pg_url: str, driver: PostgresDriver, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # G03: a reconnect still running when the block closed opened a LISTEN connection that
+    # was never closed, and the reader got Reconnected after the close.
+    opened = asyncio.Event()
+    connect = asyncpg.connect
+
+    async def held_open(dsn: str, **options: object) -> asyncpg.Connection:
+        if APP in dsn:  # the listener's
+            await opened.wait()
+        return await connect(dsn, **options)  # pyright: ignore[reportCallIssue, reportArgumentType]
+
+    async with db.listen("race", url=with_app(pg_url, APP)) as events:
+        monkeypatch.setattr(asyncpg, "connect", held_open)
+        reader = asyncio.create_task(take(events, 1))
+        await asyncio.sleep(0.1)
+        await kill_listener(driver)
+        await asyncio.sleep(0.2)  # the reader is reconnecting
+    opened.set()
+    with pytest.raises(QueryError, match="listener is closed"):
+        await reader
+    async with asyncio.timeout(5):
+        while True:  # the new connection is closed, not kept
+            [row] = await db.execute(
+                sql("SELECT count(*) AS n FROM pg_stat_activity WHERE application_name = {}", APP)
+            )
+            if row["n"] == 0:
+                break
+            await asyncio.sleep(0.05)
+
+
 async def test_keepalive_checks_keep_the_listener_working(db: Database) -> None:
     async with db.listen("quiet", keepalive=0.05) as events:
         waiting = asyncio.ensure_future(anext(events))
@@ -172,6 +205,21 @@ async def test_too_many_unread_notifications_raise(db: Database) -> None:
         assert payloads(await take(events, 2)) == ["0", "1"]  # queued ones first
         with pytest.raises(ListenerOverflow, match="2 notifications behind"):
             await anext(events)
+
+
+async def test_an_overflow_is_raised_before_later_notifications(db: Database) -> None:
+    # G02: once a read made room, later notifications were queued again, and with steady
+    # traffic the gap was skipped without a ListenerOverflow.
+    async with db.listen("gap", max_queue=2) as events:
+        for i in range(3):  # "2" is dropped
+            await db.notify("gap", str(i))
+        await asyncio.sleep(0.2)
+        assert payloads(await take(events, 1)) == ["0"]
+        await db.notify("gap", "3")
+        await asyncio.sleep(0.2)
+        assert payloads(await take(events, 1)) == ["1"]
+        with pytest.raises(ListenerOverflow):
+            await take(events, 1)
 
 
 async def test_listen_misuse(db: Database) -> None:

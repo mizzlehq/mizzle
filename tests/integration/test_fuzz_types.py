@@ -17,7 +17,7 @@ import pytest
 from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
 
-from mizzle import Database, Table, eq, many, one, sql
+from mizzle import Database, DatabaseError, Table, eq, many, one, sql
 from mizzle.pg import (
     array,
     bigint,
@@ -328,3 +328,14 @@ async def test_timetz_keeps_the_seconds_of_its_offset(pg_url: str) -> None:
         finally:
             async with db.driver.acquire() as conn:
                 await conn.execute("DROP TABLE fuzz_clocks", [])
+
+
+@pytest.mark.parametrize("type_", ["time", "timetz"])
+async def test_time_24_00_raises_a_clear_error(pg_url: str, type_: str) -> None:
+    # G04: PostgreSQL allows 24:00:00; Python's time stops at 23:59:59.999999, and the
+    # read failed with a raw "hour must be in 0..23".
+    async with await Database.connect(pg_url, pool_size=1) as db:
+        with pytest.raises(DatabaseError, match=r"24:00.*::text"):
+            await db.execute(sql(f"SELECT '24:00:00+02'::{type_} AS v"))
+        [row] = await db.execute(sql(f"SELECT '24:00:00+02'::{type_}::text AS v"))
+        assert str(row["v"]).startswith("24:00:00")
