@@ -212,10 +212,17 @@ class Dialect(Protocol):
     def view_definition(self, query: Node, casing: Casing | None) -> str: ...
 
     async def introspect(
-        self, conn: Connection, schemas: Sequence[str], roles: Sequence[str] = ()
+        self,
+        conn: Connection,
+        schemas: Sequence[str],
+        roles: Sequence[str] = (),
+        *,
+        references: Sequence[str] | None = None,
     ) -> Snapshot:
         """The database's schema. ``roles``: the role names to read (roles belong to the
-        whole server, so only the ones a schema manages are ever read)."""
+        whole server, so only the ones a schema manages are ever read). ``references``: the
+        schemas a foreign key may point into (default: ``schemas``); one into any other
+        schema is not read."""
         ...
 
     async def skipped_objects(self, conn: Connection, schemas: Sequence[str]) -> list[str]:

@@ -505,10 +505,15 @@ def _indexes_query(version: int) -> str:
 
 
 async def introspect(
-    conn: Connection, schemas: Sequence[str] = (DEFAULT_SCHEMA,), roles: Sequence[str] = ()
+    conn: Connection,
+    schemas: Sequence[str] = (DEFAULT_SCHEMA,),
+    roles: Sequence[str] = (),
+    *,
+    references: Sequence[str] | None = None,
 ) -> Snapshot:
     """The database's schema, read in UTC: the server prints a timestamptz constant (a
-    default, a check) in the session TimeZone, and a schema writes it in UTC (Q4-15)."""
+    default, a check) in the session TimeZone, and a schema writes it in UTC (Q4-15).
+    ``references``: the schemas a foreign key may point into (default: ``schemas``)."""
     for schema in schemas:
         check_schema_name(schema)
     try:
@@ -516,7 +521,7 @@ async def introspect(
             await conn.execute("SET LOCAL TimeZone = 'UTC'", [])
             # Printed '...' strings keep their backslashes as written (K8-3).
             await conn.execute("SET LOCAL standard_conforming_strings = on", [])
-            snapshot = await _introspect(conn, schemas, roles)
+            snapshot = await _introspect(conn, schemas, roles, references)
             rows = await conn.fetch_dicts(_SERVER_KEYWORDS, [])
             _requote_types(snapshot, frozenset(str(r["word"]) for r in rows))
             raise _Undo(snapshot)
@@ -536,7 +541,12 @@ def _requote_types(snapshot: Snapshot, server_keywords: frozenset[str]) -> None:
             column["default"] = requote_casts(default, server_keywords)
 
 
-async def _introspect(conn: Connection, schemas: Sequence[str], roles: Sequence[str]) -> Snapshot:
+async def _introspect(
+    conn: Connection,
+    schemas: Sequence[str],
+    roles: Sequence[str],
+    references: Sequence[str] | None = None,
+) -> Snapshot:
     snapshot = empty_snapshot("postgresql")
     version = await _server_version_num(conn)
     schema_list = list(schemas)
@@ -574,7 +584,8 @@ async def _introspect(conn: Connection, schemas: Sequence[str], roles: Sequence[
         column = _column(row)
         by_oid[_int(row["table_oid"])]["columns"][column["name"]] = column
 
-    for row in await conn.fetch_dicts(_constraints_query(version), [oids, schema_list]):
+    targets = schema_list if references is None else list(references)
+    for row in await conn.fetch_dicts(_constraints_query(version), [oids, targets]):
         table = by_oid[_int(row["table_oid"])]
         name, columns = str(row["name"]), _strs(row["columns"])
         match row["kind"]:

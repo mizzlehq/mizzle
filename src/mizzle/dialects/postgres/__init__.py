@@ -86,9 +86,14 @@ class PostgresDialect:
         return ddl.view_definition(query, casing)
 
     async def introspect(
-        self, conn: Connection, schemas: Sequence[str], roles: Sequence[str] = ()
+        self,
+        conn: Connection,
+        schemas: Sequence[str],
+        roles: Sequence[str] = (),
+        *,
+        references: Sequence[str] | None = None,
     ) -> Snapshot:
-        return await introspect(conn, schemas, roles)
+        return await introspect(conn, schemas, roles, references=references)
 
     async def normalize_snapshot(self, conn: Connection, snapshot: Snapshot) -> Snapshot:
         return await normalize_snapshot(conn, snapshot)

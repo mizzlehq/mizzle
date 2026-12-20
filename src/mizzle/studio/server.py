@@ -39,11 +39,12 @@ from collections.abc import (
     Awaitable,
     Callable,
     Collection,
+    Generator,
     Iterable,
     Mapping,
     Sequence,
 )
-from contextlib import aclosing, asynccontextmanager
+from contextlib import aclosing, asynccontextmanager, contextmanager
 from dataclasses import dataclass, field
 from decimal import Decimal
 from pathlib import Path
@@ -243,7 +244,11 @@ class Studio:
         if self.tables is None or refresh:
             async with self.pool().acquire() as conn, conn.transaction(readonly=True):
                 # One schema at a time: within one, the "schema.name" key cannot collide.
-                snapshots = [await self.dialect.introspect(conn, [s]) for s in self.schemas]
+                # Foreign keys into the other shown schemas are still read (F10).
+                snapshots = [
+                    await self.dialect.introspect(conn, [s], references=self.schemas)
+                    for s in self.schemas
+                ]
                 rows = await conn.fetch_dicts(_BASE_TYPES, [self.schemas])
             self.tables = {
                 (t["schema"], t["name"]): t for s in snapshots for t in s["tables"].values()
@@ -1113,6 +1118,15 @@ _CONSOLE_ROW = (
 )
 
 
+# INSERT/UPDATE/DELETE ... RETURNING cannot be a cursor's query, but can be a top-level
+# WITH's: its rows come out as text the same way (the statement always runs to its end).
+_CONSOLE_DML = (
+    "WITH mizzle_dml AS (\n{}\n) SELECT pg_catalog.to_json(mizzle_row.*)::pg_catalog.text, "
+    "pg_catalog.record_out(mizzle_row.*)::pg_catalog.text FROM mizzle_dml mizzle_row"
+)
+_DML = re.compile(r"(?i)(insert|update|delete)\b")
+
+
 def _record_fields(text: str) -> list[str | None]:
     """The fields of a record's text, as in ``(1,"a b",)``. An empty unquoted field is
     NULL; a quoted one doubles its quotes and escapes backslashes."""
@@ -1167,10 +1181,23 @@ def _text_rows(rows: list[Row]) -> _Shown:
 
 
 def _decoded(rows: list[Row]) -> _Shown:
-    """Rows as the driver decoded them (statements that are not plain queries)."""
+    """Rows as the driver decoded them (statements that are neither plain queries nor
+    INSERT/UPDATE/DELETE ... RETURNING)."""
     # By position: a dict would merge two columns with the same name (C9).
     columns = list(cast(_Named, cast(object, rows[0])).keys()) if rows else []
     return columns, [[jsonable(v) for v in r] for r in rows]
+
+
+@contextmanager
+def _undecodable() -> Generator[None]:
+    """A value the driver cannot make a Python value of (a BC date, year 10000, 24:00) is
+    a clear error, not a 500 (F42)."""
+    try:
+        yield
+    except (ValueError, OverflowError) as exc:
+        raise StudioError(
+            f"a value in the result cannot be shown ({exc}); select it as ::text"
+        ) from exc
 
 
 async def run_sql(studio: Studio, request: Request) -> Response:
@@ -1201,8 +1228,17 @@ async def run_sql(studio: Studio, request: Request) -> Response:
                 await conn.fetch(f"DECLARE {cursor} NO SCROLL CURSOR FOR {query}", [])
         except DatabaseError:
             none: list[Row] = []
-            async with aclosing(conn.cursor(statement, [], MAX_SQL_ROWS + 1)) as batches:
-                return _decoded(await anext(batches, none))
+            if _DML.match(statement, first_token(statement)):
+                try:
+                    async with conn.transaction():  # no RETURNING: refused, run it as is
+                        dml = _CONSOLE_DML.format(statement)
+                        async with aclosing(conn.cursor(dml, [], MAX_SQL_ROWS + 1)) as batches:
+                            return _text_rows(await anext(batches, none))
+                except DatabaseError:
+                    pass
+            with _undecodable():
+                async with aclosing(conn.cursor(statement, [], MAX_SQL_ROWS + 1)) as batches:
+                    return _decoded(await anext(batches, none))
         rows = await conn.fetch(f"FETCH {MAX_SQL_ROWS + 1} FROM {cursor}", [])
         if len(rows) > MAX_SQL_ROWS:
             # ponytail: MOVE also builds _CONSOLE_ROW's text for rows it skips; split the
@@ -1220,7 +1256,8 @@ async def run_sql(studio: Studio, request: Request) -> Response:
             # transaction of ours (which committed the rows the user rolled back). S5-5: so
             # do CALL and DO, which may COMMIT themselves (inside a BEGIN of the user's they
             # run in it, as in psql). They return at most one row.
-            return _decoded(await conn.fetch(statement, []))
+            with _undecodable():
+                return _decoded(await conn.fetch(statement, []))
         # A cursor needs a transaction; each statement commits on its own (a savepoint
         # inside a BEGIN of the user's).
         try:
@@ -1231,7 +1268,8 @@ async def run_sql(studio: Studio, request: Request) -> Response:
                 raise
             # VACUUM, CREATE DATABASE, ...: refused before they started, so running them on
             # their own is safe. They return no rows.
-            return _decoded(await conn.fetch(statement, []))
+            with _undecodable():
+                return _decoded(await conn.fetch(statement, []))
 
     async def run(conn: Connection) -> list[dict[str, object]]:
         results: list[dict[str, object]] = []

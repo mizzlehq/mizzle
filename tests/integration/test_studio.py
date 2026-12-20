@@ -2224,3 +2224,58 @@ def test_keys_and_filters_compare_as_the_domains_base_type(client: TestClient) -
         assert bad.status_code == 400
     finally:
         _sql(client, "drop table st_dk, st_dp; drop domain st_code, st_pos")
+
+
+async def test_relationships_across_shown_schemas(pg_url: str, driver: PostgresDriver) -> None:
+    # Studio reads one schema at a time; a foreign key into another schema it shows must
+    # still be an edge (introspection skips FKs into schemas it does not read, F10).
+    async with driver.acquire() as conn:
+        await conn.execute("DROP SCHEMA IF EXISTS st_other CASCADE", [])
+        await conn.execute(
+            "CREATE SCHEMA st_other; CREATE TABLE st_other.notes "
+            "(id int PRIMARY KEY, user_id int REFERENCES public.users)",
+            [],
+        )
+    try:
+        with make_client(pg_url, schemas=("public", "st_other")) as client:
+            data = client.get("/api/schema/relationships", headers=AUTH).json()
+            edge = next(e for e in data["relationships"] if e["from_table"] == "notes")
+            assert (edge["to_schema"], edge["to_table"]) == ("public", "users")
+    finally:
+        async with driver.acquire() as conn:
+            await conn.execute("DROP SCHEMA st_other CASCADE", [])
+
+
+async def test_console_shows_postgres_text_for_returning_and_fetch(
+    pg_url: str, driver: PostgresDriver
+) -> None:
+    # F42: INSERT ... RETURNING and FETCH were still decoded by the driver: a BC date or
+    # 24:00 was a 500. RETURNING now shows PostgreSQL's text; what still cannot be shown
+    # is a clear 400.
+    async with driver.acquire() as conn:
+        await conn.execute("DROP TABLE IF EXISTS public.console_ret", [])
+        await conn.execute("CREATE TABLE public.console_ret (d date, t time)", [])
+    try:
+        with make_client(pg_url) as client:
+            sql = (
+                "insert into console_ret values ('0044-03-15 BC', '24:00') "
+                "returning d, t, '1 year 1 mon'::interval as iv"
+            )
+            response = client.post("/api/sql", json={"sql": sql}, headers=AUTH)
+            assert response.status_code == 200, response.text
+            assert response.json()["columns"] == ["d", "t", "iv"]
+            assert response.json()["rows"] == [["0044-03-15 BC", "24:00:00", "1 year 1 mon"]]
+            response = client.post(
+                "/api/sql", json={"sql": "delete from console_ret returning d"}, headers=AUTH
+            )
+            assert response.json()["rows"] == [["0044-03-15 BC"]], response.text
+            batch = (
+                "begin; declare c cursor for select '0044-03-15 BC'::date as d; "
+                "fetch all from c; rollback"
+            )
+            response = client.post("/api/sql", json={"sql": batch}, headers=AUTH)
+            assert response.status_code == 400, response.text
+            assert "::text" in response.json()["error"]
+    finally:
+        async with driver.acquire() as conn:
+            await conn.execute("DROP TABLE public.console_ret", [])
