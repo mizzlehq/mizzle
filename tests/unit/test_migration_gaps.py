@@ -33,25 +33,20 @@ def sqls(old: Snapshot, new: Snapshot) -> list[str]:
 
 
 def test_long_generated_names_never_collide_and_are_stable() -> None:
-    def table(name: str) -> type[Table]:
-        @final
-        class T(Table, name=name):
-            id = integer().primary_key()
-            ref = integer().unique()
+    long = "c" * 61  # a given name stays within 63 bytes (F09); generated ones can exceed it
 
-        return T
+    @final
+    class T(Table, name="t"):
+        id = integer().primary_key()
+        a = integer(f"{long}_a").unique()
+        b = integer(f"{long}_b").unique()
 
-    # The same first 63 bytes: plain truncation gave both tables the same key names.
-    a, b = "t_" + "x" * 70 + "_a", "t_" + "x" * 70 + "_b"
-    snap = build_snapshot([table(a), table(b)], dialect)
-    names = [
-        n
-        for t in snap["tables"].values()
-        for n in [*t["uniques"], *(pk["name"] for pk in [t["primary_key"]] if pk)]
-    ]
-    assert len(set(names)) == 4 and all(len(n) == 63 for n in names), names
-    assert all(n.endswith(("_key", "_pkey")) for n in names)
-    again = build_snapshot([table(a), table(b)], dialect)
+    # The same first 63 bytes: plain truncation gave both keys the same name.
+    snap = build_snapshot([T], dialect)
+    names = list(snap["tables"]["public.t"]["uniques"])
+    assert len(set(names)) == 2 and all(len(n) == 63 for n in names), names
+    assert all(n.endswith("_key") for n in names)
+    again = build_snapshot([T], dialect)
     assert diff(snap, again) == []  # stable
 
 

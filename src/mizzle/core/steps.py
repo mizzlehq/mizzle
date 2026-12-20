@@ -135,6 +135,20 @@ class AddEnumValue(Step):
 
 
 @dataclass(frozen=True)
+class RenameEnum(Step):
+    """Move a dropped enum out of the way of a table or view that takes its name; the
+    renamed type is dropped at the end."""
+
+    schema: str
+    name: str
+    new: str
+
+    @override
+    def describe(self) -> str:
+        return f"rename enum {self.name} to {self.new}"
+
+
+@dataclass(frozen=True)
 class RenameEnumValue(Step):
     schema: str
     name: str

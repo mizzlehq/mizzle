@@ -59,6 +59,7 @@ from mizzle.core.steps import (
     DropView,
     RenameColumn,
     RenameConstraint,
+    RenameEnum,
     RenameEnumValue,
     RenameIndex,
     RenameTable,
@@ -711,33 +712,42 @@ def _alter_identity(step: AlterColumnIdentity, sql_type: str) -> str:
     old, new = step.old, step.new
     if new is None:
         return f"{col} DROP IDENTITY"
+    # Advance past existing IDs, staying on START + k * INCREMENT (S54).
+    # div truncates toward zero. Count full steps from the value one step
+    # before START, clamping empty tables and values behind START to zero.
+    # Numeric arithmetic avoids overflow across the full bigint range.
+    table = qualified(step.schema, step.table)
+    name = quote(step.column)
+    sequence = f"pg_catalog.pg_get_serial_sequence({literal(table)}, {literal(step.column)})"
+    start, inc = new["start"], new["increment"]
+    extreme = "max" if inc > 0 else "min"
+    steps = (
+        f"greatest(0, pg_catalog.div(pg_catalog.{extreme}({name})::pg_catalog.numeric "
+        f"OPERATOR(pg_catalog.-) ({start - inc}), {inc}))"
+    )
+    past_rows = (
+        f";\nSELECT pg_catalog.setval({sequence}, "
+        f"({start} OPERATOR(pg_catalog.+) ({steps} OPERATOR(pg_catalog.*) ({inc})))"
+        f"::pg_catalog.int8, false) FROM {table}"
+    )
     if old is None:
-        add = f"{col} ADD {_identity(new, sql_type)}"
-        # Advance past existing IDs, staying on START + k * INCREMENT (S54).
-        # div truncates toward zero. Count full steps from the value one step
-        # before START, clamping empty tables and values behind START to zero.
-        # Numeric arithmetic avoids overflow across the full bigint range.
-        table = qualified(step.schema, step.table)
-        name = quote(step.column)
-        sequence = f"pg_catalog.pg_get_serial_sequence({literal(table)}, {literal(step.column)})"
-        start, inc = new["start"], new["increment"]
-        extreme = "max" if inc > 0 else "min"
-        steps = (
-            f"greatest(0, pg_catalog.div(pg_catalog.{extreme}({name})::pg_catalog.numeric "
-            f"OPERATOR(pg_catalog.-) ({start - inc}), {inc}))"
-        )
-        return (
-            f"{add};\nSELECT pg_catalog.setval({sequence}, "
-            f"({start} OPERATOR(pg_catalog.+) ({steps} OPERATOR(pg_catalog.*) ({inc})))"
-            f"::pg_catalog.int8, false) FROM {table}"
-        )
+        return f"{col} ADD {_identity(new, sql_type)}{past_rows}"
     actions: list[str] = []
     if old["always"] != new["always"]:
         actions.append(f"SET GENERATED {'ALWAYS' if new['always'] else 'BY DEFAULT'}")
     actions += [f"SET {option}" for option in _sequence_options(new, old, sql_type)]
-    if (new["increment"] > 0) != (old["increment"] > 0):
-        # The current value is on the wrong side of the new bounds: start over.
-        actions.append("RESTART")
+
+    def bounds(identity: IdentitySnap) -> tuple[int, int]:
+        low, high = sequence_defaults(sql_type, identity["increment"])
+        return identity.get("min_value", low), identity.get("max_value", high)
+
+    (old_low, old_high), (new_low, new_high) = bounds(old), bounds(new)
+    flipped = (new["increment"] > 0) != (old["increment"] > 0)
+    if flipped or new_low > old_low or new_high < old_high:
+        # The current value may be on the wrong side of the new bounds, or outside them
+        # (F07): start over, past the rows.
+        # ponytail: also restarts a sequence that was still inside; deleted IDs can return.
+        return f"{col} {' '.join([*actions, 'RESTART'])}{past_rows}"
     return f"{col} {' '.join(actions)}"
 
 
@@ -871,6 +881,8 @@ def render_step(step: Step) -> Statement:
                 text += f" BEFORE {literal(before)}"
             # A new enum value cannot be used in the transaction that adds it.
             return Statement(text, transactional=False)
+        case RenameEnum(schema=schema, name=name, new=new):
+            return Statement(f"ALTER TYPE {_enum_name(schema, name)} RENAME TO {quote(new)}")
         case RenameEnumValue(schema=schema, name=name, old=old, new=new):
             values = f"{literal(old)} TO {literal(new)}"
             return Statement(f"ALTER TYPE {_enum_name(schema, name)} RENAME VALUE {values}")
