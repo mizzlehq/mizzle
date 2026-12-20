@@ -890,3 +890,47 @@ def test_config_refuses_an_empty_schema_list(tmp_path: Path) -> None:
     (tmp_path / "mizzle.toml").write_text("schema = []\n")
     with pytest.raises(MigrationError, match="'schema'"):
         load_config(cwd=tmp_path)
+
+
+def test_a_role_still_named_by_a_policy_is_not_dropped() -> None:
+    # F06: role("r") -> role("r", existing=True) emitted DROP ROLE "r" although the policy
+    # still names it (and mizzle never drops an existing=True role).
+    from mizzle.core.schema.constraints import Role as DbRole
+
+    def owned(reader: DbRole) -> Snapshot:
+        class Docs(Table, name="docs"):
+            id = serial().primary_key()
+
+            @classmethod
+            @override
+            def config(cls) -> list[Constraint]:
+                return [rls(), policy("p", to=[reader], using=sql("true"))]
+
+        return build_snapshot([Docs], dialect)
+
+    assert diff(owned(role("f06_r")), owned(role("f06_r", existing=True))) == []
+
+
+@pytest.mark.parametrize(
+    "spell",
+    [
+        "table `t{L}` {{ id integer }}",
+        "table t {{ `c{L}` integer }}",
+        'table t {{ id integer\n @@index(id) @name("i{L}") }}',
+        'table t {{ id integer\n @@unique(id) @name("u{L}") }}',
+        'table t {{ id integer\n @@check(id > 0) @name("c{L}") }}',
+        'table t {{ id integer\n @@id(id) @name("p{L}") }}',
+        "table r {{ id integer @id }}\n"
+        'table t {{ id integer\n @@foreign_key(id) -> r(id) @name("f{L}") }}',
+        "table t {{ id integer }}\nview `v{L}` {{ id integer }} as (SELECT 1 AS id)",
+        "enum `e{L}` {{ a }}",
+    ],
+)
+def test_a_name_longer_than_postgres_keeps_is_refused(spell: str) -> None:
+    # F09: PostgreSQL shortens a name over 63 bytes, so status and push showed drift forever
+    # (a long table name: drop table + create table each time).
+    from mizzle.kit.dsl import to_snapshot
+
+    to_snapshot(spell.format(L="x" * 62))  # 63 bytes: kept as written
+    with pytest.raises(SchemaError, match="is too long"):
+        to_snapshot(spell.format(L="é" * 32))

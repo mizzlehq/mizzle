@@ -767,3 +767,152 @@ async def test_enum_replacement_rebinds_typed_literals(
     await migrate(kit_url, empty_snapshot("postgresql"), old)
     await migrate(kit_url, old, to_snapshot(src.replace("a,b", "b,a")))
     assert (await fetch_one(kit_url, "INSERT INTO tags DEFAULT VALUES RETURNING v"))[0] == expected
+
+
+async def migrated(
+    kit_url: str, before: str, after: str, setup: str = "", renames: dict[str, str] | None = None
+) -> None:
+    """Migrate empty -> ``before``, run ``setup``, migrate to ``after``: no drift is left."""
+    from mizzle.kit.diff import StrictRenames, no_renames
+    from mizzle.kit.dsl import to_snapshot
+
+    old, new = to_snapshot(before), to_snapshot(after)
+    await migrate(kit_url, empty_snapshot("postgresql"), old)
+    if setup:
+        await execute(kit_url, setup)
+    resolve = no_renames if renames is None else StrictRenames(renames)
+    await apply(kit_url, dialect.render(diff(old, new, resolve)))
+    assert diff(await live(kit_url), new, compare_expressions=False) == []
+
+
+@pytest.mark.parametrize(
+    ("before", "after", "value"),
+    [("text", "uuid", "'6f1c1d9e-1b1a-4f6e-9a77-1d1c1e1f1a1b'"), ("integer", "bigint", "7")],
+)
+async def test_both_sides_of_a_foreign_key_change_type(
+    kit_url: str, before: str, after: str, value: str
+) -> None:
+    # F01: parent.id and child.pid went text -> uuid together; ALTER of the first failed
+    # ("foreign key constraint cannot be implemented"). The foreign key is dropped first and
+    # added back after.
+    src = "table parent {\n id T @id\n}\ntable child {\n id serial @id\n pid T -> parent.id\n}"
+    await migrated(
+        kit_url,
+        src.replace(" T", f" {before}"),
+        src.replace(" T", f" {after}"),
+        f"INSERT INTO parent VALUES ({value}); INSERT INTO child (pid) VALUES ({value})",
+    )
+    assert (await fetch_one(kit_url, "SELECT pid::text FROM child"))[0] == value.strip("'")
+
+
+async def test_a_column_dropped_with_its_generated_columns(kit_url: str) -> None:
+    # F02: DROP COLUMN a ran before DROP COLUMN g and failed: g = a * 2 depends on it.
+    await migrated(
+        kit_url,
+        "table t {\n id serial @id\n a integer\n g integer @generated(a * 2)\n}",
+        "table t {\n id serial @id\n}",
+        "INSERT INTO t (a) VALUES (1)",
+    )
+
+
+async def test_a_new_generated_column_declared_before_its_new_sources(kit_url: str) -> None:
+    # F03: ADD COLUMN total AS (price * qty) ran before price and qty existed.
+    await migrated(
+        kit_url,
+        "table t {\n id serial @id\n}",
+        "table t {\n id serial @id\n total integer? @generated(price * qty)\n"
+        " price integer?\n qty integer?\n}",
+        "INSERT INTO t DEFAULT VALUES",
+    )
+
+
+@pytest.mark.parametrize("unlogged", [True, False])
+async def test_tables_joined_by_a_foreign_key_change_logged_together(
+    kit_url: str, unlogged: bool
+) -> None:
+    # F04: a logged table cannot reference an unlogged one, so SET UNLOGGED goes to the
+    # referencing table first and SET LOGGED to the referenced one first. Declared in the
+    # order that failed: users first going unlogged, posts first going logged.
+    users = "table users OPT {\n id serial @id\n}\n"
+    posts = "table posts OPT {\n id serial @id\n uid integer -> users.id\n}\n"
+    src = users + posts if unlogged else posts + users
+    await migrated(
+        kit_url,
+        src.replace("OPT", "" if unlogged else "@unlogged"),
+        src.replace("OPT", "@unlogged" if unlogged else ""),
+        "INSERT INTO users DEFAULT VALUES; INSERT INTO posts (uid) VALUES (1)",
+    )
+
+
+_STATUS_TABLE = (
+    "table status {\n id serial @id\n label text\n}\n"
+    "table tasks {\n id serial @id\n status_id integer -> status.id\n}"
+)
+_STATUS_ENUM = "enum status { open, closed }\ntable tasks {\n id serial @id\n status status?\n}"
+
+
+@pytest.mark.parametrize(
+    ("before", "after", "renames"),
+    [
+        (_STATUS_TABLE, _STATUS_ENUM, None),
+        (_STATUS_ENUM, _STATUS_TABLE, None),
+        (
+            "table status {\n id serial @id\n}",
+            "table status_legacy {\n id serial @id\n}\n" + _STATUS_ENUM,
+            {"status": "status_legacy"},
+        ),
+        (
+            "table orders_v2 {\n id serial @id\n}\n"
+            "view orders { id integer } as (SELECT id FROM orders_v2)",
+            "table orders {\n id serial @id\n}",
+            {"orders_v2": "orders"},
+        ),
+        (
+            "enum report { a }\ntable t {\n id serial @id\n r report?\n}",
+            "table t {\n id serial @id\n}\nview report { id integer } as (SELECT 1 AS id)",
+            None,
+        ),
+    ],
+    ids=["table-to-enum", "enum-to-table", "rename-then-enum", "rename-over-view", "enum-to-view"],
+)
+async def test_a_name_moves_between_a_table_a_view_and_an_enum(
+    kit_url: str, before: str, after: str, renames: dict[str, str] | None
+) -> None:
+    # F05: the object that took the name was created (or renamed to it) before the one that
+    # held it was dropped: "type status already exists", "relation orders already exists".
+    await migrated(kit_url, before, after, renames=renames)
+
+
+async def test_an_identity_min_value_raised_above_its_current_value(kit_url: str) -> None:
+    # F07: SET MINVALUE 50 SET START WITH 100 kept the sequence at 1, below the new minimum
+    # ("RESTART value (1) cannot be less than MINVALUE (50)"). It restarts, past the rows.
+    src = "table t {\n id integer @id @identity(by_default OPTS)\n v text?\n}"
+    await migrated(
+        kit_url,
+        src.replace("OPTS", ""),
+        src.replace("OPTS", ", start: 100, min_value: 50"),
+        "INSERT INTO t (v) VALUES ('a'); INSERT INTO t (id) VALUES (120)",
+    )
+    assert (await fetch_one(kit_url, "INSERT INTO t DEFAULT VALUES RETURNING id"))[0] == 121
+
+
+async def test_a_renamed_not_valid_constraint_is_validated(kit_url: str) -> None:
+    # F08: renaming the column renamed the foreign key and the check, and removing not_valid
+    # with it emitted only RENAME CONSTRAINT: both stayed NOT VALID.
+    src = (
+        "table users {\n id serial @id\n}\ntable posts {\n id serial @id\n"
+        ' C integer -> users.id NV\n @@check(C > 0) @name("posts_C_pos") NV\n}'
+    )
+    old = src.replace("C", "user_id")
+    await migrated(
+        kit_url,
+        old.replace("NV", "@not_valid"),
+        src.replace("C", "author_id").replace(" NV", ""),
+        "INSERT INTO users DEFAULT VALUES; INSERT INTO posts (user_id) VALUES (1)",
+        {"posts.user_id": "author_id"},
+    )
+    row = await fetch_one(
+        kit_url,
+        "SELECT bool_and(convalidated) FROM pg_constraint WHERE conrelid = 'posts'::regclass",
+    )
+    assert row[0] is True

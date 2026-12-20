@@ -55,6 +55,7 @@ from mizzle.core.steps import (
     DropView,
     RenameColumn,
     RenameConstraint,
+    RenameEnum,
     RenameEnumValue,
     RenameIndex,
     RenameTable,
@@ -174,6 +175,7 @@ class _Plan:
     drop_rebuilt: list[Step] = field(default_factory=list[Step])  # columns added again
     add_rebuilt: list[Step] = field(default_factory=list[Step])  # after the type changes
     drop_early: list[Step] = field(default_factory=list[Step])  # tables whose names are reused
+    create_enums: list[Step] = field(default_factory=list[Step])  # after drops free names (F05)
     create_tables: list[Step] = field(default_factory=list[Step])
     add_columns: list[Step] = field(default_factory=list[Step])
     alter_columns: list[Step] = field(default_factory=list[Step])
@@ -209,6 +211,7 @@ class _Plan:
             *self.drop_expressions,
             *self.drop_rebuilt,
             *self.drop_early,
+            *self.create_enums,
             *self.create_tables,
             *self.add_columns,
             *self.alter_columns,
@@ -252,7 +255,7 @@ def _diff_enums(
     for k, enum in new["enums"].items():
         before = old["enums"].get(k)
         if before is None:
-            plan.enums.append(CreateEnum(enum))
+            plan.create_enums.append(CreateEnum(enum))
             continue
         schema, name = enum["schema"], enum["name"]
         old_values, new_values = before["values"], enum["values"]
@@ -285,8 +288,15 @@ def _diff_enums(
             )
             plan.enums.append(AddEnumValue(schema, name, value, after, before_value))
     for k, enum in old["enums"].items():
-        if k not in new["enums"]:
-            plan.drop_enums.append(DropEnum(enum["schema"], enum["name"]))
+        if k in new["enums"]:
+            continue
+        schema, name = enum["schema"], enum["name"]
+        if k in new["tables"] or k in new.get("views", {}):  # its name is taken (F05)
+            old_name = _temporary_enum_name(schema, name, taken)
+            taken.add(key(schema, old_name))
+            plan.enums.append(RenameEnum(schema, name, old_name))
+            name = old_name
+        plan.drop_enums.append(DropEnum(schema, name))
     return replaced
 
 
@@ -605,11 +615,9 @@ def _diff_table(
     for cname, column in new["columns"].items():
         before = old["columns"].get(cname)
         if before is None:
-            # A newly generated column can block the same ALTER as an existing one.
-            generated = column.get("generated")
-            late = cname in rebuilt or (
-                generated is not None and _mentions(generated["expression"], retyped)
-            )
+            # A newly generated column can block the same ALTER as an existing one, and can
+            # use columns added in this migration (F03): it is added after both.
+            late = cname in rebuilt or "generated" in column
             (plan.add_rebuilt if late else plan.add_columns).append(AddColumn(schema, name, column))
             continue
         old_default = before["default"]
@@ -662,8 +670,8 @@ def _diff_table(
             )
     for cname, previous in old["columns"].items():
         if cname not in new["columns"]:
-            generated = previous.get("generated")
-            early = generated is not None and _mentions(generated["expression"], old_sources)
+            # Before the columns it uses: a retyped one, or one dropped as well (F02).
+            early = "generated" in previous
             (plan.drop_rebuilt if early else plan.drop_columns).append(
                 DropColumn(schema, name, cname)
             )
@@ -702,8 +710,19 @@ def _diff_table(
         plan.drop_indexes += [DropIndex(schema, n) for n in stale]
         old["indexes"] = {n: i for n, i in old["indexes"].items() if n not in stale}
 
+    def validated(
+        cname: str, was: CheckSnap | ForeignKeySnap, now: CheckSnap | ForeignKeySnap
+    ) -> None:
+        if was.get("not_valid") and not now.get("not_valid"):
+            plan.add_fks.append(ValidateConstraint(schema, name, cname))
+
     def rename(old_name: str, new_name: str) -> None:
         plan.renames.append(RenameConstraint(schema, name, old_name, new_name))
+        # Renamed, and not_valid removed with it (F08).
+        was = old["checks"].get(old_name) or old["foreign_keys"].get(old_name)
+        now = new["checks"].get(new_name) or new["foreign_keys"].get(new_name)
+        if was is not None and now is not None:
+            validated(new_name, was, now)
 
     def same(a: Mapping[str, object], b: Mapping[str, object]) -> bool:
         return _without_name(a) == _without_name(b)
@@ -750,12 +769,6 @@ def _diff_table(
         lambda fk: plan.add_fks.append(AddForeignKey(schema, name, fk)),
         rename,
     )
-
-    def validated(
-        cname: str, was: CheckSnap | ForeignKeySnap, now: CheckSnap | ForeignKeySnap
-    ) -> None:
-        if was.get("not_valid") and not now.get("not_valid"):
-            plan.add_fks.append(ValidateConstraint(schema, name, cname))
 
     for cname, check in old["checks"].items():
         if (new_check := new["checks"].get(cname)) is not None and same_check(check, new_check):
@@ -844,8 +857,12 @@ def diff(
             # A view of the same name takes its place: the table must go first.
             replaced = k in new.get("views", {})
             drops = plan.drop_replaced if replaced else plan.drop_tables
-            if _relation_names(table) & _relation_names(*new_in(table["schema"])):
-                drops = plan.drop_early  # an index name is used again (a table recreated)
+            if k in new["enums"] or _relation_names(table) & _relation_names(
+                *new_in(table["schema"])
+            ):
+                # An index name is used again (a table recreated), or an enum takes its
+                # name: CreateEnum runs after drop_early (F05).
+                drops = plan.drop_early
             drops.append(DropTable(table["schema"], table["name"]))
             plan.drop_policies += [
                 DropPolicy(table["schema"], table["name"], n) for n in table.get("policies", {})
@@ -868,9 +885,17 @@ def diff(
             for step in plan.alter_columns
         ]
     _recreate_dependent_fks(old_tables, new, plan)
+    _order_logged(new, plan)
     _diff_roles(old, new, plan, drop_unlisted=compare_expressions)
     touched = _changed_tables(plan)
     touched |= _diff_views(old, new, plan, touched)
+    renamed_to = {
+        key(s.schema, s.new) if isinstance(s, RenameTable) else key(s.new_schema, s.name)
+        for s in plan.renames
+        if isinstance(s, RenameTable | SetTableSchema)
+    }
+    if renamed_to & set(old.get("views", {})):  # a table renamed to a dropped view's name (F05)
+        plan.renames[:0], plan.drop_views = plan.drop_views, []
     for k, table in new["tables"].items():
         if (before := old_tables.get(k)) is not None:
             _diff_security(before, table, plan, touched)
@@ -962,9 +987,15 @@ def _diff_roles(old: Snapshot, new: Snapshot, plan: _Plan, drop_unlisted: bool) 
         elif prev != role:
             plan.roles.append(AlterRole(role))
     # A live database lists every role on the server: only roles a previous snapshot
-    # managed are ever dropped.
+    # managed are ever dropped. Not one a policy still names: it became existing=True (F06).
+    named = {
+        r
+        for t in new["tables"].values()
+        for p in t.get("policies", {}).values()
+        for r in p["roles"]
+    }
     if drop_unlisted:
-        plan.drop_roles += [DropRole(n) for n in before if n not in after]
+        plan.drop_roles += [DropRole(n) for n in before if n not in after and n not in named]
 
 
 def _changed_tables(plan: _Plan) -> set[str]:
@@ -1129,6 +1160,34 @@ def _diff_security(old: TableSnap, new: TableSnap, plan: _Plan, touched: set[str
     ]
 
 
+def _order_logged(new: Snapshot, plan: _Plan) -> None:
+    """A logged table cannot reference an unlogged one (F04): SET UNLOGGED a table after
+    the tables that reference it, SET LOGGED one after the tables it references."""
+    refs = {
+        (t["schema"], t["name"], fk["ref_schema"], fk["ref_table"])
+        for t in new["tables"].values()
+        for fk in t["foreign_keys"].values()
+    }
+
+    def waits(a: SetTableLogged, b: SetTableLogged) -> bool:
+        if a.unlogged != b.unlogged or (a.schema, a.table) == (b.schema, b.table):
+            return False
+        pair = (
+            (b.schema, b.table, a.schema, a.table)
+            if a.unlogged
+            else (a.schema, a.table, b.schema, b.table)
+        )
+        return pair in refs
+
+    pending = [s for s in plan.table_options if isinstance(s, SetTableLogged)]
+    done: list[Step] = []
+    while pending:  # a cycle keeps the given order
+        ready = [a for a in pending if not any(waits(a, b) for b in pending)] or pending[:1]
+        done += ready
+        pending = [a for a in pending if a not in ready]
+    plan.table_options = done + [s for s in plan.table_options if not isinstance(s, SetTableLogged)]
+
+
 def _recreate_dependent_fks(old_tables: dict[str, TableSnap], new: Snapshot, plan: _Plan) -> None:
     """A foreign key depends on the key it references: dropping that primary key or unique
     (or a column of it) fails while the key is in use, so drop the foreign key first and
@@ -1162,6 +1221,14 @@ def _recreate_dependent_fks(old_tables: dict[str, TableSnap], new: Snapshot, pla
     # Columns dropped and added again (made generated...): DROP COLUMN fails while a foreign
     # key references them.
     rebuilt = {(s.schema, s.table, s.name) for s in plan.drop_rebuilt if isinstance(s, DropColumn)}
+    # Columns of another type (text -> uuid): a foreign key between that and the old type of
+    # the other side cannot be implemented while both are converted (F01).
+    rebuilt |= {
+        (s.schema, s.table, s.column)
+        for s in plan.alter_columns
+        if isinstance(s, AlterColumnType)
+        and _TYPMOD.sub("", s.old_type) != _TYPMOD.sub("", s.new_type)
+    }
     added = {
         (s.schema, s.table, s.foreign_key["name"])
         for s in plan.add_fks
@@ -1173,7 +1240,7 @@ def _recreate_dependent_fks(old_tables: dict[str, TableSnap], new: Snapshot, pla
             ref = (fk["ref_schema"], fk["ref_table"], frozenset(fk["ref_columns"]))
             uses_rebuilt = any(
                 (fk["ref_schema"], fk["ref_table"], c) in rebuilt for c in fk["ref_columns"]
-            )
+            ) or any((table["schema"], table["name"], c) in rebuilt for c in fk["columns"])
             if before is None:
                 continue
             # Renamed (RENAME CONSTRAINT runs first) still counts as existing.
