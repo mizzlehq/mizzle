@@ -142,6 +142,14 @@ def map_error(exc: BaseException, sql: str, server: int | None = None) -> Mizzle
             return DatabaseError(message, sql=sql, original=exc)
         case asyncpg.PostgresError():
             return DatabaseError(exc.message, sql=sql, original=exc)
+        case ValueError() if str(exc).startswith("hour must be in 0..23"):
+            # A time or timetz of 24:00:00, which PostgreSQL allows (G04).
+            return DatabaseError(
+                "a time of 24:00:00 cannot be read as a Python time (it ends at "
+                "23:59:59.999999); select the column ::text",
+                sql=sql,
+                original=exc,
+            )
         case _:
             return None
 
@@ -483,21 +491,33 @@ class PostgresConnection:
         timeout: float | None = None,
     ) -> int:
         sql = f"COPY {table} FROM STDIN"
+        # Errors of the rows themselves (a file read that fails, a row the checks reject) are
+        # raised as they are, as in copy_out (G01): mapped, an OSError looked like a lost
+        # connection and a ValueError like a value asyncpg could not encode.
+        input_errors: list[Exception] = []
+
+        def read() -> Iterator[Sequence[object]]:
+            try:
+                yield from records
+            except Exception as exc:
+                input_errors.append(exc)
+                raise
+
         try:
             status = await self._conn.copy_records_to_table(
-                table, records=records, columns=columns, schema_name=schema, timeout=timeout
+                table, records=read(), columns=columns, schema_name=schema, timeout=timeout
             )
-        except MizzleError:
-            raise  # a row the caller's checks rejected
-        except (ValueError, TypeError, OverflowError) as exc:
-            # asyncpg encodes COPY values in Python; its messages can quote the value.
-            raise DatabaseError(
-                f"{type(exc).__name__}: a COPY value has the wrong type or cannot be encoded "
-                "(value hidden)",
-                sql=sql,
-                original=exc,
-            ) from None
         except Exception as exc:
+            if input_errors:
+                raise input_errors[0] from None
+            if isinstance(exc, ValueError | TypeError | OverflowError):
+                # asyncpg encodes COPY values in Python; its messages can quote the value.
+                raise DatabaseError(
+                    f"{type(exc).__name__}: a COPY value has the wrong type or cannot be "
+                    "encoded (value hidden)",
+                    sql=sql,
+                    original=exc,
+                ) from None
             raise self._translate(exc, sql) from None
         return _rowcount(status)
 
@@ -661,6 +681,10 @@ def _jsonb_decode(data: bytes) -> object:
 
 def _json_encode(value: object) -> bytes:
     return encode_json(value).encode()
+
+
+def _listener_closed() -> QueryError:
+    return QueryError("the listener is closed: read its events inside its block")
 
 
 def _timetz_encode(value: dt.time) -> tuple[int, int]:
@@ -955,7 +979,8 @@ class _Listener[T]:
     def _on_notify(self, conn: object, pid: int, channel: str, payload: object, /) -> None:
         if conn is not self._conn:
             return  # a connection given up on: its LISTENs are gone
-        if len(self._queue) >= self._max_queue:
+        if self._overflow or len(self._queue) >= self._max_queue:
+            # Nothing after a gap is kept: queued again, it hid the gap (G02).
             self._overflow = True
         else:
             self._queue.append((channel, str(payload), pid))
@@ -972,7 +997,7 @@ class _Listener[T]:
     async def __anext__(self) -> Notification[T] | Reconnected:
         while True:
             if self._closed:  # read after the block: it would wait forever (H13-4)
-                raise QueryError("the listener is closed: read its events inside its block")
+                raise _listener_closed()
             if self._queue:
                 channel, payload, pid = self._queue.popleft()
                 return Notification(channel, payload, self._decode(payload), pid)
@@ -1005,13 +1030,20 @@ class _Listener[T]:
             old.terminate()
         delay = 0.2
         while True:
+            # close() during a reconnect: its new connection was never closed (G03).
+            if self._closed:
+                raise _listener_closed()
             try:
-                self._conn = await self._listen()
+                conn = await self._listen()
             except DbConnectionError as exc:
                 if not exc.retryable:
                     raise  # a wrong password or a dropped database does not fix itself
                 log.warning("mizzle: listen() could not reconnect (%s); retrying", exc)
             else:
+                if self._closed:
+                    conn.terminate()
+                    raise _listener_closed()
+                self._conn = conn
                 self._lost = False
                 return
             await asyncio.sleep(delay)
