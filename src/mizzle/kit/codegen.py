@@ -15,6 +15,7 @@ from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 
 import mizzle
 from mizzle import pg
+from mizzle.core.naming import Casing, snake_case
 from mizzle.core.schema.column import ColumnBase
 from mizzle.core.schema.table import Table
 from mizzle.core.schema.view import View
@@ -183,8 +184,11 @@ def _sql(text: str) -> str:
 
 
 class _SchemaWriter:
-    def __init__(self, snapshot: Snapshot, source: str = "`mizzle pull`") -> None:
+    def __init__(
+        self, snapshot: Snapshot, source: str = "`mizzle pull`", casing: Casing | None = None
+    ) -> None:
         self.source: str = source
+        self.casing: Casing | None = casing
         self.snapshot: Snapshot = snapshot
         self.pg_imports: set[str] = set()
         self.enum_classes: dict[str, str] = {}  # db type name -> class name
@@ -207,6 +211,11 @@ class _SchemaWriter:
     def attrs_of(self, columns: Iterable[str]) -> dict[str, str]:
         """Column -> attribute, unique in the class (K4-15)."""
         return _idents(columns, {*self.enum_classes.values(), *_RESERVED_ATTRS}, self.attr)
+
+    def name_kwarg(self, attr: str, column: str) -> str:
+        """``name=`` when the attribute, under the config's casing, is not the column (F13)."""
+        named = snake_case(attr) if self.casing == "snake_case" else attr
+        return f"name={column!r}" if named != column else ""
 
     def var(self, name: str) -> str:
         """A module-level variable for an object, unique in the module (K4-12)."""
@@ -263,8 +272,7 @@ class _SchemaWriter:
         return self.factory(sql_type, kwargs, custom=True)
 
     def column(self, table: TableSnap, column: ColumnSnap, attr: str) -> str:
-        kwargs = f"name={column['name']!r}" if attr != column["name"] else ""
-        code = self.factory(column["type"], kwargs)
+        code = self.factory(column["type"], self.name_kwarg(attr, column["name"]))
         if collation := column.get("collation"):
             code += f".collate({collation!r})"
         if comment := column.get("comment"):
@@ -499,7 +507,7 @@ class _SchemaWriter:
         attrs = self.attrs_of(view["columns"])
         lines = ["@final", f"class {cls}(View, {kw}):"]
         for cname, column in view["columns"].items():
-            kwargs = f"name={cname!r}" if attrs[cname] != cname else ""
+            kwargs = self.name_kwarg(attrs[cname], cname)
             lines.append(f"    {attrs[cname]} = {self.factory(column['type'], kwargs)}")
         lines += [
             "",
@@ -705,8 +713,10 @@ def _policy_item(p: PolicySnap) -> str:
     return f"policy({', '.join(args)})"
 
 
-def render_schema_module(snapshot: Snapshot, source: str = "`mizzle pull`") -> str:
-    return _SchemaWriter(snapshot, source).render()
+def render_schema_module(
+    snapshot: Snapshot, source: str = "`mizzle pull`", casing: Casing | None = None
+) -> str:
+    return _SchemaWriter(snapshot, source, casing).render()
 
 
 # -- typegen --------------------------------------------------------------------------

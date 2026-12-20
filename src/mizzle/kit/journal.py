@@ -266,7 +266,14 @@ class MigrationsDir:
     ) -> Migration:
         journal = self.journal()
         index = journal["entries"][-1]["index"] + 1 if journal["entries"] else 1
-        folder = f"{index:04d}_{slugify(name)}"
+        # A name a squash replaced may be applied somewhere: reused, it read as applied (F11).
+        taken = {old for e in journal["entries"] for old in e.get("supersedes", ())}
+        base = slug = slugify(name)
+        n = 1
+        while f"{index:04d}_{slug}" in taken:
+            n += 1
+            slug = f"{base}_{n}"
+        folder = f"{index:04d}_{slug}"
         migration = Migration(index, folder, self.root / folder, custom, tuple(supersedes))
         migration.path.mkdir(parents=True, exist_ok=False)
         migration.sql_path.write_text(format_sql(statements, header), encoding="utf-8")
@@ -336,6 +343,11 @@ class MigrationsDir:
         for folder in sorted(p for p in self.root.iterdir() if p.is_dir() and p.name != "meta"):
             match = _INDEX.match(folder.name)
             if match is not None:
+                if _FOLDER.fullmatch(folder.name) is None:  # the journal cannot hold it (F16)
+                    raise MigrationError(
+                        f"{folder.name} is not a valid migration folder name (a number, '_', "
+                        "then letters, digits, '_' or '-'); rename it before --fix"
+                    )
                 on_disk.setdefault(int(match.group(1)), []).append(folder.name)
         for index, names in sorted(on_disk.items()):
             if len(names) > 1:

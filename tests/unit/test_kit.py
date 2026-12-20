@@ -718,3 +718,61 @@ def test_typegen_preserves_array_dimensions_and_element_nullability() -> None:
             "scalar": Role,
             "numbers": list[int | None],
         }
+
+
+def test_a_new_migration_never_reuses_a_superseded_name(tmp_path: Path) -> None:
+    # F11: 0002_add_col again after a squash read as applied (and edited) on a database
+    # that ran the old 0002_add_col.
+    directory = MigrationsDir(tmp_path, "postgresql")
+    squashed = ["0001_create", "0002_add_col", "0001_squash"]
+    directory.write("squash_2", [], empty_snapshot("postgresql"), supersedes=squashed)
+    assert directory.write("add_col", [], empty_snapshot("postgresql")).name == "0002_add_col_2"
+    assert directory.write("x", [], empty_snapshot("postgresql")).name == "0003_x"
+
+
+def test_check_fix_refuses_a_folder_name_the_journal_cannot_hold(tmp_path: Path) -> None:
+    # F16: --fix added "0002_seed.data", then every command failed "malformed journal entry".
+    directory = MigrationsDir(tmp_path, "postgresql")
+    directory.write("create", [], empty_snapshot("postgresql"))
+    bad = tmp_path / "0002_seed.data"
+    bad.mkdir()
+    (bad / "migration.sql").write_text("SELECT 1;\n")
+    (bad / "snapshot.json").write_text((tmp_path / "0001_create" / "snapshot.json").read_text())
+    with pytest.raises(MigrationError, match=r"0002_seed\.data.*rename"):
+        directory.repair()
+    assert [m.name for m in directory.migrations(unlisted_ok=True)] == ["0001_create"]
+
+
+def test_init_escapes_toml_values(tmp_path: Path) -> None:
+    # F17: a backslash or quote in --out or --url-env wrote invalid TOML.
+    from mizzle.kit.init import init_project
+
+    init_project(tmp_path, schema_file=Path("schema.py"), out="db\\migrations", url_env='A"B')
+    config = load_config(cwd=tmp_path)
+    assert config.out == tmp_path / "db\\migrations"
+    assert config.url_env == 'A"B'
+
+
+def test_dotenv_quoted_value_with_a_trailing_comment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # F18: the quotes were kept when a comment followed the closing quote.
+    import os
+
+    from mizzle.kit.config import load_dotenv
+
+    (tmp_path / ".env").write_text(
+        "RV_URL=\"postgresql://u:p@db/app\" # local db\nRV_B='x # y' # c\n"
+    )
+    monkeypatch.delenv("RV_URL", raising=False)
+    monkeypatch.delenv("RV_B", raising=False)
+    load_dotenv(tmp_path / ".env")
+    assert os.environ["RV_URL"] == "postgresql://u:p@db/app"
+    assert os.environ["RV_B"] == "x # y"
+
+
+def test_config_refuses_an_empty_schema_list(tmp_path: Path) -> None:
+    # F19: schema = [] raised IndexError later on.
+    (tmp_path / "mizzle.toml").write_text("schema = []\n")
+    with pytest.raises(MigrationError, match="'schema'"):
+        load_config(cwd=tmp_path)

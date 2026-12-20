@@ -10,12 +10,13 @@ import hashlib
 import importlib
 import json
 import logging
+import os
 import sys
 import uuid
 from collections.abc import Awaitable, Callable, Sequence
 from pathlib import Path
 from typing import Protocol, cast
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 from mizzle.core.errors import DatabaseError, DataLossBlocked, MigrationError, MizzleError
 from mizzle.core.snapshot import Snapshot, empty_snapshot
@@ -380,13 +381,15 @@ def _url_target(url: str) -> tuple[str, str]:
     """``(host[:port], database)`` from the URL, without any password."""
     try:
         parsed = urlparse(url)
-        port = parsed.port
+        port: int | str | None = parsed.port
     except ValueError as exc:  # its message names the bad part, never the password
         raise MigrationError(f"the database URL is malformed: {exc}") from None
     if not parsed.scheme:
         raise MigrationError("the database URL must be a postgresql:// URL")
-    host = parsed.hostname or "localhost"
-    if port:
+    # Where the driver connects: the URL's host, else ?host=, else PGHOST (F15).
+    query = {k: v[-1] for k, v in parse_qs(parsed.query).items()}
+    host = parsed.hostname or query.get("host") or os.environ.get("PGHOST") or "localhost"
+    if port := port or query.get("port") or os.environ.get("PGPORT"):
         host = f"{host}:{port}"
     return host, parsed.path.lstrip("/")
 
@@ -685,7 +688,7 @@ def cmd_pull(config: Config, args: Args) -> int:
 
         text = to_mizzle(snapshot)
     else:
-        text = render_schema_module(snapshot)
+        text = render_schema_module(snapshot, casing=config.casing)
     steps = []
     if update:
         steps = diff(previous, snapshot, no_renames, compare_expressions=False, normalized=True)

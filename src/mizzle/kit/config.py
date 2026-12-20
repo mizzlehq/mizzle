@@ -171,8 +171,8 @@ def load_dotenv(path: Path) -> None:
         key, value = key.strip(), value.strip()
         if not sep or not key.isidentifier():
             continue
-        if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
-            value = value[1:-1]
+        if value[:1] in ("'", '"') and (end := value.find(value[0], 1)) > 0:
+            value = value[1:end]  # what follows the closing quote is a comment (F18)
         else:
             value = value.split(" #", 1)[0].rstrip()  # unquoted values may end in a comment
         os.environ.setdefault(key, value)
@@ -183,12 +183,15 @@ def _from_mapping(root: Path, data: dict[str, object], source: Path) -> Config:
         raise MigrationError(f"{source}: unknown settings {sorted(unknown)}")
     if "schema" not in data:
         raise MigrationError(f"{source}: 'schema' is required (the module with your tables)")
+    schema = _str_list(data, "schema", [], source)
+    if not schema:  # (F19)
+        raise MigrationError(f"{source}: 'schema' must name at least one module")
     casing = data.get("casing")
     if casing not in (None, "snake_case"):
         raise MigrationError(f"{source}: casing must be 'snake_case'")
     return Config(
         root=root,
-        schema=_str_list(data, "schema", [], source),
+        schema=schema,
         out=root / _str(data, "out", "migrations", source),
         dialect_name=_str(data, "dialect", "postgresql", source),
         url_env=_str(data, "url_env", "DATABASE_URL", source),
