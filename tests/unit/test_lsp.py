@@ -279,6 +279,14 @@ def test_builder_errors_are_shown_on_their_line() -> None:
     for text, line in [
         ("table order_items {\n  a int\n  b int @generated(a * 2) @default(1)\n}\n", 2),
         ("role a\nrole b\ntable t {\n  id int\n  @@policy(p) @to(a b) @using(true)\n}\n", 4),
+        # G07, G08
+        ("table t {\n  a int\n  @@index(a) @with(\n    fillfactor: 70\n    x: 1\n  )\n}\n", 4),
+        (f'role r\n\ntable t {{\n  id int\n  @@index(id) @name("{"a" * 64}")\n}}\n', 4),
+        (
+            "table t {\n  a int\n}\n\ntable shop.t {\n  a int\n  @@check(a > 0)\n"
+            '  @@check(a < 9) @name("t_check")\n}\n',
+            4,
+        ),
     ]:
         params = cast(
             dict[str, list[dict[str, dict[str, dict[str, int]]]]], _diagnostics(URI, text)["params"]
@@ -296,3 +304,15 @@ def test_a_sql_comment_does_not_close_parens_in_the_outline() -> None:
         "start": {"line": 4, "character": 2},
         "end": {"line": 4, "character": 3},
     }
+
+
+def test_dollar_quotes_and_block_comments_in_the_outline() -> None:
+    # G05: a "(" or -- inside a $$ string or /* */ comment that spans lines.
+    from mizzle.kit.lsp import _definition
+
+    for sql in ["$$ -- \n ( $$", "/* ( \n -- )) */", "$x$ $$ /* \n ( $x$"]:
+        text = f"table t {{\n  a int @default({sql})\n  b int\n  @@index(b)\n}}\n"
+        assert _definition(text, 4, 10) == {
+            "start": {"line": 3, "character": 2},
+            "end": {"line": 3, "character": 3},
+        }, sql

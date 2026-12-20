@@ -28,8 +28,10 @@ Everything a Python schema can say has a spelling: see docs/guide/schema-languag
 
 from __future__ import annotations
 
+import bisect
 import enum
 import inspect
+import itertools
 import re
 import types
 from collections.abc import Callable, Iterator, Mapping, Sequence
@@ -79,14 +81,30 @@ from mizzle.kit.snapshot import _truncate, build_snapshot  # pyright: ignore[rep
 type SchemaObject = Role | ColumnBase
 _DIALECT = PostgresDialect()
 
-_TOKENS = r"""(?P<nl>\n)|(?P<ws>[ \t\r]+)|(?P<comment>COMMENT[^\n]*)
-    |(?P<str>"(?:[^"\\\n]|\\.)*"|'(?:[^'\n]|'')*')|(?P<quoted>`(?:[^`\n]|``)*`)
-    |(?P<num>\d+(?:\.\d+)?)|(?P<name>[A-Za-z_][A-Za-z0-9_]*)
-    |(?P<op>->|@@|::|[@{}()\[\],?.:;=+*/<>!|%#~&^$-])"""
-_TOKEN = re.compile(_TOKENS.replace("COMMENT", "//"), re.VERBOSE)
+_TEXT = r'"(?:[^"\\\n]|\\.)*"'  # "text"
+_TOKENS = rf"""(?P<nl>\n)|(?P<ws>[ \t\r]+)|COMMENT
+    |(?P<str>{_TEXT}|'(?:[^'\n]|'')*')|(?P<quoted>`(?:[^`\n]|``)*`)
+    |(?P<num>\d+(?:\.\d+)?)|(?P<name>NAME)
+    |(?P<op>->|@@|::|[@{{}}()\[\],?.:;=+*/<>!|%#~&^$-])"""
+_TOKEN = re.compile(
+    _TOKENS.replace("COMMENT", "(?P<comment>//[^\n]*)").replace("NAME", "[A-Za-z_][A-Za-z0-9_]*"),
+    re.VERBOSE,
+)
+# PostgreSQL block comments nest. ponytail: three levels deep; a regex cannot count more.
+_LEVEL = r"/\*(?:[^*/]|\*(?!/)|/(?!\*)INNER)*(?:\*/|\Z)"
+_BLOCK = _LEVEL.replace("INNER", "|" + _LEVEL.replace("INNER", "|" + _LEVEL)).replace("INNER", "")
 # Inside ( ) the text is SQL: -- starts a comment there (left out of the SQL), // does not
-# (F34, F35).
-_SQL_TOKEN = re.compile(_TOKENS.replace("COMMENT", "--"), re.VERBOSE)
+# (F34, F35); not inside a $$ string, a /* */ comment (kept) or an E'' string (G05). A
+# name may have any letters (G11). A $$ string or /* */ comment left open runs to the end
+# of the text, so a line on its own reads as it does in the file.
+_SQL_TOKEN = re.compile(
+    _TOKENS.replace(
+        "COMMENT",
+        rf"""(?P<sql>\$(?P<tag>(?:[^\W\d]\w*)?)\$(?s:.*?)(?:\$(?P=tag)\$|\Z)|{_BLOCK}
+            |[Ee]'(?:[^'\\\n]|\\.|'')*')|(?P<comment>--[^\n]*)""",
+    ).replace("NAME", r"[^\W\d][\w$]*"),
+    re.VERBOSE,
+)
 # Common short names for the builders in mizzle.pg.
 _ALIASES = {
     "int": "integer",
@@ -158,6 +176,7 @@ class _Column:
     array: bool = False
     nullable: bool = False
     attrs: _Attrs = field(default_factory=dict[str, str | None])
+    at: dict[str, int] = field(default_factory=dict[str, int])  # line each ( ) text starts (G07)
     ref: tuple[str | None, str, str] | None = None  # (schema, table, column)
 
 
@@ -167,6 +186,7 @@ class _Directive:
     keys: str  # the text inside ( )
     line: int
     attrs: _Attrs = field(default_factory=dict[str, str | None])
+    at: dict[str, int] = field(default_factory=dict[str, int])  # "" is where keys start (G07)
     target: tuple[str | None, str, list[str]] | None = None  # @@foreign_key -> t(a, b)
 
 
@@ -177,6 +197,7 @@ class _Table:
     schema: str | None
     line: int
     attrs: _Attrs = field(default_factory=dict[str, str | None])
+    at: dict[str, int] = field(default_factory=dict[str, int])  # line each ( ) text starts (G07)
     columns: list[_Column] = field(default_factory=list[_Column])
     directives: list[_Directive] = field(default_factory=list[_Directive])
     query: str = ""  # views: the SELECT
@@ -206,10 +227,29 @@ def _scan(text: str, depth: int = 0) -> Iterator[re.Match[str]]:
         at = m.end()
 
 
+def _carried(text: str) -> list[int]:
+    """Per line of text: how much of its start is the rest of a $$ string or /* */ comment
+    from an earlier line, for readers that go line by line (G05)."""
+    lines = text.split("\n")
+    starts = list(itertools.accumulate((len(line) + 1 for line in lines), initial=0))
+    carried = [0] * len(lines)
+    for m in _scan(text):
+        if m.lastgroup == "sql" and "\n" in m.group():
+            n = bisect.bisect_right(starts, m.start())
+            while n < len(lines) and starts[n] < m.end():
+                carried[n] = min(m.end() - starts[n], len(lines[n]))
+                n += 1
+    return carried
+
+
 def _unquote(text: str) -> str:
     if text.startswith("`"):
         return text[1:-1].replace("``", "`")
     return re.sub(r"\\(.)", r"\1", text[1:-1])
+
+
+def _found(tok: _Tok) -> str:
+    return {"nl": "end of line", "eof": "end of file"}.get(tok.kind, repr(tok.text))
 
 
 @final
@@ -219,6 +259,7 @@ class _Parser:
         self.text: str = text
         self.path: str = path
         self.pos: int = 0
+        self.raw_line: int = line  # where the text raw() returned last starts (G07)
         self.toks: list[_Tok] = []
         at = 0
         while at < len(text):
@@ -254,8 +295,7 @@ class _Parser:
     def expect(self, text: str) -> _Tok:
         tok = self.next()
         if tok.text != text or tok.kind not in ("op", "name"):
-            found = {"nl": "end of line", "eof": "end of file"}.get(tok.kind, repr(tok.text))
-            raise self.error(tok.line, f"expected {text!r}, found {found}")
+            raise self.error(tok.line, f"expected {text!r}, found {_found(tok)}")
         return tok
 
     def ident(self, what: str) -> str:
@@ -265,7 +305,7 @@ class _Parser:
             return tok.text
         if tok.kind == "quoted" and len(tok.text) > 2:
             return _unquote(tok.text)
-        raise self.error(tok.line, f"expected {what}, found {tok.text!r}")
+        raise self.error(tok.line, f"expected {what}, found {_found(tok)}")
 
     def qname(self, what: str) -> tuple[str | None, str]:
         first = self.ident(what)
@@ -291,15 +331,18 @@ class _Parser:
                 text = ""
                 for m in _scan(self.text[first.start : tok.start], 1):
                     text = text.rstrip(" \t") if m.lastgroup == "comment" else text + m.group()
+                self.raw_line = first.line + text[: len(text) - len(text.lstrip())].count("\n")
                 return text.strip()
 
-    def attrs(self, into: _Attrs) -> None:
+    def attrs(self, into: _Attrs, at: dict[str, int] | None = None) -> None:
         while self.accept("@"):
             line = self.peek().line
             attr = self.ident("an attribute")
             if attr in into:
                 raise self.error(line, f"@{attr} is given twice")
             into[attr] = self.raw() if self.accept("(") else None
+            if at is not None:
+                at[attr] = line if into[attr] is None else self.raw_line
 
     def parse(self) -> _Parsed:
         found = _Parsed()
@@ -355,7 +398,7 @@ class _Parser:
     def table(self, kind: Literal["table", "view"], line: int) -> _Table:
         schema, name = self.qname(f"a {kind} name")
         table = _Table(kind, name, schema, line)
-        self.attrs(table.attrs)
+        self.attrs(table.attrs, table.at)
         self.expect("{")
         while True:
             self.skip_lines()
@@ -384,7 +427,8 @@ class _Parser:
         kind = self.ident("a table rule")
         if kind not in _DIRECTIVES:
             raise self.error(line, f"unknown @@{kind}: use @@{', @@'.join(_DIRECTIVES)}")
-        directive = _Directive(kind, self.raw() if self.accept("(") else "", line)
+        keys = self.raw() if self.accept("(") else ""
+        directive = _Directive(kind, keys, line, at={"": self.raw_line if keys else line})
         if self.accept("->"):
             schema, table = self.qname("a table")
             self.expect("(")
@@ -393,7 +437,7 @@ class _Parser:
                 columns.append(self.ident("a column"))
             self.expect(")")
             directive.target = (schema, table, columns)
-        self.attrs(directive.attrs)
+        self.attrs(directive.attrs, directive.at)
         return directive
 
     def end_of_line(self) -> None:
@@ -434,14 +478,14 @@ class _Parser:
                     raise self.error(line, "write a reference as -> table.column")
                 column.ref = (parts[0] if len(parts) == 3 else None, parts[-2], parts[-1])
             elif self.peek().text == "@" and self.peek().kind == "op":
-                self.attrs(column.attrs)
+                self.attrs(column.attrs, column.at)
             else:
                 return column
 
     def number(self) -> int:
         tok = self.next()
         if tok.kind != "num" or "." in tok.text:
-            raise self.error(tok.line, f"expected a whole number, found {tok.text!r}")
+            raise self.error(tok.line, f"expected a whole number, found {_found(tok)}")
         return _integer(tok.text, self.path, tok.line)
 
 
@@ -461,7 +505,8 @@ def _items(raw: str | None, path: str, line: int) -> list[tuple[str, str | None]
     """``a, b: 5, c: "x"`` -> [("a", None), ("b", "5"), ("c", '"x"')]."""
     if not raw:
         return []
-    # Lines count from the line of the ( ) (F37), and a list may span lines (F38).
+    # Lines count from where the text in ( ) starts (F37, G07), and a list may span lines
+    # (F38).
     parser = _Parser(raw, path, line, depth=1)
     items: list[tuple[str, str | None]] = []
     while True:
@@ -477,6 +522,7 @@ def _items(raw: str | None, path: str, line: int) -> list[tuple[str, str | None]
             raise parser.error(tok.line, f"unexpected {tok.text!r} in ({raw.strip()})")
         value: str | None = None
         if parser.accept(":"):
+            parser.skip_lines()  # (G06)
             start = end = parser.peek().start
             while parser.peek().kind not in ("eof", "nl") and parser.peek().text != ",":
                 end = parser.next().end
@@ -490,7 +536,7 @@ def _items(raw: str | None, path: str, line: int) -> list[tuple[str, str | None]
 def _string(raw: str | None, path: str, line: int, what: str) -> str:
     """A name or text: "quoted", `quoted`, or one plain word."""
     raw = (raw or "").strip()
-    if re.fullmatch(r'"(?:[^"\\\n]|\\.)*"|`(?:[^`\n]|``)*`', raw):
+    if re.fullmatch(rf"{_TEXT}|`(?:[^`\n]|``)*`", raw):
         return _unquote(raw)
     if re.fullmatch(r"\w+", raw):
         return raw
@@ -509,6 +555,8 @@ def _key(schema: str | None, name: str) -> str:
 class _Builder:
     def __init__(self, path: str, parsed: _Parsed) -> None:
         self.path: str = path
+        self.parsed: _Parsed = parsed
+        self.building: str = ""  # the table whose config() ran last
         self.enums: dict[str, tuple[type[enum.StrEnum], str | None, str]] = {}
         self.objects: list[SchemaObject] = []
         for key, (schema, name, values, _line) in parsed.enums.items():
@@ -550,17 +598,44 @@ class _Builder:
             return exc
         if line is not None:
             return self.error(line, message)
-        word = message.partition(" ")[0].removesuffix(":")  # OrderItems.b, t, index
+        # A name or a role by its whole quoted name, a table by its schema too (G08).
+        if message.startswith("name "):
+            named = [at for n, at in self.names() if message.startswith(f"name {n!r} is too")]
+        else:
+            named = [at for n, _, at in self.parsed.roles if message.startswith(f"role {n!r} ")]
+        if named:
+            return self.error(named[-1], message)  # a role: the second one
+        word = message.partition(" ")[0]  # OrderItems.b, t:, index
+        table, dot, attr = word.removesuffix(":").partition(".")
+        found: list[tuple[str, SchemaError]] = []
         for key, spec in self.specs.items():
-            cls = self.classes[key].__name__
-            if word in (cls, spec.name):
-                return self.error(spec.line, key + message[len(word) :])
+            if table not in (self.classes[key].__name__, spec.name):
+                continue
+            if not dot and word.endswith(":"):
+                found.append((key, self.error(spec.line, key + message[len(table) :])))
             for c in spec.columns:
-                if word == f"{cls}.{self.attr_of[key][c.name]}":
-                    return self.error(c.line, f"{key}.{_name(c.name)}{message[len(word) :]}")
+                if dot and attr == self.attr_of[key][c.name]:
+                    rest = message[len(word) :]
+                    found.append((key, self.error(c.line, f"{key}.{_name(c.name)}{rest}")))
+        if found:  # two tables in two schemas: the one being built
+            return next((e for key, e in found if key == self.building), found[0][1])
         if (m := re.match(r"index '(.*?)'", message)) and m.group(1) in self.index_lines:
             return self.error(self.index_lines[m.group(1)], message)
         return exc
+
+    def names(self) -> Iterator[tuple[str, int]]:
+        """Each name the file gives, with its line."""
+        yield from ((name, line) for name, _, line in self.parsed.roles)
+        for schema, name, _, line in self.parsed.enums.values():
+            yield from ((n, line) for n in (schema, name) if n)
+        for spec in self.specs.values():
+            yield from ((n, spec.line) for n in (spec.schema, spec.name) if n)
+            yield from ((c.name, c.line) for c in spec.columns)
+            for d in spec.directives:
+                if "name" in d.attrs:
+                    yield _string(d.attrs["name"], self.path, d.line, "@name"), d.line
+                if d.kind == "policy":
+                    yield _string(d.keys, self.path, d.line, "@@policy"), d.line
 
     def check_attrs(self, attrs: _Attrs, allowed: set[str], line: int, where: str) -> None:
         if unknown := [a for a in attrs if a not in allowed]:
@@ -630,6 +705,7 @@ class _Builder:
             def cols(names: Sequence[str]) -> list[ColumnBase]:
                 return [cast(ColumnBase, getattr(cls, attr_of[n])) for n in names]
 
+            self.building = key
             made: list[Constraint] = []
             for m in makers:
                 try:
@@ -649,7 +725,7 @@ class _Builder:
                 kwargs["comment"] = _string(spec.attrs["comment"], self.path, line, "@comment")
             kwargs["unlogged"] = self.flag(spec.attrs, "unlogged", line)
             if "storage" in spec.attrs:
-                kwargs["storage"] = self.storage(spec.attrs["storage"], line)
+                kwargs["storage"] = self.storage(spec.attrs["storage"], spec.at["storage"])
             base: type[Table] = Table
         else:
             for option in ("materialized", "security_invoker", "security_barrier"):
@@ -692,7 +768,7 @@ class _Builder:
         if d.kind in ("id", "unique", "index", "foreign_key"):
             plain = re.fullmatch(rf"\s*{_ONE}(?:\s*,\s*{_ONE})*\s*", d.keys)
             if plain:
-                names = [n for n, _v in _items(d.keys, self.path, d.line)]
+                names = [n for n, _v in _items(d.keys, self.path, d.at[""])]
                 if missing := [n for n in names if n not in attr_of]:
                     raise self.error(d.line, f"@@{d.kind}: no column {missing[0]!r} in {key!r}")
                 maker.columns = names
@@ -730,13 +806,13 @@ class _Builder:
             col = col.comment(_string(attrs.pop("comment"), self.path, c.line, "@comment"))
         identity = "identity" in attrs
         if "id" in attrs:
-            col = col.primary_key(**self.flags(attrs.pop("id"), _DEFER, c.line, "@id"))
+            col = col.primary_key(**self.flags(attrs.pop("id"), _DEFER, c.at["id"], "@id"))
         elif identity and c.nullable:
             raise self.error(c.line, "an @identity column cannot be NULL: remove the ?")
         elif not c.nullable and not identity:
             col = col.not_null()
         if identity:
-            col = self.identity(col, attrs.pop("identity"), c.line)
+            col = self.identity(col, attrs.pop("identity"), c.at["identity"])
         if "generated" in attrs:
             expr = attrs.pop("generated")
             if not expr:
@@ -748,7 +824,7 @@ class _Builder:
             raise self.error(c.line, "@virtual goes with @generated(...)")
         if "unique" in attrs:
             opts = ("nulls_not_distinct", *_DEFER)
-            u = self.flags(attrs.pop("unique"), opts, c.line, "@unique")
+            u = self.flags(attrs.pop("unique"), opts, c.at["unique"], "@unique")
             col = col.unique(
                 nulls_not_distinct=u.get("nulls_not_distinct", False),
                 deferrable=u.get("deferrable", False),
@@ -852,7 +928,7 @@ class _Builder:
             if raw not in [str(m) for m in cls]:
                 raise self.error(c.line, f"{raw!r} is not a value of enum {c.type!r}")
             return cls(raw)
-        if raw.startswith('"') and raw.endswith('"'):
+        if re.fullmatch(_TEXT, raw):  # not "a" || "b" (G10)
             return sql(_sql_string(_unquote(raw)))
         return sql(raw)  # now(), 0, true, gen_random_uuid(), 'a'::text, ...
 
@@ -966,7 +1042,7 @@ class _Maker:
                 name = self.name() or self.check_name
                 return check(name, sql(d.keys), **self.flags(("not_valid",)))
             case "rls":
-                options = dict(_items(d.keys, path, d.line))
+                options = dict(_items(d.keys, path, d.at[""]))
                 if [k for k in options if k not in ("force", "disabled")] or any(options.values()):
                     raise b.error(d.line, "@@rls takes force and/or disabled")
                 return rls(enabled="disabled" not in options, force="force" in options)
@@ -984,7 +1060,7 @@ class _Maker:
         b.index_lines[name] = d.line
         nulls = self.flags(("nulls_not_distinct",))
         item = (unique_index if self.flags(("unique",))["unique"] else index)(name, **nulls)
-        ops = _items(d.attrs.get("ops"), b.path, d.line)
+        ops = _items(d.attrs.get("ops"), b.path, d.at.get("ops", d.line))
         if [v for _k, v in ops if v is not None]:
             raise b.error(d.line, "@ops takes operator class names (default for none)")
         opclass: str | list[str | None] | None = None
@@ -997,7 +1073,7 @@ class _Maker:
             item = item.using(method, opclass)
         item = item.on(*cols(self.columns)) if self.columns else item.on(sql(d.keys))
         if "with" in d.attrs:
-            item = item.with_(**b.storage(d.attrs["with"], d.line))
+            item = item.with_(**b.storage(d.attrs["with"], d.at["with"]))
         if where := d.attrs.get("where"):
             item = item.where(sql(where))
         return item
@@ -1008,7 +1084,8 @@ class _Maker:
         command = d.attrs.get("for") or "all"
         if command not in _COMMANDS:
             raise b.error(d.line, f"@for({command}): use {', '.join(_COMMANDS)}")
-        roles = [k for k, _v in _items(d.attrs.get("to"), b.path, d.line)] or ["public"]
+        roles = [k for k, _v in _items(d.attrs.get("to"), b.path, d.at.get("to", d.line))]
+        roles = roles or ["public"]
         using, with_check = d.attrs.get("using"), d.attrs.get("with_check")
         restrictive = b.flag(d.attrs, "restrictive", d.line)
         return policy(
@@ -1457,11 +1534,11 @@ def format_mizzle(text: str, path: str = "schema.mizzle") -> str:
         elif kind == "op" and tok in "{}" and parens == 0:
             braces += 1 if tok == "{" else -1
 
-    for raw in text.split("\n"):
+    for raw, carried in zip(text.split("\n"), _carried(text), strict=True):
         if parens > 0:  # inside ( ): SQL, as written
             flush()
             out.append((raw, True))
-            for m in _scan(raw, parens):  # a { or } after the ")" counts too (F36)
+            for m in _scan(raw[carried:], parens):  # a { or } after the ")" counts too (F36)
                 track(cast(str, m.lastgroup), m.group())
             continue
         parts: list[str] = []  # the line's words; text inside ( ) stays in one word

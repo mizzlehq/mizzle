@@ -214,12 +214,15 @@ class _Outline(NamedTuple):
 
 
 def _outline(lines: list[str]) -> _Outline:
+    from mizzle.kit.dsl import _carried  # pyright: ignore[reportPrivateUsage]
+
     found = _Outline({}, {}, {}, [], [], [])
     braces = parens = 0
     table: _Key = ()
     statement = ""
+    carried = _carried("\n".join(lines))
     for n, line in enumerate(lines):
-        toks = _tokens(line, parens)
+        toks = _tokens(line[carried[n] :], parens)  # columns only matter outside ( )
         starts_in_sql = parens > 0
         if not starts_in_sql and braces == 0 and toks and toks[0][1] in _KEYWORDS:
             statement = toks[0][1]
