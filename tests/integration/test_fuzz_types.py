@@ -11,13 +11,13 @@ import os
 import struct
 from collections.abc import Generator
 from decimal import Decimal
-from typing import Any, final
+from typing import Any, cast, final
 
 import pytest
 from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
 
-from mizzle import Database, Table, eq, many, one
+from mizzle import Database, Table, eq, many, one, sql
 from mizzle.pg import (
     array,
     bigint,
@@ -108,7 +108,8 @@ CREATE TABLE fuzz_things (
 # PostgreSQL text cannot hold NUL; UTF-8 cannot hold lone surrogates.
 no_nul = st.characters(exclude_characters="\x00", exclude_categories=["Cs"])
 texts = st.text(no_nul)
-utc_offsets = st.integers(-14 * 60, 14 * 60).map(lambda m: dt.timezone(dt.timedelta(minutes=m)))
+# Whole seconds: offsets such as LMT +05:53:28 exist (F31).
+utc_offsets = st.integers(-15 * 3600, 15 * 3600).map(lambda s: dt.timezone(dt.timedelta(seconds=s)))
 json_values = st.recursive(
     st.none()
     | st.booleans()
@@ -286,3 +287,44 @@ def test_every_type_round_trips(
         await db.delete(Owners).where(eq(Owners.id, owner.id))
 
     loop.run(scenario())
+
+
+@final
+class Clocks(Table, name="fuzz_clocks"):
+    id = serial().primary_key()
+    at = time(tz=True)
+    ats = array(time(tz=True))
+
+
+async def test_timetz_keeps_the_seconds_of_its_offset(pg_url: str) -> None:
+    # F31: asyncpg's binary decoder dropped the seconds of a timetz offset, so
+    # 01:02:03+05:53:28 came back from RETURNING and SELECT as 01:02:03+05:53.
+    lmt = dt.time(1, 2, 3, 4, tzinfo=dt.timezone(dt.timedelta(hours=5, minutes=53, seconds=28)))
+    west = dt.time(23, 59, 59, tzinfo=dt.timezone(-dt.timedelta(hours=15, seconds=59)))
+    utc = dt.time(12, tzinfo=dt.UTC)
+
+    def assert_same(sent: dt.time | None, got: dt.time | None) -> None:
+        assert got == sent and (got is None or got.utcoffset() == cast(dt.time, sent).utcoffset())
+
+    async with await Database.connect(pg_url, schema=[Clocks], pool_size=1) as db:
+        async with db.driver.acquire() as conn:
+            await conn.execute(
+                "DROP TABLE IF EXISTS fuzz_clocks;"
+                "CREATE TABLE fuzz_clocks (id serial PRIMARY KEY, at timetz, ats timetz[])",
+                [],
+            )
+        try:
+            [row] = await db.insert(Clocks).values(at=lmt, ats=[lmt, None, west]).returning()
+            assert_same(lmt, row.at)
+            for sent, got in zip([lmt, None, west], row.ats or [], strict=True):
+                assert_same(sent, got)
+            await db.copy_into(Clocks, [{"at": west, "ats": [utc]}])
+            first, second = await db.select().from_(Clocks).order_by(Clocks.id)
+            assert_same(lmt, first.at)
+            assert_same(west, second.at)
+            assert_same(utc, (second.ats or [None])[0])
+            stored = await db.execute(sql("SELECT at::text AS t FROM fuzz_clocks ORDER BY id"))
+            assert [r["t"] for r in stored] == ["01:02:03.000004+05:53:28", "23:59:59-15:00:59"]
+        finally:
+            async with db.driver.acquire() as conn:
+                await conn.execute("DROP TABLE fuzz_clocks", [])

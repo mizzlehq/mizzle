@@ -189,7 +189,10 @@ class ColumnBase(ExprBase):
             if not self.nullable:
                 raise QueryError(f"{self.qualified_name} is NOT NULL; got None")
             return
-        if self.accepts is None:
+        self._check(value, self.qualified_name)
+
+    def _check(self, value: object, name: str) -> None:
+        if self.accepts is None or isinstance(value, Node):
             return
         # bool is a subclass of int; True must not slip into an integer column.
         # object accepts anything (custom() without py_type, R8-2).
@@ -198,9 +201,28 @@ class ColumnBase(ExprBase):
         )
         if bad_bool or not isinstance(value, self.accepts):
             expected = " | ".join(t.__name__ for t in self.accepts)
-            raise QueryError(
-                f"{self.qualified_name} expects {expected}; got {type(value).__name__}"
-            )
+            raise QueryError(f"{name} expects {expected}; got {type(value).__name__}")
+        if self.item is not None:  # each element, as a scalar column checks it (F29)
+            self.item._check_elements(cast(Iterable[object], value), f"{name} element")
+
+    def _check_elements(self, values: Iterable[object], name: str) -> None:
+        """Check this element column's values in an array; NULL elements are allowed."""
+        for value in values:
+            if self._nests(value):
+                self._check_elements(cast(Iterable[object], value), name)
+            elif value is not None:
+                self._check(value, name)
+
+    def _nests(self, value: object) -> bool:
+        """Whether ``value``, in an array of this column, is an extra dimension. A list that
+        the element itself accepts (e.g. a vector) is still one value (B24). custom()
+        without py_type accepts object: there a list is a dimension."""
+        accepts = self.accepts
+        return (
+            accepts is not None
+            and isinstance(value, list | tuple)
+            and (object in accepts or not isinstance(value, accepts))
+        )
 
     def encode(self, value: object) -> object:
         return value if value is None or self.encoder is None else self.encoder(value)
@@ -220,20 +242,10 @@ class ColumnBase(ExprBase):
         element through the column. ``mizzle.pg.array`` delegates here."""
         item = self
 
-        def nested(value: object) -> bool:
-            # PostgreSQL arrays can have extra dimensions. A list that the
-            # element itself accepts (e.g. a vector) is still one value (B24).
-            # custom() without py_type accepts object: there a list is a dimension.
-            accepts = item.accepts
-            return (
-                accepts is not None
-                and isinstance(value, list | tuple)
-                and (object in accepts or not isinstance(value, accepts))
-            )
-
         def convert(values: object, leaf: Callable[[object], object]) -> list[object]:
             return [
-                convert(v, leaf) if nested(v) else leaf(v) for v in cast(Iterable[object], values)
+                convert(v, leaf) if item._nests(v) else leaf(v)
+                for v in cast(Iterable[object], values)
             ]
 
         def encode(values: object) -> object:

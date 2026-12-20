@@ -86,6 +86,29 @@ def test_validate_types() -> None:
     Thing.meta.validate({"any": "json"})
 
 
+def test_validate_checks_array_elements() -> None:
+    # F29: asyncpg's int encoder calls int(), so [1.9, True] was stored as [1, 1].
+    from decimal import Decimal
+
+    from mizzle.pg import custom
+
+    numbers = array(integer())
+    numbers.validate([1, None, 3])
+    numbers.validate([[1, None], [2, 3]])  # extra dimensions
+    for bad in (1.9, Decimal("2.7"), True, "4"):
+        with pytest.raises(QueryError, match=f"expects int; got {type(bad).__name__}"):
+            numbers.validate([1, bad])
+    with pytest.raises(QueryError, match="got float"):
+        numbers.validate([[1], [2.5]])
+    Thing.colors.validate([Color.RED, None])  # NULL elements are allowed
+    with pytest.raises(QueryError, match=r"Thing\.colors element expects Color; got str"):
+        Thing.colors.validate(["red"])
+    with pytest.raises(QueryError, match="got int"):
+        array(array(integer())).validate([[1], 2])
+    array(custom("my_vector", py_type=list)).validate([[1, 2], [3, 4]])  # a list is one value
+    array(custom("citext")).validate([["a", None], [1]])  # untyped: anything goes
+
+
 def test_sql_types() -> None:
     assert varchar(255).sql_type == "varchar(255)"
     assert numeric(10, 2).sql_type == "numeric(10, 2)"

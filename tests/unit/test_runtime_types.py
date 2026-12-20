@@ -9,7 +9,14 @@ import pydantic
 import pytest
 from asyncpg import exceptions as pg
 
-from mizzle import ConnectionError, DatabaseError, QueryBuilder, QueryError, Table
+from mizzle import (
+    ConnectionError,
+    DatabaseError,
+    QueryBuilder,
+    QueryError,
+    QueryTimeout,
+    Table,
+)
 from mizzle.dialects.postgres.driver import PostgresConnection, map_error
 from mizzle.kit.codegen import render_types_module
 from mizzle.pg import halfvec, integer, l2_distance, sparsevec, timestamp, vector
@@ -100,6 +107,17 @@ def test_old_servers_name_the_version_needed(sql: str, word: str, needs: str) ->
     assert f"needs PostgreSQL {needs} or later" in str(error)
     other = pg.PostgresSyntaxError.new({"M": 'syntax error at or near "selec"', "C": "42601"})
     assert "needs PostgreSQL" not in str(map_error(other, "selec 1"))
+
+
+@pytest.mark.parametrize("reason", ["transaction timeout", "idle-in-transaction timeout"])
+def test_a_session_ended_by_a_timeout_is_a_query_timeout(reason: str) -> None:
+    # F32: not a lost connection: retrying the read and replacing the pool cannot help.
+    exc = pg.ConnectionDoesNotExistError(
+        f"connection was closed in the middle of operation: terminating connection due to {reason}"
+    )
+    assert type(map_error(exc, "select 1")) is QueryTimeout
+    other = pg.ConnectionDoesNotExistError("terminating connection due to idle-session timeout")
+    assert type(map_error(other, "select 1")) is ConnectionError  # idle: safe to retry
 
 
 class _BrokenConnection:

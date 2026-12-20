@@ -1272,3 +1272,37 @@ async def test_a_task_inside_savepoints_of_two_transactions_uses_both(pg_url: st
     ):
         assert await t1.execute(sql("SELECT 1 AS x")) == [{"x": 1}]
         assert await t2.execute(sql("SELECT 2 AS x")) == [{"x": 2}]
+
+
+async def test_a_transaction_timeout_is_a_query_timeout(
+    pg_url: str, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    # F32: PostgreSQL 17's transaction_timeout ends the session. That was a lost
+    # connection: the slow read ran again (and was killed again), every pooled connection
+    # was replaced, and the caller got ConnectionError instead of QueryTimeout.
+    from mizzle import QueryTimeout, Table
+    from mizzle.pg import integer
+
+    class Slow(Table, name="f32_slow"):
+        n = integer()
+
+    settings = {"transaction_timeout": "300"}
+    async with await Database.connect(
+        pg_url, schema=[Slow], pool_size=2, server_settings=settings
+    ) as db:
+        [version] = await db.execute(sql("SHOW server_version_num"))
+        if int(str(version["server_version_num"])) < 170000:
+            pytest.skip("transaction_timeout needs PostgreSQL 17")
+        await db.execute(sql("CREATE OR REPLACE VIEW f32_slow AS SELECT 1 AS n FROM pg_sleep(0.6)"))
+        try:
+            expired: list[None] = []
+
+            async def expire() -> None:
+                expired.append(None)
+
+            monkeypatch.setattr(db.driver, "expire_connections", expire)
+            with pytest.raises(QueryTimeout, match="transaction timeout"):
+                await db.select().from_(Slow)
+            assert expired == [] and "retrying" not in caplog.text
+        finally:
+            await db.execute(sql("DROP VIEW f32_slow"))
