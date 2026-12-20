@@ -1118,13 +1118,41 @@ _CONSOLE_ROW = (
 )
 
 
-# INSERT/UPDATE/DELETE ... RETURNING cannot be a cursor's query, but can be a top-level
-# WITH's: its rows come out as text the same way (the statement always runs to its end).
+# INSERT/UPDATE/DELETE/MERGE ... RETURNING cannot be a cursor's query, but can be a
+# top-level WITH's: its rows come out as text the same way (the statement always runs to
+# its end). A data-modifying WITH gets the main statement as one more WITH query (G14).
 _CONSOLE_DML = (
     "WITH mizzle_dml AS (\n{}\n) SELECT pg_catalog.to_json(mizzle_row.*)::pg_catalog.text, "
     "pg_catalog.record_out(mizzle_row.*)::pg_catalog.text FROM mizzle_dml mizzle_row"
 )
-_DML = re.compile(r"(?i)(insert|update|delete)\b")
+_DML = re.compile(r"(?i)(insert|update|delete|merge)\b")
+_WITH = re.compile(r"(?i)with\b")
+# Words, parentheses and what to step over (quotes, dollar quotes, comments) in a WITH. A
+# rarer spelling (a nested comment, E'\'') misreads it: the rewrite then fails to plan and
+# the statement runs as written.
+_WITH_TOKEN = re.compile(
+    r"""(?is)'(?:[^']|'')*'|"(?:[^"]|"")*"|(\$(?:[a-z_]\w*)?\$).*?\1|--[^\r\n]*|/\*.*?\*/"""
+    r"|[()]|[a-z_][\w$]*"
+)
+_MAIN = frozenset(("select", "insert", "update", "delete", "merge", "values", "table"))
+
+
+def _text_query(statement: str) -> str | None:
+    """``statement`` as a query whose rows are ``_CONSOLE_ROW``'s, for statements DECLARE
+    refuses (DML ... RETURNING, a data-modifying WITH), or None."""
+    start = first_token(statement)
+    if _DML.match(statement, start):
+        return _CONSOLE_DML.format(statement)
+    if not _WITH.match(statement, start):
+        return None
+    depth = 0
+    for token in _WITH_TOKEN.finditer(statement, start + 4):
+        word = token.group(0)
+        depth += (word == "(") - (word == ")")
+        if depth == 0 and word.lower() in _MAIN:
+            main = token.start()
+            return statement[:main] + "," + _CONSOLE_DML.format(statement[main:])[4:]
+    return None
 
 
 def _record_fields(text: str) -> list[str | None]:
@@ -1173,7 +1201,10 @@ def _text_rows(rows: list[Row]) -> _Shown:
         columns = [name for name, _ in pairs]
         shown.append(
             [
-                jsonable(value) if isinstance(value, int) else text
+                # JSON only if it reads the same: -0 is 0 to json.loads, ' 5 ' 5 (G15).
+                jsonable(value)
+                if isinstance(value, bool) or (isinstance(value, int) and str(value) == text)
+                else text
                 for (_, value), text in zip(pairs, texts, strict=True)
             ]
         )
@@ -1181,8 +1212,8 @@ def _text_rows(rows: list[Row]) -> _Shown:
 
 
 def _decoded(rows: list[Row]) -> _Shown:
-    """Rows as the driver decoded them (statements that are neither plain queries nor
-    INSERT/UPDATE/DELETE ... RETURNING)."""
+    """Rows as the driver decoded them (statements ``_text_query`` cannot wrap: FETCH,
+    EXPLAIN, SHOW...)."""
     # By position: a dict would merge two columns with the same name (C9).
     columns = list(cast(_Named, cast(object, rows[0])).keys()) if rows else []
     return columns, [[jsonable(v) for v in r] for r in rows]
@@ -1228,14 +1259,17 @@ async def run_sql(studio: Studio, request: Request) -> Response:
                 await conn.fetch(f"DECLARE {cursor} NO SCROLL CURSOR FOR {query}", [])
         except DatabaseError:
             none: list[Row] = []
-            if _DML.match(statement, first_token(statement)):
+            if (wrapped := _text_query(statement)) is not None:
                 try:
-                    async with conn.transaction():  # no RETURNING: refused, run it as is
-                        dml = _CONSOLE_DML.format(statement)
-                        async with aclosing(conn.cursor(dml, [], MAX_SQL_ROWS + 1)) as batches:
-                            return _text_rows(await anext(batches, none))
+                    # Planned, not run: only a query refused before it runs (no RETURNING,
+                    # MERGE before PostgreSQL 17) runs as written instead (G13).
+                    async with conn.transaction():
+                        await conn.execute(f"EXPLAIN {wrapped}", [])
                 except DatabaseError:
                     pass
+                else:
+                    async with aclosing(conn.cursor(wrapped, [], MAX_SQL_ROWS + 1)) as batches:
+                        return _text_rows(await anext(batches, none))
             with _undecodable():
                 async with aclosing(conn.cursor(statement, [], MAX_SQL_ROWS + 1)) as batches:
                     return _decoded(await anext(batches, none))
