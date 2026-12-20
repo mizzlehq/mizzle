@@ -9,6 +9,7 @@ import datetime
 import enum
 import json
 import math
+import re
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
@@ -19,7 +20,7 @@ from mizzle.core.errors import QueryError
 from mizzle.core.naming import Casing
 from mizzle.core.schema.column import MISSING, ColumnBase
 from mizzle.core.sql.alias import TableAlias
-from mizzle.core.sql.functions import CaseBase, column_of, sql_type_of
+from mizzle.core.sql.functions import CaseBase, array_type_of, column_of, no_none
 from mizzle.core.sql.nodes import (
     Aggregate,
     AnyAll,
@@ -31,6 +32,7 @@ from mizzle.core.sql.nodes import (
     Cube,
     Excluded,
     Exists,
+    ExprBase,
     Fragment,
     Frame,
     Func,
@@ -105,15 +107,17 @@ class CompiledQuery:
             raise QueryError(f"missing values for placeholders: {', '.join(sorted(missing))}")
         if extra := values.keys() - names:
             raise QueryError(f"unknown placeholders: {', '.join(sorted(extra))}")
-        params = tuple(
-            value
-            if p is None
-            else (_bound(p.column, values[p.name]) if p.column else values[p.name])
-            for value, p in zip(self.params, self.placeholders, strict=True)
-        )
+        params: list[object] = []
+        for value, p in zip(self.params, self.placeholders, strict=True):
+            if p is not None:
+                value = values[p.name]
+                if p.in_list:  # as a literal list (G28)
+                    no_none(value)
+                value = _bound(p.column, value) if p.column else value
+            params.append(value)
         return CompiledQuery(
             self.sql,
-            params,
+            tuple(params),
             (None,) * len(params),
             self.raw,
             self.locking,
@@ -124,6 +128,8 @@ class CompiledQuery:
 
 
 _JSON = ("json", "jsonb")
+# A comparison with its sides swapped: a < b is b > a.
+_MIRRORED = {"=": "=", "<>": "<>", "<": ">", "<=": ">=", ">": "<", ">=": "<="}
 # Integer column types and the bound of their values (F28, F30).
 _INT_LIMITS = {
     "smallint": 2**15,
@@ -135,14 +141,44 @@ _INT_LIMITS = {
 }
 
 
+def _ints(column: ColumnBase, value: object) -> tuple[int | None, list[object]]:
+    """The bound of ``column``'s integer type (None: not an integer type) and the values
+    to check against it: ``value``, or each element of an integer array, nested lists
+    too (G27)."""
+    limit = _INT_LIMITS.get(column.base_column().sql_type)
+    if limit is None or column.item is None:
+        return limit, [value]
+    leaves: list[object] = []
+    stack = [value]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, list | tuple):
+            stack.extend(cast("Sequence[object]", item))
+        else:
+            leaves.append(item)
+    return limit, leaves
+
+
+def _too_big(column: ColumnBase, value: object) -> list[int]:
+    """The ints in ``value`` that ``column``'s integer type cannot hold."""
+    limit, values = _ints(column, value)
+    if limit is None:
+        return []
+    ints = (v for v in values if isinstance(v, int))
+    return [v for v in ints if not -limit <= v < limit]
+
+
+def _name(column: ColumnBase) -> str:
+    """``column``'s name, or its element's for the array type of a scalar column."""
+    return (column if column.table is not None else column.base_column()).qualified_name
+
+
 def _bound(column: ColumnBase, value: object) -> object:
     """A placeholder's value. Its type was fixed at compile time, so an int too big for the
     integer column cannot be cast as a literal is (F28): a clear error, not a DataError."""
-    limit = _INT_LIMITS.get(column.sql_type)
-    whole = isinstance(value, int) and not isinstance(value, bool)
-    if limit is not None and whole and not -limit <= cast(int, value) < limit:
+    if _too_big(column, value):
         raise QueryError(
-            f"{column.qualified_name} is a {column.sql_type} column; the placeholder "
+            f"{_name(column)} holds {column.base_column().sql_type} values; the placeholder "
             "value is too big for it. Pass it as a literal, or cast() the column"
         )
     return _encode(column, value)
@@ -151,25 +187,45 @@ def _bound(column: ColumnBase, value: object) -> object:
 def _encode(column: ColumnBase, value: object) -> object:
     """``value`` encoded by ``column``. A fraction or a bool next to an integer column is
     refused: the driver sent 1.9 as the integer 1, so eq(n, 1.9) matched n = 1 (F30)."""
-    if column.sql_type in _INT_LIMITS and (
-        isinstance(value, bool)
-        or (isinstance(value, float) and not value.is_integer())
-        or (isinstance(value, Decimal) and value != value.to_integral_value())
-    ):
-        raise QueryError(
-            f"{column.qualified_name} is an integer column; a {type(value).__name__} "
-            "next to it would be truncated. Pass an int, or cast() the column"
-        )
+    limit, values = _ints(column, value)
+    for item in values if limit is not None else ():
+        if (
+            isinstance(item, bool)
+            or (isinstance(item, float) and not item.is_integer())
+            or (isinstance(item, Decimal) and item != item.to_integral_value())
+        ):
+            raise QueryError(
+                f"{_name(column)} is an integer column; a {type(item).__name__} "
+                "next to it would be truncated. Pass an int, or cast() the column"
+            )
     return column.encode(value)
 
 
 def _wider_int(column: ColumnBase, value: object) -> str | None:
-    """The type to send an int as when ``column``'s own integer type cannot hold it:
-    eq(Users.id, 3_000_000_000) failed to encode instead of matching nothing (F28)."""
-    limit = _INT_LIMITS.get(column.sql_type)
-    if limit is None or not isinstance(value, int) or -limit <= value < limit:
+    """The type to send an int (or the ints of a list) as when ``column``'s own integer
+    type cannot hold it: eq(Users.id, 3_000_000_000) failed to encode instead of matching
+    nothing (F28)."""
+    big = _too_big(column, value)
+    if not big:
         return None
-    return "bigint" if -(2**63) <= value < 2**63 else "numeric"
+    wider = "bigint" if all(-(2**63) <= v < 2**63 for v in big) else "numeric"
+    return wider if column.item is None else wider + "[]"
+
+
+_QUOTED = re.compile(r"'(?:[^']|'')*'|\"(?:[^\"]|\"\")*\"")
+_GROUP = re.compile(r"\([^()]*\)")
+_QUANTIFIER = re.compile(r"^(?i:any|all|some)\s*(?=\()")
+_ONE_OPERAND = re.compile(r"[\w.$:\[\]]*")
+
+
+def _grouped(text: str) -> str:
+    """Raw SQL used as an operand, in parentheses unless it is one operand already (a
+    name, a parameter, a call, a group, ``ANY (...)``): flag <> a AND b was read as
+    (flag <> a) AND b (G32). Such text keeps its form, so DDL written before is unchanged."""
+    rest = _QUANTIFIER.sub("", _QUOTED.sub("q", text.strip()), count=1)
+    while (inner := _GROUP.sub("", rest)) != rest:
+        rest = inner
+    return text if _ONE_OPERAND.fullmatch(rest) else f"({text})"
 
 
 def no_nul(text: str) -> str:
@@ -264,7 +320,8 @@ class Compiler:
         self._alias_count = 0
         # column -> its output name, while a UNION's ORDER BY renders (C42): by id() for a
         # table column, by (id(cte), name) for a CTE or subquery column (F26).
-        self._output_names: dict[object, str] = {}
+        # None outside such an ORDER BY.
+        self._output_names: dict[object, str] | None = None
 
     def compile(self, node: Node) -> CompiledQuery:
         self._params, self._placeholders, self._raw, self._locking = [], [], False, False
@@ -375,18 +432,22 @@ class Compiler:
         return self.quote(column.db_name(self.casing))
 
     def operand(self, node: Node) -> str:
-        """An expression used inside a larger one; boolean groups get parentheses."""
+        """An expression used inside a larger one; boolean groups get parentheses, and so
+        does raw SQL that is not one operand already (see ``_grouped``)."""
         while isinstance(node, Nullable):  # and_(nullable(or_(a, b)), c) lost them (F23)
             node = node.expr
         text = self.visit(node)
+        if isinstance(node, Raw):
+            return _grouped(text)
         # NOT binds more loosely than IS: NOT EXISTS (...) IS NULL negated the IS (F22).
         negated = isinstance(node, Exists) and node.negate
         return f"({text})" if negated or isinstance(node, BoolOp | Not) else text
 
-    def operand_of(self, node: Node, other: Node | None = None) -> str:
+    def operand_of(self, node: Node, other: Node | None = None, *, exact: bool = False) -> str:
         """``node`` next to ``other`` in an operator. PostgreSQL types the parameters of
         raw SQL from ``other``, so one ``sql("{}", x)`` used next to an integer and next
-        to text gets a parameter for each."""
+        to text gets a parameter for each. ``exact``: raw SQL keeps its text (an IN list
+        item, which may be a list of values itself)."""
         while isinstance(node, Nullable):
             node = node.expr
         if isinstance(node, BinaryOp | Between | InList | Postfix) or issubclass(
@@ -399,9 +460,11 @@ class Compiler:
         if not isinstance(node, Raw) or other is None:
             return self.operand(node)
         if isinstance(other, Cast):
-            return self._typed_raw(node, other.type)
-        column = column_of(other)
-        return self._typed_raw(node, None if column is None else column.sql_type)
+            text = self._typed_raw(node, other.type)
+        else:
+            column = column_of(other)
+            text = self._typed_raw(node, None if column is None else column.sql_type)
+        return text if exact else _grouped(text)
 
     def _typed_raw(self, node: Raw, sql_type: str | None) -> str:
         self._context = sql_type
@@ -424,8 +487,15 @@ class Compiler:
         if node.table is None:
             raise QueryError(f"column {node.attr!r} is not attached to a table")
         if not self.qualify_columns:
+            if self._output_names is None:  # DDL
+                return self.column_name(node)
             name = self._output_names.get(_output_key(node))
-            return self.column_name(node) if name is None else self.quote(name)
+            if name is None:  # its bare name may be another output column (G31)
+                raise QueryError(
+                    f"{node.qualified_name} is not selected by the first query of the "
+                    "UNION/INTERSECT/EXCEPT, so its ORDER BY cannot refer to it"
+                )
+            return self.quote(name)
         for scope in reversed(self._scopes):
             if node.table in scope:
                 return f"{self.quote(scope[node.table])}.{self.column_name(node)}"
@@ -446,8 +516,15 @@ class Compiler:
                 bound = self._bound[key] = (node, self.column_literal(column, value))
             else:
                 value = _encode(column, node.value)
+                wider = _wider_int(column, value)
+                if wider is not None and column.item is not None:
+                    # integer[] has no operators with bigint[]: a clear error (G27).
+                    raise QueryError(
+                        f"{_name(column)} holds {column.base_column().sql_type} values; a "
+                        "value in the list is too big for it. cast() the column"
+                    )
                 marker = self.bind(value)
-                if (wider := _wider_int(column, value)) is not None:
+                if wider is not None:
                     marker = f"CAST({marker} AS {wider})"
                 bound = self._bound[key] = (node, marker)
         return bound[1]
@@ -456,10 +533,15 @@ class Compiler:
         return self.bind(None, node)
 
     def visit_BinaryOp(self, node: BinaryOp) -> str:
-        left, right = node.left, node.right
+        left, op, right = node.left, node.op, node.right
+        if issubclass(type(left), AnyAll) and not issubclass(type(right), AnyAll):
+            # ANY/ALL only goes on the right: ANY ($1) = n was a syntax error (G34).
+            if op not in _MIRRORED:
+                raise QueryError(f"ANY/ALL must be on the right of {op}")
+            left, op, right = right, _MIRRORED[op], left
         lhs = self._operand_for(left, right)
         rhs = self._operand_for(right, left)
-        return f"{lhs} {node.op} {rhs}"
+        return f"{lhs} {op} {rhs}"
 
     def _operand_for(self, node: Node, other: Node) -> str:
         # `col = ANY([...])`: the array's element type comes from the value it is
@@ -485,9 +567,8 @@ class Compiler:
         return self.operand_of(node, other)
 
     def visit_BoolOp(self, node: BoolOp) -> str:
-        # Raw SQL is parenthesized here too: sql("a OR b") ANDed with another condition was
-        # read by PostgreSQL as "(x AND a) OR b" (B01). Only here: elsewhere a raw fragment
-        # keeps its exact text (an IN list, a row value).
+        # Raw SQL is always parenthesized here, as before G32: sql("a OR b") ANDed with
+        # another condition was read by PostgreSQL as "(x AND a) OR b" (B01).
         return f" {node.op} ".join(
             f"({self.visit(item)})" if isinstance(item, Raw) else self.operand(item)
             for item in node.items
@@ -516,10 +597,12 @@ class Compiler:
         decide the cast."""
         items = list(values)
         column = column_of(other) if other is not None else None
-        if column is not None:
-            return self.visit(Param(items, self._array_column(column)))
-        kind = next((t for v in items if (t := sql_type_of(v)) is not None), "text")
-        return self.visit(Cast(Param(items), kind + "[]"))
+        if column is None:
+            return self.visit(Cast(Param(items), array_type_of(items)))
+        array = self._array_column(column)
+        if (wider := _wider_int(array, items)) is not None:  # as a scalar is (F28, G27)
+            return self.visit(Cast(Param(_encode(array, items)), wider))
+        return self.visit(Param(items, array))
 
     @staticmethod
     def _array_column(column: ColumnBase) -> ColumnBase:
@@ -529,7 +612,7 @@ class Compiler:
         if isinstance(node.values, tuple):
             if not node.values:  # IN () is a syntax error; the meaning is "matches nothing"
                 return "true" if node.negate else "false"
-            inner = ", ".join(self.operand_of(v, node.item) for v in node.values)
+            inner = ", ".join(self.operand_of(v, node.item, exact=True) for v in node.values)
         else:
             inner = self.visit(node.values)
         op = "NOT IN" if node.negate else "IN"
@@ -678,7 +761,8 @@ class Compiler:
 
     def visit_CteColumn(self, node: CteColumn) -> str:
         if not self.qualify_columns:
-            return self.quote(self._output_names.get(_output_key(node), node.name))
+            names = self._output_names or {}
+            return self.quote(names.get(_output_key(node), node.name))
         return f"{self.quote(node.cte.alias or node.cte.name)}.{self.quote(node.name)}"
 
     def visit_CompoundBase(self, node: CompoundBase) -> str:
@@ -695,13 +779,27 @@ class Compiler:
             first: SelectBase | CompoundBase = node
             while isinstance(first, CompoundBase):
                 first = first.left
-            names = first.projection if isinstance(first.projection, dict) else {}
+            named: list[tuple[str | None, ExprBase]]
+            if isinstance(first.projection, dict):
+                named = list(first.projection.items())
+            else:  # a column is named by itself; columns of a whole table too (G31)
+                named = [
+                    (None, e)
+                    for slot in first.slots()
+                    for e in (
+                        slot.__table__.columns.values() if isinstance(slot, type) else (slot,)
+                    )
+                ]
             outputs: dict[object, str] = {}
-            for key, e in names.items():
+            for key, e in named:
                 while isinstance(e, Nullable):  # nullable(column) is named by its key too (F26)
                     e = e.expr
-                if isinstance(e, ColumnBase | CteColumn):
-                    outputs[_output_key(e)] = key
+                if isinstance(e, ColumnBase):
+                    outputs.setdefault(
+                        _output_key(e), e.db_name(self.casing) if key is None else key
+                    )
+                elif isinstance(e, CteColumn):
+                    outputs.setdefault(_output_key(e), e.name if key is None else key)
             qualify, self.qualify_columns = self.qualify_columns, False
             saved, self._output_names = self._output_names, outputs
             try:
@@ -729,7 +827,7 @@ class Compiler:
     def _select_text(self, node: SelectBase) -> str:
         # A nested SELECT (e.g. EXISTS in a UNION's ORDER BY) names its own tables again.
         qualify, self.qualify_columns = self.qualify_columns, self._qualify_default
-        saved, self._output_names = self._output_names, {}
+        saved, self._output_names = self._output_names, None
         try:
             return self._select_body(node)
         finally:
