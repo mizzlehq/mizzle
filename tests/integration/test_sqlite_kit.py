@@ -1,0 +1,642 @@
+"""SQLite migration and schema round trips against real local databases."""
+
+import asyncio
+import os
+import sqlite3
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+from mizzle import Database, Table, sql
+from mizzle.kit import migrate
+from mizzle.kit.journal import MigrationsDir
+from mizzle.kit.snapshot import build_snapshot
+from mizzle.sqlite import SQLiteDialect, create_all, integer, text
+
+
+def cli(root: Path, *args: str, fails: bool = False, db: str = "data.db") -> str:
+    result = subprocess.run(
+        [sys.executable, "-m", "mizzle", *args],
+        cwd=root,
+        env={**os.environ, "DATABASE_URL": f"sqlite:///{db}", "PYTHONDONTWRITEBYTECODE": "1"},
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    output = result.stdout + result.stderr
+    assert result.returncode == int(fails), output
+    assert "Traceback" not in output, output
+    return output
+
+
+def test_sqlite_project(tmp_path: Path) -> None:
+    cli(tmp_path, "init", "--dialect", "sqlite")
+    path = tmp_path / "db/schema.py"
+    cli(tmp_path, "generate")
+    cli(tmp_path, "migrate", "--dry-run")
+    cli(tmp_path, "migrate")
+    cli(tmp_path, "doctor")
+    assert "up to date" in cli(tmp_path, "push", "--force")
+    with sqlite3.connect(tmp_path / "data.db") as conn:
+        conn.execute("INSERT INTO users(email) VALUES ('user@example.org')")
+    path.write_text(
+        path.read_text().replace(
+            "name = text()", "nickname = text()\n    age = integer().not_null().default(21)"
+        )
+    )
+    cli(tmp_path, "generate", "--rename", "users.name=nickname")
+    cli(tmp_path, "migrate")
+    cli(tmp_path, "migrate")
+    cli(tmp_path, "doctor")
+    with sqlite3.connect(tmp_path / "data.db") as conn:
+        assert conn.execute("SELECT email, age FROM users").fetchall() == [("user@example.org", 21)]
+    cli(tmp_path, "pull", "--out", "pulled.py")
+    assert "mizzle.sqlite" in (tmp_path / "pulled.py").read_text()
+    cli(tmp_path, "check")
+    cli(tmp_path, "reset", "--force", "--database", "data.db")
+    cli(tmp_path, "doctor")
+
+
+async def test_migrate_concurrent(tmp_path: Path) -> None:
+    from mizzle.core.snapshot import empty_snapshot
+    from mizzle.kit.diff import diff
+
+    class Accounts(Table, name="accounts"):
+        id = integer().primary_key()
+        name = text().not_null().unique()
+
+    d = SQLiteDialect()
+    snapshot = build_snapshot([Accounts], d)
+    directory = MigrationsDir(tmp_path / "migrations", "sqlite")
+    steps = diff(empty_snapshot("sqlite"), snapshot)
+    initial = directory.write("create", d.render(steps), snapshot)
+    uri = f"sqlite:///{tmp_path / 'accounts.db'}"
+    async with await Database.connect(uri) as a, await Database.connect(uri) as b:
+        done = await asyncio.gather(migrate(a, directory.root), migrate(b, directory.root))
+        assert sorted(done) == [[], [initial.name]]
+        await a.insert(Accounts).values(name="Ada")
+        assert await b.select(Accounts.name).from_(Accounts) == [("Ada",)]
+
+
+async def test_introspection() -> None:
+    from mizzle import Constraint, check, gt, index
+
+    class Parent(Table, name="p"):
+        id = integer().primary_key()
+        name = text().unique()
+
+    class Child(Table, name="c"):
+        id = integer().primary_key()
+        owner = integer().references(lambda: Parent.id, on_delete="cascade")
+        count = integer().default(2)
+        plus = integer().generated_always_as(sql("count + 1"))
+
+        @classmethod
+        def config(cls) -> list[Constraint]:
+            return [check("positive", gt(cls.count, 0)), index("by_owner").on(cls.owner)]
+
+    tables = [Parent, Child]
+    d = SQLiteDialect()
+    async with await Database.connect("sqlite:///:memory:", schema=tables) as db:
+        await create_all(db)
+        async with db.driver.acquire() as conn:
+            actual = await d.introspect(conn, ["main"])
+        assert actual["tables"] == build_snapshot(tables, d)["tables"]
+
+
+def test_sqlite_language(tmp_path: Path) -> None:
+    cli(tmp_path, "init", "--dialect", "sqlite")
+    source = tmp_path / "app.mizzle"
+    source.write_text("""table authors {
+  id int @id
+  active bool @default(true)
+  born date?
+  data json?
+  body blob?
+  since timestamptz?
+}
+table posts {
+  id int @id
+  user_id int -> authors.id
+  title text
+}
+""")
+    cli(tmp_path, "schema", "app.mizzle", "--out", "db/schema.py")
+    cli(tmp_path, "generate")
+    cli(tmp_path, "migrate")
+    cli(tmp_path, "doctor")
+    cli(tmp_path, "pull", "--out", "again.mizzle")
+    cli(tmp_path, "schema", "again.mizzle", "--out", "db/schema.py")
+    assert "No schema changes" in cli(tmp_path, "generate", "--sql")
+    cli(tmp_path, "push", "--force", db="other.db")
+    assert "up to date" in cli(tmp_path, "push", "--force", db="other.db")
+
+
+def test_push_preserves_data_and_rolls_back(tmp_path: Path) -> None:
+    cli(tmp_path, "init", "--dialect", "sqlite")
+    path = tmp_path / "db/schema.py"
+    path.write_text("""from mizzle import Table
+from mizzle.sqlite import integer,text
+class Parent(Table,name="parent"):
+    id=integer().primary_key()
+    label=text().not_null()
+class Child(Table,name="child"):
+    id=integer().primary_key()
+    owner=integer().references(lambda:Parent.id, on_delete="cascade")
+""")
+    cli(tmp_path, "push", "--force")
+    with sqlite3.connect(tmp_path / "data.db") as conn:
+        conn.executescript("INSERT INTO parent VALUES (5,'Hi');INSERT INTO child VALUES(1,5);")
+    path.write_text(
+        path.read_text().replace("label=text()", "code=integer().default(3)\n    title=text()")
+    )
+    cli(tmp_path, "push", "--force", "--rename", "parent.label=title")
+    path.write_text(
+        path.read_text().replace(".default(3)", ".not_null()\n    bad=text().not_null()")
+    )
+    cli(tmp_path, "push", "--force", fails=True)
+    with sqlite3.connect(tmp_path / "data.db") as conn:
+        assert conn.execute("SELECT * FROM child").fetchall() == [(1, 5)]
+        assert conn.execute("SELECT * FROM parent").fetchall() == [(5, 3, "Hi")]
+
+
+@pytest.mark.parametrize(
+    "definition",
+    [
+        "id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL",
+        "id INTEGER, title TEXT NOT NULL, PRIMARY KEY(id AUTOINCREMENT)",
+    ],
+)
+def test_pull_baseline_auto_increment(tmp_path: Path, definition: str) -> None:
+    cli(tmp_path, "init", "--dialect", "sqlite")
+    with sqlite3.connect(tmp_path / "data.db") as conn:
+        conn.executescript(f"""
+          CREATE TABLE items({definition});
+          CREATE UNIQUE INDEX title_u ON items(title) WHERE title IS NOT NULL;
+          INSERT INTO items VALUES(1,'original'),(33,'removed');
+          DELETE FROM items WHERE id=33;
+        """)
+    path = tmp_path / "db/schema.py"
+    cli(tmp_path, "pull", "--update")
+    cli(tmp_path, "migrate")
+    cli(tmp_path, "doctor")
+    assert "No schema changes" in cli(tmp_path, "generate", "--sql")
+    path.write_text(
+        path.read_text().replace(
+            "title = text().not_null()", "title = text().not_null().default('untitled')"
+        )
+    )
+    cli(tmp_path, "generate")
+    cli(tmp_path, "migrate")
+    cli(tmp_path, "migrate", db="fresh.db")
+    cli(tmp_path, "doctor", db="fresh.db")
+    with sqlite3.connect(tmp_path / "data.db") as conn:
+        assert conn.execute("INSERT INTO items DEFAULT VALUES RETURNING id").fetchone() == (34,)
+        assert conn.execute("SELECT title FROM items WHERE id=1").fetchone() == ("original",)
+
+
+def test_bad_migration_leaves_no_history(tmp_path: Path) -> None:
+    cli(tmp_path, "init", "--dialect", "sqlite")
+    cli(tmp_path, "generate")
+    cli(tmp_path, "migrate")
+    cli(tmp_path, "generate", "--custom", "--name", "broken")
+    script = next((tmp_path / "migrations").glob("*broken/migration.sql"))
+    script.write_text(
+        "INSERT INTO users(email) VALUES('a'); INSERT INTO users(email) VALUES ('a');"
+    )
+    cli(tmp_path, "migrate", fails=True)
+    with sqlite3.connect(tmp_path / "data.db") as conn:
+        assert conn.execute("SELECT count(*) FROM users").fetchone() == (0,)
+        assert conn.execute("SELECT count(*) FROM __mizzle_migrations").fetchone() == (1,)
+
+
+async def test_sqlite_table_options() -> None:
+    import pytest
+
+    from mizzle.core.errors import QueryError
+
+    class Codes(Table, name="codes", storage={"without_rowid": True, "strict": True}):
+        id = integer().primary_key()
+        value = text()
+
+    async with await Database.connect("sqlite:///:memory:", schema=[Codes]) as db:
+        await create_all(db)
+        with pytest.raises(QueryError):
+            await db.insert(Codes).values(value="bad")
+        await db.insert(Codes).values(id=1, value="ok")
+        async with db.driver.acquire() as conn:
+            live = await db.dialect.introspect(conn, ["main"])
+        assert live["tables"] == build_snapshot([Codes], db.dialect)["tables"]
+
+
+def test_sqlite_seed_squash(tmp_path: Path) -> None:
+    cli(tmp_path, "init", "--dialect", "sqlite")
+    cli(tmp_path, "generate")
+    path = tmp_path / "db/schema.py"
+    path.write_text(
+        path.read_text().replace(
+            "name = text()", "name = text()\n    active = integer().default(0)"
+        )
+    )
+    cli(tmp_path, "generate")
+    cli(tmp_path, "migrate")
+    cli(tmp_path, "status")
+    cli(tmp_path, "squash")
+    cli(tmp_path, "migrate")
+    cli(tmp_path, "doctor")
+    seeds = tmp_path / "seeds"
+    seeds.mkdir()
+    (seeds / "users.sql").write_text(
+        "INSERT INTO users(email) VALUES('a;b'); INSERT INTO users(email) VALUES('c');"
+    )
+    cli(tmp_path, "seed")
+    with sqlite3.connect(tmp_path / "data.db") as conn:
+        assert conn.execute("SELECT count(*) FROM users").fetchone() == (2,)
+
+
+def test_sqlite_trigger_and_add_column(tmp_path: Path) -> None:
+    cli(tmp_path, "init", "--dialect", "sqlite")
+    cli(tmp_path, "generate")
+    cli(tmp_path, "generate", "--custom", "--name", "trigger")
+    script = next((tmp_path / "migrations").glob("*trigger/migration.sql"))
+    script.write_text("""CREATE TRIGGER set_name AFTER INSERT ON users BEGIN
+        UPDATE users SET name = 'new;' WHERE id=NEW.id;
+    END;""")
+    cli(tmp_path, "migrate")
+    path = tmp_path / "db/schema.py"
+    path.write_text(path.read_text() + "    note = text()\n")
+    cli(tmp_path, "generate")
+    cli(tmp_path, "migrate")
+    with sqlite3.connect(tmp_path / "data.db") as conn:
+        conn.execute("INSERT INTO users(email) VALUES('someone@example.org')")
+        assert conn.execute("SELECT name FROM users").fetchone() == ("new;",)
+    path.write_text(path.read_text().replace("note = text()", "note = text().default('changed')"))
+    cli(tmp_path, "generate")
+    assert "trigger" in cli(tmp_path, "migrate", fails=True)
+
+
+def test_sqlite_foreign_key_check_rolls_back(tmp_path: Path) -> None:
+    cli(tmp_path, "init", "--dialect", "sqlite")
+    cli(tmp_path, "generate")
+    cli(tmp_path, "migrate")
+    cli(tmp_path, "generate", "--custom", "--name", "bad_fk")
+    script = next((tmp_path / "migrations").glob("*bad_fk/migration.sql"))
+    script.write_text(
+        "CREATE TABLE child (user_id INTEGER REFERENCES users(id)); INSERT INTO child VALUES(5);"
+    )
+    assert "foreign key" in cli(tmp_path, "migrate", fails=True)
+    with sqlite3.connect(tmp_path / "data.db") as conn:
+        assert conn.execute("SELECT count(*) FROM sqlite_schema WHERE name='child'").fetchone() == (
+            0,
+        )
+        assert conn.execute("SELECT count(*) FROM __mizzle_migrations").fetchone() == (1,)
+
+
+async def test_sqlite_lock_timeout_recovers(tmp_path: Path) -> None:
+    import pytest
+
+    from mizzle import MigrationLockTimeout
+
+    url = f"sqlite:///{tmp_path / 'locking.db'}"
+    async with await Database.connect(url) as first, await Database.connect(url) as second:
+        async with first.transaction() as tx:
+            await tx.execute(sql("CREATE TABLE pending(id INTEGER)"))
+            with pytest.raises(MigrationLockTimeout):
+                await migrate(second, tmp_path / "migrations", lock_timeout=0.04)
+        assert await second.execute(sql("PRAGMA foreign_keys")) == [{"foreign_keys": 1}]
+        assert await migrate(second, tmp_path / "migrations") == []
+
+
+def test_sqlite_implicit_rowids_survive_rebuild(tmp_path: Path) -> None:
+    cli(tmp_path, "init", "--dialect", "sqlite")
+    path = tmp_path / "db/schema.py"
+    path.write_text("""from mizzle import Table
+from mizzle.sqlite import text
+
+class Log(Table,name="log"):
+    message=text()
+""")
+    cli(tmp_path, "push", "--force")
+    with sqlite3.connect(tmp_path / "data.db") as db:
+        db.execute("INSERT INTO log(rowid,message) VALUES(42,'event')")
+    path.write_text(path.read_text().replace("message=text()", "message=text().not_null()"))
+    cli(tmp_path, "push", "--force")
+    with sqlite3.connect(tmp_path / "data.db") as db:
+        assert db.execute("SELECT rowid FROM log").fetchone() == (42,)
+
+
+def test_external_sqlite_types(tmp_path: Path) -> None:
+    cli(tmp_path, "init", "--dialect", "sqlite")
+    with sqlite3.connect(tmp_path / "data.db") as conn:
+        conn.execute("""CREATE TABLE legacy(id INTEGER PRIMARY KEY, name VARCHAR(80),
+                     amount DECIMAL(12,2), started DATETIME, payload JSON)""")
+    cli(tmp_path, "pull", "--update")
+    cli(tmp_path, "migrate")
+    assert "No schema changes" in cli(tmp_path, "generate", "--sql")
+    cli(tmp_path, "pull", "--out", "legacy.mizzle")
+    cli(tmp_path, "format", "legacy.mizzle")
+    cli(tmp_path, "schema", "legacy.mizzle", "--out", "db/schema.py")
+    assert "No schema changes" in cli(tmp_path, "generate", "--sql")
+    cli(tmp_path, "migrate", db="fresh.db")
+    cli(tmp_path, "doctor", db="fresh.db")
+
+
+def test_sqlite_migrate_refuses_to_discard_untracked_data(tmp_path: Path) -> None:
+    cli(tmp_path, "init", "--dialect", "sqlite")
+    cli(tmp_path, "generate")
+    cli(tmp_path, "migrate")
+    path = tmp_path / "db/schema.py"
+    path.write_text(path.read_text().replace("name = text()", "name = text().default('user')"))
+    cli(tmp_path, "generate")
+    with sqlite3.connect(tmp_path / "data.db") as conn:
+        conn.execute("ALTER TABLE users ADD COLUMN notes TEXT")
+        conn.execute("INSERT INTO users(email,notes) VALUES('me', 'keep')")
+    assert "users" in cli(tmp_path, "migrate", fails=True)
+    with sqlite3.connect(tmp_path / "data.db") as conn:
+        assert conn.execute("SELECT notes FROM users").fetchall() == [("keep",)]
+        assert conn.execute("SELECT count(*) FROM __mizzle_migrations").fetchone() == (1,)
+        conn.execute("ALTER TABLE users DROP COLUMN notes")
+        conn.execute("CREATE INDEX local_name ON users(name)")
+    assert "users" in cli(tmp_path, "migrate", fails=True)
+    with sqlite3.connect(tmp_path / "data.db") as conn:
+        conn.execute("DROP INDEX local_name")
+    cli(tmp_path, "migrate")
+
+
+def test_sqlite_baseline_rejects_same_name_different_schema(tmp_path: Path) -> None:
+    cli(tmp_path, "init", "--dialect", "sqlite")
+    with sqlite3.connect(tmp_path / "data.db") as conn:
+        conn.execute("CREATE TABLE people(id INTEGER PRIMARY KEY, email TEXT UNIQUE)")
+    cli(tmp_path, "pull", "--update")
+    with sqlite3.connect(tmp_path / "other.db") as conn:
+        conn.execute("CREATE TABLE people(id INTEGER PRIMARY KEY, email TEXT)")
+    assert "people" in cli(tmp_path, "migrate", db="other.db", fails=True)
+    with sqlite3.connect(tmp_path / "other.db") as conn:
+        assert not conn.execute(
+            "SELECT 1 FROM sqlite_schema WHERE name='__mizzle_migrations'"
+        ).fetchall()
+
+
+async def test_sqlite_index_name_containing_key_expression() -> None:
+    async with await Database.connect("sqlite:///:memory:") as db:
+        await db.execute(sql("CREATE TABLE things(x INTEGER)"))
+        await db.execute(sql('CREATE INDEX "ix(x)" ON things(x) WHERE x>0'))
+        async with db.driver.acquire() as conn:
+            live = await db.dialect.introspect(conn, ["main"])
+        assert live["tables"]["main.things"]["indexes"]["ix(x)"]["where"] == "x>0"
+
+
+def test_sqlite_custom_migration_runs_cascades(tmp_path: Path) -> None:
+    cli(tmp_path, "init", "--dialect", "sqlite")
+    cli(tmp_path, "generate")
+    cli(tmp_path, "generate", "--custom", "--name", "transfer")
+    script = next((tmp_path / "migrations").glob("*transfer/migration.sql"))
+    script.write_text("""
+        CREATE TABLE tokens(user_id INTEGER REFERENCES users(id) ON DELETE CASCADE);
+        INSERT INTO users(id,email) VALUES(1, 'old');
+        INSERT INTO tokens VALUES(1);
+        DELETE FROM users WHERE id=1;
+        INSERT INTO users(id,email) VALUES(1, 'new');
+    """)
+    cli(tmp_path, "migrate")
+    with sqlite3.connect(tmp_path / "data.db") as conn:
+        assert conn.execute("SELECT * FROM tokens").fetchall() == []
+
+
+async def test_sqlite_migrate_preserves_connection_settings(tmp_path: Path) -> None:
+    async with await Database.connect("sqlite:///:memory:") as db:
+        await db.execute(sql("PRAGMA foreign_keys=OFF"))
+        await migrate(db, tmp_path / "migrations")
+        assert await db.execute(sql("PRAGMA foreign_keys")) == [{"foreign_keys": 0}]
+
+
+def test_sqlite_pull_nullable_primary_keys(tmp_path: Path) -> None:
+    cli(tmp_path, "init", "--dialect", "sqlite")
+    with sqlite3.connect(tmp_path / "data.db") as conn:
+        conn.executescript("""
+        CREATE TABLE legacy(code TEXT PRIMARY KEY, title TEXT);
+        CREATE TABLE labels(a TEXT, b INTEGER, PRIMARY KEY(a,b));
+        INSERT INTO legacy VALUES (NULL,'hello');
+        INSERT INTO labels VALUES (NULL,2);
+        """)
+    cli(tmp_path, "pull", "--update")
+    assert "No schema changes" in cli(tmp_path, "generate", "--sql")
+    cli(tmp_path, "pull", "--out", "nullable.mizzle")
+    cli(tmp_path, "schema", "nullable.mizzle", "--out", "db/schema.py")
+    assert "No schema changes" in cli(tmp_path, "generate", "--sql")
+
+
+def test_sqlite_pull_resolves_identifier_case(tmp_path: Path) -> None:
+    cli(tmp_path, "init", "--dialect", "sqlite")
+    with sqlite3.connect(tmp_path / "data.db") as conn:
+        conn.executescript("""
+        CREATE TABLE People(ID INTEGER PRIMARY KEY, Name TEXT, UNIQUE(name));
+        CREATE TABLE Notes(id INTEGER PRIMARY KEY, person INTEGER REFERENCES people(id));
+        """)
+    cli(tmp_path, "pull", "--update")
+    assert "No schema changes" in cli(tmp_path, "generate", "--sql")
+    cli(tmp_path, "migrate", db="fresh.db")
+    cli(tmp_path, "doctor", db="fresh.db")
+
+
+def test_sqlite_pull_refuses_lossy_constraints(tmp_path: Path) -> None:
+    cli(tmp_path, "init", "--dialect", "sqlite")
+    model = tmp_path / "db/schema.py"
+    before = model.read_text()
+    for ddl in (
+        "id INTEGER PRIMARY KEY DESC",
+        "id INTEGER, UNIQUE(id COLLATE NOCASE)",
+        "id INTEGER UNIQUE ON CONFLICT REPLACE",
+        "id INTEGER CONSTRAINT chk CHECK(id<10) CONSTRAINT chk CHECK(id>0)",
+    ):
+        with sqlite3.connect(tmp_path / "data.db") as conn:
+            conn.execute("DROP TABLE IF EXISTS external")
+            conn.execute(f"CREATE TABLE external({ddl})")
+        assert "external" in cli(tmp_path, "pull", "--update", fails=True)
+        assert model.read_text() == before
+        assert not (tmp_path / "migrations/meta/journal.json").exists()
+
+
+def test_sqlite_case_only_table_rename(tmp_path: Path) -> None:
+    cli(tmp_path, "init", "--dialect", "sqlite")
+    cli(tmp_path, "generate")
+    cli(tmp_path, "migrate")
+    path = tmp_path / "db/schema.py"
+    with sqlite3.connect(tmp_path / "data.db") as db:
+        db.execute("INSERT INTO users(email) VALUES('Ada')")
+    path.write_text(path.read_text().replace('name="users"', 'name="Users"'))
+    cli(tmp_path, "generate", "--rename", "users=Users")
+    cli(tmp_path, "migrate")
+    cli(tmp_path, "doctor")
+    with sqlite3.connect(tmp_path / "data.db") as db:
+        assert db.execute("SELECT email FROM Users").fetchall() == [("Ada",)]
+
+
+def test_sqlite_rebuild_can_change_hidden_rowid_alias(tmp_path: Path) -> None:
+    cli(tmp_path, "init", "--dialect", "sqlite")
+    path = tmp_path / "db/schema.py"
+    path.write_text("""from mizzle import Table
+from mizzle.sqlite import text
+
+class Logs(Table,name="logs"):
+    rowid=text()
+    oid=text()
+""")
+    cli(tmp_path, "push", "--force")
+    with sqlite3.connect(tmp_path / "data.db") as db:
+        db.execute("INSERT INTO logs(_rowid_,rowid,oid) VALUES(42,'first','second')")
+    path.write_text(path.read_text().replace("rowid=text()", "hidden=text('_rowid_')"))
+    cli(tmp_path, "push", "--force", "--rename", "logs.rowid=_rowid_")
+    with sqlite3.connect(tmp_path / "data.db") as db:
+        assert db.execute("SELECT rowid,_rowid_,oid FROM logs").fetchone() == (
+            42,
+            "first",
+            "second",
+        )
+
+
+def test_sqlite_pull_legacy_default_literals(tmp_path: Path) -> None:
+    cli(tmp_path, "init", "--dialect", "sqlite")
+    with sqlite3.connect(tmp_path / "data.db") as conn:
+        conn.execute('''CREATE TABLE labels(
+            name TEXT DEFAULT "O'Reilly ""Team""", state TEXT DEFAULT pending,
+            label TEXT DEFAULT [display name], flag INTEGER DEFAULT true)''')
+    cli(tmp_path, "pull", "--update")
+    cli(tmp_path, "migrate", db="fresh.db")
+    cli(tmp_path, "doctor", db="fresh.db")
+    with sqlite3.connect(tmp_path / "fresh.db") as conn:
+        assert conn.execute("INSERT INTO labels DEFAULT VALUES RETURNING *").fetchone() == (
+            'O\'Reilly "Team"',
+            "pending",
+            "display name",
+            1,
+        )
+
+
+def test_sqlite_custom_migration_with_bom_cannot_commit_early(tmp_path: Path) -> None:
+    cli(tmp_path, "init", "--dialect", "sqlite")
+    cli(tmp_path, "generate")
+    cli(tmp_path, "generate", "--custom", "--name", "early")
+    script = next((tmp_path / "migrations").glob("*early/migration.sql"))
+    script.write_text("\ufeffCOMMIT;\nINSERT INTO missing_table VALUES(1);")
+    assert "COMMIT" in cli(tmp_path, "migrate", fails=True)
+    with sqlite3.connect(tmp_path / "data.db") as db:
+        assert db.execute("SELECT name FROM sqlite_schema WHERE type='table'").fetchall() == []
+
+
+async def test_sqlite_constraint_is_distinct_from_quoted_column_name() -> None:
+    async with await Database.connect("sqlite:///:memory:") as db:
+        await db.execute(sql('CREATE TABLE t("UNIQUE" TEXT, a TEXT, b TEXT, UNIQUE(a, b))'))
+        async with db.driver.acquire() as conn:
+            live = await db.dialect.introspect(conn, ["main"])
+        [unique] = live["tables"]["main.t"]["uniques"].values()
+        assert unique["columns"] == ["a", "b"]
+
+
+async def test_sqlite_constraint_name_applies_only_to_next_constraint() -> None:
+    async with await Database.connect("sqlite:///:memory:") as db:
+        await db.execute(sql("CREATE TABLE t(a TEXT CONSTRAINT required NOT NULL UNIQUE)"))
+        async with db.driver.acquire() as conn:
+            live = await db.dialect.introspect(conn, ["main"])
+        assert list(live["tables"]["main.t"]["uniques"]) == ["t_a_key"]
+
+
+async def test_sqlite_deferral_is_per_foreign_key() -> None:
+    async with await Database.connect("sqlite:///:memory:") as db:
+        await db.execute(sql("CREATE TABLE parent(id INTEGER PRIMARY KEY)"))
+        await db.execute(
+            sql(
+                "CREATE TABLE child(pid INTEGER CONSTRAINT fk1 REFERENCES parent(id) "
+                "DEFERRABLE INITIALLY DEFERRED CONSTRAINT fk2 REFERENCES parent(id))"
+            )
+        )
+        async with db.driver.acquire() as conn:
+            live = await db.dialect.introspect(conn, ["main"])
+        keys = live["tables"]["main.child"]["foreign_keys"]
+        assert keys["fk1"].get("initially_deferred")
+        assert not keys["fk2"].get("deferrable")
+
+
+def test_sqlite_rowids_survive_adding_and_removing_integer_key(tmp_path: Path) -> None:
+    cli(tmp_path, "init", "--dialect", "sqlite")
+    path = tmp_path / "db/schema.py"
+    original = """from mizzle import Table
+from mizzle.sqlite import integer, text
+class Logs(Table,name="logs"):
+    message=text()
+"""
+    path.write_text(original)
+    cli(tmp_path, "push", "--force")
+    with sqlite3.connect(tmp_path / "data.db") as conn:
+        conn.execute("INSERT INTO logs(rowid,message) VALUES(42,'event')")
+    path.write_text(original + "    id=integer().primary_key()\n")
+    cli(tmp_path, "push", "--force")
+    with sqlite3.connect(tmp_path / "data.db") as conn:
+        assert conn.execute("SELECT id FROM logs").fetchone() == (42,)
+    path.write_text(original)
+    cli(tmp_path, "push", "--force", "--allow-data-loss")
+    with sqlite3.connect(tmp_path / "data.db") as conn:
+        assert conn.execute("SELECT rowid FROM logs").fetchone() == (42,)
+
+
+def test_sqlite_rebuild_cannot_assign_an_id_to_existing_null(tmp_path: Path) -> None:
+    cli(tmp_path, "init", "--dialect", "sqlite")
+    path = tmp_path / "db/schema.py"
+    path.write_text("""from mizzle import Table
+from mizzle.sqlite import integer, text
+class Items(Table,name="items"):
+    label=text()
+    id=integer()
+""")
+    cli(tmp_path, "push", "--force")
+    with sqlite3.connect(tmp_path / "data.db") as conn:
+        conn.execute("INSERT INTO items(label) VALUES('old')")
+    path.write_text(path.read_text().replace("id=integer()", "id=integer().primary_key()"))
+    cli(tmp_path, "push", "--force", fails=True)
+    with sqlite3.connect(tmp_path / "data.db") as conn:
+        assert conn.execute("SELECT id FROM items").fetchone() == (None,)
+
+
+async def test_sqlite_json_array_paths_in_check_constraints() -> None:
+    from mizzle import CheckViolation, Constraint, check, eq, get_path_text
+    from mizzle.sqlite import json
+
+    class Tagged(Table, name="tagged"):
+        data = json[object]()
+
+        @classmethod
+        def config(cls) -> list[Constraint]:
+            return [check("first", eq(get_path_text(cls.data, ["tags", "0"]), "a"))]
+
+    async with await Database.connect("sqlite:///:memory:", schema=[Tagged]) as db:
+        await create_all(db)
+        for tags in (["a"], {"0": "a"}):
+            await db.insert(Tagged).values(data={"tags": tags})
+        for tags in (["b"], {"0": "b"}):
+            with pytest.raises(CheckViolation):
+                await db.insert(Tagged).values(data={"tags": tags})
+
+
+async def test_sqlite_extrema_in_generated_columns() -> None:
+    from mizzle import greatest, least
+
+    class Scores(Table, name="scores"):
+        a = integer()
+        b = integer()
+        c = integer()
+        high = integer().generated_always_as(greatest(a, b, c))
+        low = integer().generated_always_as(least(a, b, c))
+
+    async with await Database.connect("sqlite:///:memory:", schema=[Scores]) as db:
+        await create_all(db)
+        for values, expected in [
+            ((None, 4, 9), (9, 4)),
+            ((7, None, 1), (7, 1)),
+            ((None, None, None), (None, None)),
+        ]:
+            a, b, c = values
+            assert await db.insert(Scores).values(a=a, b=b, c=c).returning(
+                Scores.high, Scores.low
+            ) == [expected]

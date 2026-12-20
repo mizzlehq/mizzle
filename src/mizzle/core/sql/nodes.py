@@ -316,6 +316,7 @@ class Placeholder(ExprBase):
     name: str
     column: ColumnBase | None = None
     in_list: bool = False  # the list of in_()/not_in(): None in it is refused (G28)
+    validate_write: bool = False
 
 
 @dataclass(frozen=True)

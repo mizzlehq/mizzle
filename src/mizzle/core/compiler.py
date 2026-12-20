@@ -112,7 +112,11 @@ class CompiledQuery:
             if p is not None:
                 value = values[p.name]
                 if p.in_list:  # as a literal list (G28)
+                    if value is None:
+                        raise QueryError("in_()/not_in() need a sequence, got None")
                     no_none(value)
+                if p.validate_write and p.column is not None:
+                    p.column.validate(value)
                 value = _bound(p.column, value) if p.column else value
             params.append(value)
         return CompiledQuery(
@@ -837,8 +841,11 @@ class Compiler:
             return self.quote(name)
         return f"{self.quote(node.cte.alias or node.cte.name)}.{self.quote(node.name)}"
 
+    def compound_arm(self, query: SelectBase | CompoundBase) -> str:
+        return f"({self.visit(query)})"
+
     def visit_CompoundBase(self, node: CompoundBase) -> str:
-        parts = [f"({self.visit(node.left)}) {node.op} ({self.visit(node.right)})"]
+        parts = [f"{self.compound_arm(node.left)} {node.op} {self.compound_arm(node.right)}"]
         if not all(_plain_column(e) for e in node.order_by_):
             # ORDER BY of a UNION... only takes output column names; ordering by an
             # expression of them needs the combined rows as a subquery.
@@ -982,11 +989,31 @@ class Compiler:
 
     # -- INSERT / UPDATE / DELETE -----------------------------------------------------
 
-    def returning_clause(self, _node: Returning[object], /) -> str:
-        raise QueryError(f"{type(self).__name__} does not support RETURNING")
+    def returning_clause(self, node: Returning[object], /) -> str:
+        projection = node.projection
+        if projection is None:
+            exprs = node.table.__table__.columns.values()
+            return "RETURNING " + ", ".join(self.visit(expr) for expr in exprs)
+        if isinstance(projection, dict):
+            # A named projection: alias each expression, or a CTE over it cannot name
+            # the output (``m.c("c", ...)`` -> column m.c does not exist).
+            items = [f"{self.visit(e)} AS {self.quote(k)}" for k, e in projection.items()]
+            return "RETURNING " + ", ".join(items)
+        return "RETURNING " + ", ".join(self.visit(expr) for expr in projection)
 
-    def on_conflict_clause(self, _table: type[Table], _conflict: OnConflict, /) -> str:
-        raise QueryError(f"{type(self).__name__} does not support ON CONFLICT")
+    def on_conflict_clause(self, table: type[Table], conflict: OnConflict, /) -> str:
+        if conflict.constraint is not None:
+            target = f"ON CONSTRAINT {self.quote(conflict.constraint)} "
+        elif conflict.target:
+            target = "(" + ", ".join(self.column_name(c) for c in conflict.target) + ") "
+        else:
+            target = ""
+        if conflict.action == "nothing":
+            return f"ON CONFLICT {target}DO NOTHING"
+        text = f"ON CONFLICT {target}DO UPDATE SET {self.set_list(table, conflict.set_)}"
+        if conflict.where is not None:
+            text += f" WHERE {self.visit(conflict.where)}"
+        return text
 
     def set_list(self, table: type[Table], values: Mapping[str, object]) -> str:
         columns = table.__table__.columns
@@ -1060,6 +1087,10 @@ class Compiler:
                 return text
         return prefix + self._insert_text(node)
 
+    def upsert_source(self, query: str) -> str:
+        """Adapt the SELECT preceding ON CONFLICT to the dialect's grammar."""
+        return query
+
     def _insert_select_text(self, node: Insert[Table], source: SelectBase | CompoundBase) -> str:
         if node.identity is not None and node.overriding is None:
             raise QueryError(
@@ -1068,7 +1099,10 @@ class Compiler:
             )
         names = ", ".join(self.column_name(c) for c in node.source_columns)
         overriding = f" OVERRIDING {node.overriding} VALUE" if node.overriding else ""
-        text = f"INSERT INTO {self.source(node.table)} ({names}){overriding} {self.visit(source)}"
+        query = self.visit(source)
+        if node.conflict is not None:
+            query = self.upsert_source(query)
+        text = f"INSERT INTO {self.source(node.table)} ({names}){overriding} {query}"
         if node.conflict is not None:
             text += " " + self.on_conflict_clause(node.table, node.conflict)
         return text

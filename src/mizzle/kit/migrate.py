@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
+from contextlib import asynccontextmanager
+from itertools import pairwise
 from typing import cast
 
-from mizzle.core.errors import MigrationError, MigrationTampered
+from mizzle.core.errors import ForeignKeyViolation, MigrationError, MigrationTampered
 from mizzle.core.steps import Statement
 from mizzle.dialects.base import Connection, Dialect, Driver
 from mizzle.kit.journal import BASELINE, Migration, MigrationsDir
@@ -14,8 +16,37 @@ from mizzle.kit.journal import BASELINE, Migration, MigrationsDir
 log = logging.getLogger("mizzle")
 
 
+@asynccontextmanager
+async def migration_lock(
+    conn: Connection, dialect: Dialect, timeout: float
+) -> AsyncGenerator[None]:
+    await dialect.acquire_migration_lock(conn, timeout)
+    try:
+        if dialect.name == "sqlite":
+            from mizzle.dialects.sqlite.driver import SQLiteConnection
+            from mizzle.dialects.sqlite.migrations import check_foreign_keys
+
+            assert isinstance(conn, SQLiteConnection)
+            # DROP TABLE during a rebuild must never cascade into child tables.
+            async with conn.foreign_keys(False):
+                yield
+            await check_foreign_keys(conn)
+            await conn.execute("COMMIT", [])
+        else:
+            yield
+    finally:
+        try:
+            await dialect.release_migration_lock(conn)
+        except Exception:
+            log.warning("could not release the migration lock", exc_info=True)
+
+
 async def apply_statements(
-    conn: Connection, statements: list[Statement], after: tuple[str, list[object]] | None = None
+    conn: Connection,
+    statements: list[Statement],
+    after: tuple[str, list[object]] | None = None,
+    *,
+    custom: bool = False,
 ) -> None:
     """Run statements; ``after`` (e.g. the history record) runs only once all succeeded.
 
@@ -24,6 +55,20 @@ async def apply_statements(
     the last group, or in its own transaction when a no-transaction statement ends the list,
     so a failed record never leaves the last group committed (H33).
     """
+    from mizzle.dialects.sqlite.driver import SQLiteConnection
+
+    if isinstance(conn, SQLiteConnection):
+        from mizzle.dialects.sqlite.migrations import apply_sqlite
+
+        if custom:
+            async with conn.foreign_keys(True):
+                try:
+                    await apply_sqlite(conn, statements, after)
+                except ForeignKeyViolation as exc:
+                    raise MigrationError("SQLite foreign key violation in custom SQL") from exc
+        else:
+            await apply_sqlite(conn, statements, after)
+        return
     batch: list[Statement] = []
 
     async def flush(record: tuple[str, list[object]] | None = None) -> None:
@@ -107,7 +152,11 @@ def partial_squash_message(name: str, supersedes: Sequence[str], done: Sequence[
 
 
 def pending_migrations(
-    migrations: list[Migration], applied: Mapping[str, str], target: str | None = None
+    migrations: list[Migration],
+    applied: Mapping[str, str],
+    target: str | None = None,
+    *,
+    dialect: str = "postgresql",
 ) -> list[Migration]:
     """The migrations ``migrate`` would run, after the same checks ``migrate`` makes: an
     applied migration was edited, applied migrations are missing on disk, or a pending
@@ -136,7 +185,7 @@ def pending_migrations(
             )
         if target_index is not None and migration.index > target_index:
             continue
-        if word := migration.transaction_control():
+        if word := migration.transaction_control(dialect):
             # It would commit part of the migration and then record it as applied; reset
             # refuses such a history too (C28).
             raise MigrationError(
@@ -167,6 +216,8 @@ async def baseline_present(conn: Connection, dialect: Dialect, migration: Migrat
     for kind in _BASELINE_KINDS:
         for name in want.get(kind, {}):
             if name in have.get(kind, {}):
+                if dialect.name == "sqlite" and have[kind][name] != want[kind][name]:
+                    raise MigrationError(f"{name} differs from the pulled SQLite baseline")
                 found = True
             else:
                 missing.append(f"{kind[:-1]} {name}")
@@ -196,39 +247,39 @@ async def run_migrations(
     """Apply every pending migration in order, or only those up to ``target``. Returns the
     names that were applied."""
     migrations = directory.migrations()
-    async with driver.acquire() as conn:
-        await dialect.acquire_migration_lock(conn, lock_timeout)
-        try:
-            await dialect.ensure_migrations_table(conn, schema)
-            applied = await dialect.applied_migrations(conn, schema)
-            # A squashed migration whose replaced names are all applied is already in
-            # effect: replace those names with the squashed one in the history.
-            for migration in migrations:
-                if migration.name not in applied and squash_adopted(migration, applied):
-                    # Read the file first (it may be missing), then swap the rows in one
-                    # transaction: a failure in between erased the history (B05).
-                    digest = migration.hash()
-                    record = dialect.record_migration(schema, migration.name, digest)
-                    async with conn.transaction():
-                        for old in migration.supersedes:
-                            await conn.execute(*dialect.forget_migration(schema, old))
-                        await conn.execute(*record)
+    if dialect.name == "sqlite" and schema == "public":
+        schema = "main"
+    async with driver.acquire() as conn, migration_lock(conn, dialect, lock_timeout):
+        await dialect.ensure_migrations_table(conn, schema)
+        applied = await dialect.applied_migrations(conn, schema)
+        # A squashed migration whose replaced names are all applied is already in
+        # effect: replace those names with the squashed one in the history.
+        for migration in migrations:
+            if migration.name not in applied and squash_adopted(migration, applied):
+                # Read the file first (it may be missing), then swap the rows in one
+                # transaction: a failure in between erased the history (B05).
+                digest = migration.hash()
+                record = dialect.record_migration(schema, migration.name, digest)
+                async with conn.transaction():
                     for old in migration.supersedes:
-                        applied.pop(old, None)
-                    applied[migration.name] = digest
-            done: list[str] = []
-            for migration in pending_migrations(migrations, applied, target):
-                if on_apply is not None:
-                    on_apply(migration)
-                record = dialect.record_migration(schema, migration.name, migration.hash())
-                statements = migration.statements()
-                if await baseline_present(conn, dialect, migration):
-                    statements = []  # pulled from this database: only recorded (K7)
-                await apply_statements(conn, statements, record)
-                done.append(migration.name)
-            return done
-        finally:
-            try:
-                await dialect.release_migration_lock(conn)
-            except Exception:  # the connection may be broken; the lock dies with it
-                log.warning("could not release the migration lock", exc_info=True)
+                        await conn.execute(*dialect.forget_migration(schema, old))
+                    await conn.execute(*record)
+                for old in migration.supersedes:
+                    applied.pop(old, None)
+                applied[migration.name] = digest
+        done: list[str] = []
+        previous = {b.name: a for a, b in pairwise(migrations)}
+        for migration in pending_migrations(migrations, applied, target, dialect=dialect.name):
+            if on_apply is not None:
+                on_apply(migration)
+            record = dialect.record_migration(schema, migration.name, migration.hash())
+            statements = migration.statements()
+            if await baseline_present(conn, dialect, migration):
+                statements = []  # pulled from this database: only recorded (K7)
+            elif dialect.name == "sqlite" and not migration.custom and migration.name in previous:
+                from mizzle.dialects.sqlite.migrations import check_table_drops
+
+                await check_table_drops(conn, statements, previous[migration.name].snapshot())
+            await apply_statements(conn, statements, record, custom=migration.custom)
+            done.append(migration.name)
+        return done

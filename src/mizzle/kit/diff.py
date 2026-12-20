@@ -847,6 +847,10 @@ def diff(
     ``normalized=True`` says ``new`` went through ``normalize_snapshot``, so checks, index
     predicates and generated expressions are compared after all.
     """
+    if new["dialect"] == "sqlite":
+        from mizzle.dialects.sqlite.migrations import plan as sqlite_plan
+
+        return sqlite_plan(old, new, resolve)
     plan = _Plan()
     plan.schemas = [CreateSchema(s) for s in new["schemas"] if s not in old["schemas"]]
     remade = _diff_enums(old, new, plan, resolve)

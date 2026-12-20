@@ -1,0 +1,203 @@
+# SQLite
+
+Use SQLite for a local application, a test database or a small script. The driver uses
+Python's built-in `sqlite3`. The example uses `RETURNING` (SQLite 3.35 or later).
+Nested relationships and prepared lists need the SQLite JSON functions.
+
+## First query
+
+Run `python examples/sqlite_quickstart.py` from the repository root. It prints
+`1. Try SQLite (done)` and discards the database when the context closes.
+
+```python
+import asyncio
+from typing import final
+
+from mizzle import Database, Table, eq
+from mizzle.sqlite import boolean, create_all, integer, text
+
+
+@final
+class Tasks(Table, name="tasks"):
+    id = integer().primary_key()
+    title = text().not_null()
+    done = boolean().not_null().default(False)
+
+
+async def main() -> None:
+    async with await Database.connect("sqlite:///:memory:", schema=[Tasks]) as db:
+        await create_all(db)
+        [task] = await db.insert(Tasks).values(title="Try SQLite").returning()
+        await db.update(Tasks).set(done=True).where(eq(Tasks.id, task.id))
+        for row in await db.select().from_(Tasks).where(eq(Tasks.done, True)):
+            print(f"{row.id}. {row.title} (done)")
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
+```
+
+## Choose where to store the data
+
+| URL | Storage |
+| --- | --- |
+| `sqlite:///:memory:` | A private database for the lifetime of this `Database` |
+| `sqlite:///tasks.db` | A file relative to the current working directory |
+| `sqlite:////var/lib/app/tasks.db` | An absolute path on Unix |
+
+SQLite creates missing files. The parent directory must already exist. URL query
+parameters are unsupported.
+
+## Tables and queries
+
+Import column builders from `mizzle.sqlite`. Use `integer()` for signed 64-bit numbers,
+`text()` for strings, `real()` for floats, `boolean()` for booleans, `blob()` for bytes
+and `json[dict[str, int]]()` for a typed JSON document stored as text. Use `date()` and
+`timestamp()` for calendar dates and naive datetimes. `timestamp(tz=True)` accepts
+timezone-aware datetimes and returns them in UTC. `now()` and `.on_update_now()`
+use SQLite's `CURRENT_TIMESTAMP`, which has second precision and is evaluated
+for each statement. `current_date()` returns a Python date in UTC.
+
+Use `get_field(document, "$.name")` to read a literal key named `$.name`. To read
+nested values, use `get_path(document, ["people", "0", "name"])`. On an array,
+`"0"` selects the first item and `"-1"` selects the last. On an object, each
+segment selects the key with that exact name. The `get_field_text()` and
+`get_path_text()` variants return text or `None`. SQLite compares
+keys only up to the first NUL character. Mizzle rejects NULs in object keys on
+typed writes and lookups. Check existing documents imported through raw SQL
+for such keys before using these helpers.
+
+SQLite assigns a row ID when an `integer().primary_key()` column is omitted on insert.
+Use `serial().primary_key()` when deleted IDs must never be reused. This enables
+SQLite's `AUTOINCREMENT` policy. A named table-level primary key on one integer
+column also receives an automatic ID. For composite keys on ordinary SQLite tables,
+use `.not_null()` on each column that must have a value. SQLite can otherwise accept
+multiple rows with a null key component.
+
+Set `storage={"strict": True}` on the table for a `STRICT` table. Use the native
+`integer`, `text`, `real` and `blob` builders there. Other builders use declared type
+names such as `JSON TEXT` so a later pull can recover the Python type. Set
+`storage={"without_rowid": True}` for a `WITHOUT ROWID` table and supply its primary
+key on insert. The two settings can be combined.
+
+`await create_all(db)` creates missing tables and indexes from the registered Python
+models in one transaction. It leaves existing definitions unchanged. Foreign key checks
+are enabled when the connection opens.
+
+Use the usual query builders for joins, common table expressions, upserts, returning
+rows, streaming and relational queries. Models use `main` by default, even when a
+temporary table has the same name. Use `insert_many()` when rows omit different
+fields. It splits them into statements so SQLite can apply the appropriate defaults.
+For raw `executemany()` statements, numbered parameters such as `$2` or `?2` refer to
+the second value in each row, regardless of where they first appear in the SQL.
+Use `Database(dialect=SQLiteDialect())` with `SQLiteDialect` from `mizzle.sqlite` to
+compile queries offline.
+
+## Start a project with migrations
+
+Run these commands in a new project directory. A file URL lets separate CLI runs
+open the same database.
+
+```bash
+mizzle init --dialect sqlite
+export DATABASE_URL=sqlite:///app.db
+mizzle generate
+mizzle migrate
+mizzle doctor
+```
+
+The starter project includes `db/schema.py`, `migrations/` and a `mizzle.toml` with
+the following settings.
+
+```toml
+dialect = "sqlite"
+schema = "db.schema"
+out = "migrations"
+url_env = "DATABASE_URL"
+```
+
+Edit the schema and run `mizzle generate` again. Review the SQL with
+`mizzle migrate --dry-run`, apply it with `mizzle migrate` and check the recorded
+history with `mizzle status`. To migrate during application startup, use
+`await migrate(db, "migrations")` from `mizzle.kit`.
+
+SQLite takes a write lock with `BEGIN IMMEDIATE` before reading the migration
+history. Pending migrations and their history records commit together. Simple column
+additions use `ALTER TABLE`. Changes that need a new table copy the data, replace
+the old table, and recreate the indexes. Before a generated migration drops or
+rebuilds a table, Mizzle compares its live definition with the previous snapshot.
+If they differ, review the changes with `mizzle doctor` and reconcile the schema
+before retrying. This protects data and indexes added outside the migration history.
+
+Custom migrations run with foreign key actions such as `ON DELETE CASCADE` enabled.
+Generated rebuilds suspend those actions while replacing the table. Mizzle checks
+foreign keys before commit, including references to missing tables.
+Allow space for the copy and take a backup before changing a populated database.
+
+Give renames explicitly, for example `mizzle generate --rename users.name=nickname`.
+Use `mizzle generate --custom` for custom SQL. The migration runner owns the
+transaction. Keep transaction control and nontransactional statements out of the
+migration file.
+
+## Push, pull and schema files
+
+Use `mizzle push --dry-run` to see the SQL that would bring a development database
+in sync with your model. `mizzle push --force` applies the changes directly. Changes
+that can lose data still require confirmation or `--allow-data-loss`.
+
+For an existing SQLite database, set `DATABASE_URL` to its file and use
+`mizzle pull` to generate Python models. Review the output before using it. A first
+pull creates a baseline migration that can also initialize an empty database.
+On an existing database, the baseline checks the definitions of the tables it
+will adopt. A matching table name alone is insufficient.
+`mizzle pull --out app.mizzle` writes the schema language form.
+
+A SQLite schema file can use `int`, `serial`, `text`, `real`, `bool`, `blob`,
+`json`, `date`, `timestamp` and `timestamptz`.
+
+```mizzle
+table tasks {
+  id    int  @id
+  title text
+  done  bool @default(false)
+}
+```
+
+Run `mizzle format app.mizzle` and `mizzle schema app.mizzle --out db/schema.py`
+in the SQLite project, then generate migrations as usual. Outside a project,
+pass `--dialect sqlite` to either command.
+
+## Studio
+
+Install `mizzle[studio]` and run `mizzle studio` from the project root. Use
+`mizzle studio --read-only` to open an existing file in SQLite's read-only mode.
+The grid supports filtering, sorting, editing by primary key and CSV or JSON export.
+Enter blobs as hexadecimal with a `\x` prefix. The SQL console, relationship diagram
+and structure editor use the configured SQLite database.
+
+## Connections and limits
+
+Each `Database` serializes work on one connection in a dedicated thread. Pool sizes
+and idle expiry have no effect. A transaction or stream holds the connection until it
+ends. Inside `async with db.transaction() as tx`, use `tx` for every query. Nested
+transactions use savepoints. Mizzle rejects raw transaction control statements
+and changes to `PRAGMA query_only` inside these blocks. Pass `readonly=True` to
+`db.transaction()` to prevent writes. The supported isolation level is `serializable`.
+
+`acquire_timeout` limits the wait for the connection. `connect_timeout` sets SQLite's
+lock wait. `query_timeout` limits individual statements. All three use seconds.
+Connection settings such as PRAGMAs persist between queries.
+
+The migration kit manages tables and indexes in `main`. Use custom SQL for views
+and triggers. Pull reports these objects and a rebuild stops if an existing trigger
+would be lost. Pull and rebuild also stop for definitions Mizzle cannot reproduce,
+including constraint-level `ON CONFLICT` policies, `PRIMARY KEY DESC`, and sort or
+collation modifiers inside a `UNIQUE` key. Use a custom migration for these tables.
+Virtual tables and attached databases are outside schema management.
+Pull preserves external declarations such as `DECIMAL(12,2)` and `VARCHAR(80)`
+using `custom("DECIMAL(12,2)")` in Python or a backtick-quoted type in a schema
+file. These columns use the Python values returned by `sqlite3`. Review generated
+models before relying on a specific Python type.
+
+PostgreSQL-specific features such as arrays, row locks, read replicas, `LISTEN`,
+`NOTIFY` and native `COPY` are unavailable. `copy_into()` uses batched inserts.

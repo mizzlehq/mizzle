@@ -10,6 +10,7 @@ any SQL is generated. ``--read-only`` refuses to apply the result.
 
 from __future__ import annotations
 
+import copy
 import re
 from collections.abc import Collection, Mapping
 from typing import Literal, cast
@@ -140,10 +141,18 @@ def _mapping(value: object, what: str) -> dict[str, object]:
     return cast(dict[str, object], value)
 
 
-def _column(data: Mapping[str, object]) -> ColumnSnap:
+def _column_type(data: Mapping[str, object], dialect: Dialect) -> str:
+    if dialect.name != "sqlite":
+        return _type(data)
+    from mizzle.dialects.sqlite.types import declared_type
+
+    return declared_type(_str(data, "type"))
+
+
+def _column(data: Mapping[str, object], dialect: Dialect) -> ColumnSnap:
     return ColumnSnap(
         name=_ident(data, "name"),
-        type=_type(data),
+        type=_column_type(data, dialect),
         not_null=_bool(data, "not_null"),
         default=_default(data.get("default")),
     )
@@ -158,11 +167,13 @@ def _columns(
     primary: list[str] = []
     for item in cast(list[object], raw):
         data = _mapping(item, "column")
-        column = _column(data)
+        column = _column(data, dialect)
         if column["name"] in columns:
             raise SchemaError(f"duplicate column {column['name']!r}")
         columns[column["name"]] = column
         if data.get("primary_key"):
+            if dialect.name == "sqlite":
+                column["not_null"] = True
             primary.append(column["name"])
     pk = (
         PrimaryKeySnap(name=dialect.truncate_name(f"{table}_pkey"), columns=primary)
@@ -188,6 +199,10 @@ def build_steps(
     if operation not in _OPERATIONS:
         raise SchemaError(f"unsupported operation {operation!r}")
     schema = _schema(data)
+    if dialect.name == "sqlite" and (
+        schema != "main" or str(data.get("name", "")).lower() == "__mizzle_migrations"
+    ):
+        raise SchemaError("SQLite Studio manages user tables in main")
     match operation:
         case "create_table":
             if current is not None:
@@ -217,7 +232,48 @@ def build_steps(
             table = _ident(data, "table")
             if current is None:
                 raise SchemaError(f"table {schema}.{table} does not exist")
-            return _change_column(operation, data, schema, table, current, dialect, enums)
+            changes = _change_column(operation, data, schema, table, current, dialect, enums)
+            if dialect.name == "sqlite":
+                from mizzle.dialects.sqlite.migrations import can_append
+
+                if (
+                    operation == "alter_column"
+                    or len(changes) > 1
+                    or any(
+                        isinstance(step, AddColumn) and not can_append(step.column)
+                        for step in changes
+                    )
+                ):
+                    return _sqlite_rebuild(current, changes)
+            return changes
+
+
+def _sqlite_rebuild(current: TableSnap, changes: list[Step]) -> list[Step]:
+    from mizzle.core.steps import CreateIndex
+    from mizzle.dialects.sqlite.migrations import Rebuild
+
+    target = copy.deepcopy(current)
+    for step in changes:
+        if isinstance(step, AddColumn):
+            target["columns"][step.column["name"]] = step.column
+        elif isinstance(step, AddPrimaryKey):
+            target["primary_key"] = step.primary_key
+            for key in step.primary_key["columns"]:
+                target["columns"][key]["not_null"] = True
+        elif isinstance(step, AlterColumnType):
+            target["columns"][step.column]["type"] = step.new_type
+        elif isinstance(step, AlterColumnDefault):
+            target["columns"][step.column]["default"] = step.default
+        elif isinstance(step, AlterColumnNullability):
+            if (pk := target["primary_key"]) and step.column in pk["columns"] and not step.not_null:
+                raise SchemaError("a primary key cannot be nullable")
+            target["columns"][step.column]["not_null"] = step.not_null
+        else:
+            raise SchemaError(f"unsupported SQLite change {step.describe()}")
+    return [
+        Rebuild(current, target, {}),
+        *(CreateIndex("main", target["name"], idx) for idx in target["indexes"].values()),
+    ]
 
 
 def _change_column(
@@ -236,7 +292,7 @@ def _change_column(
             if before is not None:
                 raise SchemaError(f"column {table}.{name} already exists")
             raw = _mapping(data.get("column"), "column")
-            column = _column(raw)
+            column = _column(raw, dialect)
             if column["name"] != name:
                 raise SchemaError("column.name must match name")
             if not raw.get("primary_key"):
@@ -256,7 +312,7 @@ def _change_column(
             steps: list[Step] = []
             old_default = before["default"]
             if "type" in data:
-                new_type = _type(data)
+                new_type = _column_type(data, dialect)
                 if new_type != before["type"]:
                     if old_default is not None:  # it may not cast: set again after (H21)
                         steps.append(AlterColumnDefault(schema, table, name, None))
@@ -292,6 +348,12 @@ def _change_column(
 
 def statement_rows(dialect: Dialect, steps: list[Step]) -> list[dict[str, object]]:
     """Preview rows for the review screen: the SQL, what it does, and whether it loses data."""
+    if dialect.name == "sqlite":
+        return [
+            {"sql": statement.sql, "description": step.describe(), "data_loss": step.data_loss}
+            for step in steps
+            for statement in dialect.render([step], qualify=True)
+        ]
     return [
         {"sql": statement.sql, "description": step.describe(), "data_loss": step.data_loss}
         for step, statement in zip(steps, dialect.render(steps, qualify=True), strict=True)

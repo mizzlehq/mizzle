@@ -1,0 +1,289 @@
+"""Exercise Studio through its HTTP surface using an isolated SQLite file."""
+
+import json
+import sqlite3
+from pathlib import Path
+
+from starlette.testclient import TestClient
+
+from mizzle.sqlite import SQLiteDialect
+from mizzle.studio.server import create_app
+
+ROWS = "/api/tables/main/items/rows"
+
+
+def client(path: Path, readonly: bool = False) -> TestClient:
+    app = create_app(
+        dialect=SQLiteDialect(),
+        url=f"sqlite:///{path}",
+        schemas=["main"],
+        token="test-token",
+        allowed_hosts={"testserver"},
+        read_only=readonly,
+    )
+    return TestClient(app, headers={"Authorization": "Bearer test-token"})
+
+
+def test_sqlite_grid(tmp_path: Path) -> None:
+    path = tmp_path / "data.db"
+    with client(path) as c:
+        assert c.get("/api/meta").json()["dialect"] == "sqlite"
+        result = c.post(
+            "/api/sql",
+            json={
+                "sql": "CREATE TABLE items(id INTEGER PRIMARY KEY, title TEXT, data BLOB); "
+                "SELECT 1 AS n, 2 AS n;"
+            },
+        )
+        assert result.status_code == 200, result.text
+        assert result.json()["results"][1]["columns"] == ["n", "n"]
+        assert c.get("/api/tables").json()["tables"][0]["name"] == "items"
+        assert c.post(ROWS, json={"values": {"title": "One", "data": r"\x41"}}).json()["row"] == {
+            "title": "One",
+            "id": 1,
+            "data": r"\x41",
+        }
+        assert (
+            c.patch(ROWS, json={"key": {"id": 1}, "values": {"title": "Edited"}}).json()["row"][
+                "title"
+            ]
+            == "Edited"
+        )
+        filters = json.dumps([{"column": "title", "op": "like", "value": "Ed%"}])
+        answer = c.get(ROWS, params={"filters": filters, "order": "id", "dir": "desc"}).json()
+        assert answer["total"] == 1
+        export = "/api/tables/main/items/export"
+        assert c.get(export, params={"format": "json"}).json() == answer["rows"]
+        assert "Edited" in c.get(export).text
+        assert c.request("DELETE", ROWS, json={"keys": [{"id": 1}]}).json() == {"deleted": 1}
+        assert c.get(ROWS).json()["total"] == 0
+
+
+def test_sqlite_readonly(tmp_path: Path) -> None:
+    path = tmp_path / "data.db"
+    with sqlite3.connect(path) as db:
+        db.execute("CREATE TABLE items(id INTEGER PRIMARY KEY)")
+    with client(path, True) as c:
+        assert c.get(ROWS).status_code == 200
+        assert c.post(ROWS, json={"values": {}}).status_code == 403
+        assert c.post("/api/sql", json={"sql": "SELECT count(*) FROM items"}).json()["rows"] == [
+            [0]
+        ]
+        assert (
+            c.post("/api/sql", json={"sql": "INSERT INTO items DEFAULT VALUES"}).status_code >= 400
+        )
+        assert c.get(ROWS).json()["total"] == 0
+
+
+def test_sqlite_structure(tmp_path: Path) -> None:
+    with client(tmp_path / "studio.db") as c:
+
+        def change(**op: object) -> None:
+            for action in ("preview", "apply"):
+                response = c.post("/api/ddl/" + action, json={"schema": "main", **op})
+                assert response.status_code == 200, response.text
+                assert response.json()["statements"]
+
+        change(
+            operation="create_table",
+            name="items",
+            columns=[{"name": "id", "type": "integer", "primary_key": True}],
+        )
+        change(
+            operation="add_column",
+            table="items",
+            name="title",
+            column={"name": "title", "type": "text"},
+        )
+        assert c.post(ROWS, json={"values": {"title": "X"}}).status_code == 201
+        change(operation="alter_column", table="items", name="title", not_null=True)
+        assert c.get(ROWS).json()["rows"] == [{"id": 1, "title": "X"}]
+        change(operation="drop_column", table="items", name="title")
+        change(operation="drop_table", name="items")
+
+
+def test_readonly_missing_file(tmp_path: Path) -> None:
+    import pytest
+
+    from mizzle.core.errors import ConnectionError
+
+    path = tmp_path / "not_created.db"
+    with pytest.raises(ConnectionError), client(path, True):
+        pass
+    assert not path.exists()
+
+
+def test_sqlite_main_metadata_and_rebuild_ignore_temp_table(tmp_path: Path) -> None:
+    path = tmp_path / "shadow.db"
+    with client(path) as c:
+        response = c.post(
+            "/api/sql",
+            json={
+                "sql": """
+            CREATE TABLE items(id INTEGER PRIMARY KEY, title TEXT);
+            INSERT INTO items VALUES(1,'main');
+            CREATE TEMP TABLE items(id INTEGER PRIMARY KEY, other TEXT);
+            INSERT INTO temp.items VALUES(2,'temp');
+        """
+            },
+        )
+        assert response.status_code == 200, response.text
+        assert c.get(ROWS).json()["rows"] == [{"id": 1, "title": "main"}]
+        changed = c.post(
+            "/api/ddl/apply",
+            json={
+                "schema": "main",
+                "table": "items",
+                "operation": "alter_column",
+                "name": "title",
+                "not_null": True,
+            },
+        )
+        assert changed.status_code == 200, changed.text
+        assert c.post("/api/sql", json={"sql": "SELECT * FROM temp.items"}).json()["rows"] == [
+            [2, "temp"]
+        ]
+    with sqlite3.connect(path) as db:
+        assert db.execute("SELECT * FROM items").fetchall() == [(1, "main")]
+        assert db.execute(
+            "SELECT [notnull] FROM pragma_table_info('items') WHERE name='title'"
+        ).fetchone() == (1,)
+
+
+def test_sqlite_nullable_primary_key_mutations(tmp_path: Path) -> None:
+    path = tmp_path / "nullable.db"
+    with sqlite3.connect(path) as db:
+        db.executescript(
+            "CREATE TABLE items(id TEXT PRIMARY KEY, title TEXT); "
+            "INSERT INTO items VALUES(NULL,'Ada');"
+        )
+    with client(path) as c:
+        body = {"key": {"id": None}, "values": {"title": "New"}}
+        assert c.patch(ROWS, json=body).status_code == 200
+        assert c.get(ROWS).json()["rows"] == [{"id": None, "title": "New"}]
+        assert c.post(ROWS, json={"values": {"title": "B"}}).status_code == 201
+        assert c.request("DELETE", ROWS, json={"keys": [{"id": None}]}).status_code == 409
+        assert c.get(ROWS).json()["total"] == 2
+
+
+def test_sqlite_studio_rebuild_preserves_conflict_policy(tmp_path: Path) -> None:
+    path = tmp_path / "conflict.db"
+    with sqlite3.connect(path) as db:
+        db.executescript("""
+        CREATE TABLE items(id INTEGER PRIMARY KEY, title TEXT UNIQUE ON CONFLICT IGNORE);
+        INSERT INTO items VALUES(1,'one');
+        """)
+    with client(path) as c:
+        change = {
+            "schema": "main",
+            "table": "items",
+            "operation": "alter_column",
+            "name": "title",
+            "not_null": True,
+        }
+        result = c.post("/api/ddl/apply", json=change)
+        assert result.status_code == 400 and "conflict" in result.text.lower()
+        assert c.get(ROWS).json()["total"] == 1
+    with sqlite3.connect(path) as db:
+        db.execute("INSERT INTO items VALUES(2, 'one')")
+        assert db.execute("SELECT * FROM items").fetchall() == [(1, "one")]
+
+
+def test_sqlite_studio_adds_timestamp_to_populated_table(tmp_path: Path) -> None:
+    path = tmp_path / "default.db"
+    with sqlite3.connect(path) as db:
+        db.executescript("CREATE TABLE items(id INTEGER PRIMARY KEY); INSERT INTO items VALUES(5)")
+    with client(path) as c:
+        add = {
+            "schema": "main",
+            "table": "items",
+            "operation": "add_column",
+            "name": "created",
+            "column": {
+                "name": "created",
+                "type": "timestamp",
+                "default": "CURRENT_TIMESTAMP",
+                "not_null": True,
+            },
+        }
+        response = c.post("/api/ddl/apply", json=add)
+        assert response.status_code == 200, response.text
+        [row] = c.get(ROWS).json()["rows"]
+        assert row["id"] == 5 and row["created"]
+
+
+def test_sqlite_studio_cannot_leave_dangling_reference(tmp_path: Path) -> None:
+    path = tmp_path / "parents.db"
+    with sqlite3.connect(path) as db:
+        db.executescript("""
+            CREATE TABLE items(id INTEGER PRIMARY KEY);
+            CREATE TABLE children(owner INTEGER REFERENCES items);
+        """)
+    with client(path) as c:
+        drop = {"operation": "drop_table", "name": "items", "schema": "main"}
+        assert c.post("/api/ddl/apply", json=drop).status_code == 400
+        assert c.get(ROWS).status_code == 200
+
+
+def test_sqlite_console_ignores_comment_tail(tmp_path: Path) -> None:
+    with client(tmp_path / "comments.db") as c:
+        response = c.post("/api/sql", json={"sql": "SELECT 123; -- a comment"})
+        assert response.json()["rows"] == [[123]]
+
+
+def test_sqlite_desc_integer_key_is_not_automatic(tmp_path: Path) -> None:
+    path = tmp_path / "desc.db"
+    with sqlite3.connect(path) as db:
+        db.execute("CREATE TABLE items(id INTEGER PRIMARY KEY DESC, value TEXT)")
+    with client(path) as c:
+        key = c.get("/api/tables").json()["tables"][0]["columns"]["id"]
+        assert not key.get("auto_id")
+        assert not key["not_null"]
+
+
+def test_sqlite_grid_distinguishes_text_and_blob_keys(tmp_path: Path) -> None:
+    path = tmp_path / "keys.db"
+    with sqlite3.connect(path) as db:
+        db.executescript(r"""
+            CREATE TABLE items(id BLOB PRIMARY KEY, title TEXT);
+            INSERT INTO items VALUES ('\x41','text'),(X'41','blob');
+        """)
+    with client(path) as c:
+        page = c.get(ROWS).json()
+        keys = page.get("keys", [{"id": r["id"]} for r in page["rows"]])
+        answer = c.patch(ROWS, json={"key": keys[0], "values": {"title": "edited"}})
+        assert answer.status_code == 200, answer.text
+        assert [r["title"] for r in c.get(ROWS).json()["rows"]] == ["edited", "blob"]
+        assert c.request("DELETE", ROWS, json={"keys": keys[1:]}).json() == {"deleted": 1}
+        assert [r["title"] for r in c.get(ROWS).json()["rows"]] == ["edited"]
+
+
+def test_sqlite_grid_contains_escapes_wildcards(tmp_path: Path) -> None:
+    path = tmp_path / "like.db"
+    with sqlite3.connect(path) as db:
+        db.executescript(r"""
+            CREATE TABLE items(title TEXT);
+            INSERT INTO items VALUES ('50%_off\today'), ('5012off\today');
+        """)
+    with client(path) as c:
+        filters = json.dumps([{"column": "title", "op": "ilike", "value": r"%50\%\_off\\today%"}])
+        assert c.get(ROWS, params={"filters": filters}).json()["rows"] == [
+            {"title": r"50%_off\today"}
+        ]
+
+
+def test_sqlite_grid_keeps_key_storage_across_browser_roundtrip(tmp_path: Path) -> None:
+    path = tmp_path / "numeric.db"
+    with sqlite3.connect(path) as db:
+        db.executescript("""
+            CREATE TABLE items(id BLOB PRIMARY KEY, title TEXT);
+            INSERT INTO items VALUES (9007199254740993,'int'), ('9007199254740993','text'),
+                (1.25,'real'),('1.25','decimal');
+        """)
+    with client(path) as c:
+        page = c.get(ROWS).json()
+        keys = {r["title"]: k for r, k in zip(page["rows"], page["keys"], strict=True)}
+        assert c.request("DELETE", ROWS, json={"keys": [keys["int"], keys["real"]]}).json() == {
+            "deleted": 2
+        }
+        assert {r["title"] for r in c.get(ROWS).json()["rows"]} == {"text", "decimal"}

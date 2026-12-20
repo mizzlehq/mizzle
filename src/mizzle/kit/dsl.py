@@ -566,7 +566,10 @@ def _key(schema: str | None, name: str) -> str:
 
 @final
 class _Builder:
-    def __init__(self, path: str, parsed: _Parsed) -> None:
+    def __init__(self, path: str, parsed: _Parsed, dialect: str = "postgresql") -> None:
+        if dialect not in ("postgresql", "sqlite"):
+            raise SchemaError(f"unsupported schema dialect {dialect!r}")
+        self.sqlite: bool = dialect == "sqlite"
         self.path: str = path
         self.parsed: _Parsed = parsed
         self.building: str = ""  # the table whose config() ran last
@@ -919,6 +922,36 @@ class _Builder:
         return make(**options)
 
     def typed(self, c: _Column, name: str | None) -> Column[object]:
+        if self.sqlite:
+            from mizzle import sqlite
+
+            if c.quoted_type and not c.array:
+                return sqlite.custom(c.type, name)
+            kind = _ALIASES.get(c.type, c.type)
+            if (
+                kind
+                not in (
+                    "integer",
+                    "serial",
+                    "boolean",
+                    "real",
+                    "blob",
+                    "text",
+                    "date",
+                    "timestamp",
+                    "timestamptz",
+                    "json",
+                )
+                or c.array
+                or c.args
+            ):
+                raise self.error(c.line, f"unsupported SQLite type {c.type!r}")
+            if kind == "timestamptz":
+                return cast(Column[object], sqlite.timestamp(name, tz=True))
+            if kind == "json":
+                return cast(Column[object], sqlite.json[object](name))
+            factory = cast(Callable[[str | None], Column[object]], getattr(sqlite, kind))
+            return factory(name)
         col = self.base_type(c, None if c.array else name)
         if c.array:
             col = cast(Column[object], pg.array(col, name))
@@ -1124,30 +1157,41 @@ class _Maker:
 
 
 def load_schema(
-    text: str, path: str = "schema.mizzle"
+    text: str, path: str = "schema.mizzle", *, dialect: str = "postgresql"
 ) -> tuple[list[type[Table]], list[SchemaObject]]:
     """The tables and views of a ``.mizzle`` file, and its roles and enum types."""
-    return _Builder(path, _Parser(text, path).parse()).build()
+    return _Builder(path, _Parser(text, path).parse(), dialect).build()
 
 
-def load(text: str, path: str = "schema.mizzle") -> list[type[Table]]:
+def load(
+    text: str, path: str = "schema.mizzle", *, dialect: str = "postgresql"
+) -> list[type[Table]]:
     """The tables and views a ``.mizzle`` file defines, as classes."""
-    return load_schema(text, path)[0]
+    return load_schema(text, path, dialect=dialect)[0]
 
 
-def to_snapshot(text: str, path: str = "schema.mizzle") -> Snapshot:
-    builder = _Builder(path, _Parser(text, path).parse())
+def to_snapshot(text: str, path: str = "schema.mizzle", *, dialect: str = "postgresql") -> Snapshot:
+    builder = _Builder(path, _Parser(text, path).parse(), dialect)
     tables, objects = builder.build()
     try:
+        if builder.sqlite:
+            from mizzle.dialects.sqlite import SQLiteDialect
+            from mizzle.dialects.sqlite.ddl import create_statements
+
+            snapshot = build_snapshot(tables, SQLiteDialect(), objects=objects)
+            create_statements(snapshot)
+            return snapshot
         return build_snapshot(tables, PostgresDialect(), objects=objects)
     except SchemaError as exc:
         raise builder.located(exc) from exc
 
 
-def to_python(text: str, path: str = "schema.mizzle") -> str:
+def to_python(text: str, path: str = "schema.mizzle", *, dialect: str = "postgresql") -> str:
     """A Python schema module for a ``.mizzle`` file."""
     source = path.replace("\\", "/").rsplit("/", 1)[-1]
-    return render_schema_module(to_snapshot(text, path), f"`mizzle schema` from {source}")
+    return render_schema_module(
+        to_snapshot(text, path, dialect=dialect), f"`mizzle schema` from {source}"
+    )
 
 
 # -- writing a .mizzle file -------------------------------------------------------------
@@ -1247,6 +1291,14 @@ class _Writer:
         self.out += [f"enum {name} {{ {values} }}", ""]
 
     def type_name(self, sql_type: str) -> str:
+        if self.snapshot["dialect"] == "sqlite":
+            from mizzle.dialects.sqlite.types import builder_name
+
+            if name := builder_name(sql_type):
+                return name
+            if not _safe_text(sql_type):
+                self.missing.append(f"type {sql_type!r}")
+            return "`" + sql_type.replace("`", "``") + "`"
         base = sql_type
         while base.endswith("[]"):
             base = base[:-2]
@@ -1298,7 +1350,10 @@ class _Writer:
         pk = t["primary_key"]
         single_pk = (
             pk["columns"][0]
-            if pk and len(pk["columns"]) == 1 and pk["name"] == f"{name}_pkey"
+            if pk
+            and len(pk["columns"]) == 1
+            and pk["name"] == f"{name}_pkey"
+            and t["columns"][pk["columns"][0]]["not_null"]
             else None
         )
         uniques = {
@@ -1535,14 +1590,14 @@ def to_mizzle(snapshot: Snapshot) -> str:
 # -- formatter ------------------------------------------------------------------------
 
 
-def format_mizzle(text: str, path: str = "schema.mizzle") -> str:
+def format_mizzle(text: str, path: str = "schema.mizzle", *, dialect: str = "postgresql") -> str:
     """The file with one layout: two-space indents, one space between the parts of a line,
     the columns of a table lined up, at most one blank line in a row. Text inside ( ) is
     SQL and stays as written. A file that does not load is an error; the result is checked
     to describe the same schema."""
     # One line ending: lines inside ( ) kept their \r (H29). A lone \r is a space.
     text = text.removeprefix("\ufeff").replace("\r\n", "\n")  # (F40)
-    before = to_snapshot(text, path)
+    before = to_snapshot(text, path, dialect=dialect)
     out: list[tuple[str, bool]] = []  # (line, kept as written)
     group: list[tuple[int, str, list[str]]] = []  # a run of column lines: (index, indent, parts)
     braces, parens, block = 0, 0, ""
@@ -1621,7 +1676,7 @@ def format_mizzle(text: str, path: str = "schema.mizzle") -> str:
     while lines and lines[-1] == "":
         lines.pop()
     formatted = "\n".join(lines) + "\n"
-    after = to_snapshot(formatted, path)
+    after = to_snapshot(formatted, path, dialect=dialect)
     if {**after, "id": ""} != {**before, "id": ""}:  # pragma: no cover - a formatter bug
         raise SchemaError(f"{path}: formatting would change the schema; please report this")
     return formatted

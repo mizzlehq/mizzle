@@ -1,0 +1,816 @@
+"""SQLite runs locally, without any external database."""
+
+import asyncio
+from collections.abc import AsyncIterator
+from pathlib import Path
+
+import pytest
+
+from mizzle import Database, Table, eq, excluded, in_, many, one, placeholder, sql
+from mizzle.core.errors import (
+    DatabaseError,
+    ForeignKeyViolation,
+    QueryError,
+    QueryTimeout,
+    UniqueViolation,
+)
+from mizzle.sqlite import SQLiteDialect, blob, boolean, create_all, integer, json, real, text
+
+
+class Authors(Table, name="authors"):
+    id = integer().primary_key()
+    name = text().not_null().unique()
+    active = boolean().not_null().default(True)
+    posts = many(lambda: Posts)
+
+
+class Posts(Table, name="posts"):
+    id = integer().primary_key()
+    authorId = integer().not_null().references(lambda: Authors.id, on_delete="cascade")
+    title = text().not_null()
+    data = json[dict[str, int]]()
+    image = blob()
+    score = real()
+    author = one(lambda: Authors, fields=lambda: [Posts.authorId], references=lambda: [Authors.id])
+
+
+@pytest.fixture
+async def lite() -> AsyncIterator[Database]:
+    async with await Database.connect(
+        "sqlite:///:memory:", schema=[Authors, Posts], casing="snake_case"
+    ) as db:
+        await create_all(db)
+        yield db
+
+
+async def test_sqlite_crud_and_returning(lite: Database) -> None:
+    assert await lite.ping()
+    assert lite.dialect.name == "sqlite"
+    [author] = await lite.insert(Authors).values(name="O'Reilly").returning()
+    assert author.id == 1 and author.active is True
+    [post] = (
+        await lite.insert(Posts)
+        .values(authorId=author.id, title="Hello", data={"n": 42}, image=b"\x00", score=1.25)
+        .returning()
+    )
+    assert post.data == {"n": 42} and post.image == b"\x00"
+    assert await lite.select(Posts.title, Authors.name).from_(Posts).join(
+        Authors, eq(Posts.authorId, Authors.id)
+    ) == [("Hello", "O'Reilly")]
+    assert await lite.update(Authors).set(active=False).where(eq(Authors.id, 1)) == 1
+    assert await lite.select(Authors.active).from_(Authors) == [(False,)]
+    assert await lite.delete(Authors).where(eq(Authors.id, 1)).returning(
+        {"deleted": Authors.id}
+    ) == [{"deleted": 1}]
+    assert await lite.select().from_(Posts) == []
+
+
+async def test_sqlite_upsert_and_bindings(lite: Database) -> None:
+    await lite.insert(Authors).values(name="Ada")
+    assert await lite.insert(Authors).values(name="Ada").on_conflict_do_nothing(Authors.name) == 0
+    [author] = (
+        await lite.insert(Authors)
+        .values(name="Ada", active=False)
+        .on_conflict_do_update(target=Authors.name, set_={"active": excluded(Authors.active)})
+        .returning()
+    )
+    assert author.active is False
+    prepared = (
+        lite.select(Authors.name).from_(Authors).where(eq(Authors.id, placeholder("id"))).prepare()
+    )
+    assert await prepared.execute(id=1) == [("Ada",)]
+    same = sql("{}", 42)
+    assert await lite.execute(sql("select {} as a, {} as b", same, same)) == [{"a": 42, "b": 42}]
+    high = 2**42
+    await lite.insert(Authors).values(id=high, name="Lin")
+    assert await prepared.execute(id=high) == [("Lin",)]
+    assert await lite.select(Authors.id).from_(Authors).where(in_(Authors.id, [1, high])).order_by(
+        Authors.id
+    ).offset(1) == [(high,)]
+
+
+async def test_sqlite_transactions(lite: Database) -> None:
+    async with lite.transaction() as tx:
+        await tx.insert(Authors).values(name="outer")
+        with pytest.raises(UniqueViolation):
+            async with tx.transaction() as nested:
+                await nested.insert(Authors).values(name="nested")
+                await nested.insert(Authors).values(name="outer")
+        assert await tx.select(Authors.name).from_(Authors) == [("outer",)]
+    with pytest.raises(ForeignKeyViolation):
+        async with lite.transaction() as tx:
+            await tx.insert(Authors).values(name="lost")
+            await tx.insert(Posts).values(authorId=77, title="orphan")
+    with pytest.raises(DatabaseError):
+        async with lite.transaction(readonly=True) as tx:
+            await tx.delete(Authors).all_rows()
+    assert await lite.select(Authors.name).from_(Authors) == [("outer",)]
+    assert await lite.delete(Authors).all_rows() == 1
+
+
+async def test_sqlite_relations_and_streaming(lite: Database) -> None:
+    await lite.insert_many(Authors, [{"name": "A"}, {"name": "B", "active": False}])
+    await lite.insert_many(
+        Posts,
+        [
+            {"authorId": 1, "title": s, "data": {"n": 3}, "image": b"xyz", "score": 1.25}
+            for s in ("b", "a")
+        ],
+    )
+    a, b = await lite.query(Authors).find_many(
+        order_by=Authors.id,
+        with_={"posts": {"order_by": Posts.title, "limit": 1, "with_": {"author": True}}},
+    )
+    assert not b.posts
+    [p] = a.posts
+    assert p.title == "a" and p.data == {"n": 3} and p.image == b"xyz" and p.score == 1.25
+    assert p.author and p.author.name == "A"
+    assert [r.name async for r in lite.select().from_(Authors).order_by(Authors.id).stream(1)] == [
+        "A",
+        "B",
+    ]
+
+
+async def test_sqlite_file(tmp_path: Path) -> None:
+    path = tmp_path / "sample db.sqlite3"
+    url = f"sqlite:///{path}"
+    async with await Database.connect(url, schema=[Authors, Posts]) as db:
+        await create_all(db)
+        await asyncio.gather(*(db.insert(Authors).values(name=str(i)).execute() for i in range(10)))
+    assert path.is_file()
+    async with await Database.connect(url, schema=[Authors, Posts]) as db:
+        await create_all(db)
+        assert len(await db.select().from_(Authors)) == 10
+
+
+async def test_sqlite_timeout_recovers(lite: Database) -> None:
+    with pytest.raises(QueryTimeout):
+        await lite.with_timeout(0.01).execute(
+            sql(
+                "WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL "
+                "SELECT x+1 FROM n) SELECT sum(x) FROM n"
+            )
+        )
+    assert await lite.ping()
+
+
+def test_sqlite_compile_offline() -> None:
+    db = Database(dialect=SQLiteDialect())
+    query = db.select().from_(Authors).where(eq(Authors.name, "someone"))
+    statement, params = query.to_sql()
+    assert "?1" in statement and "someone" not in statement and params == ("someone",)
+    with pytest.raises(QueryError, match="SQLite"):
+        query.for_update().to_sql()
+
+
+async def test_sqlite_implicit_rollback_cannot_commit_later_writes(lite: Database) -> None:
+    with pytest.raises(DatabaseError):
+        async with lite.transaction() as tx:
+            await tx.insert(Authors).values(name="first")
+            with pytest.raises(UniqueViolation):
+                await tx.execute(sql("INSERT OR ROLLBACK INTO authors (name) VALUES ('first')"))
+            await tx.insert(Authors).values(name="uncommitted")
+    assert await lite.select().from_(Authors) == []
+
+
+async def test_sqlite_cancel_rolls_back_and_unlocks(lite: Database) -> None:
+    started = asyncio.Event()
+
+    async def work() -> None:
+        async with lite.transaction() as tx:
+            await tx.insert(Authors).values(name="pending")
+            started.set()
+            await tx.execute(
+                sql(
+                    "WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL "
+                    "SELECT x+1 FROM n) SELECT sum(x) FROM n"
+                )
+            )
+
+    task = asyncio.create_task(work())
+    await started.wait()
+    await asyncio.sleep(0.01)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert await lite.select().from_(Authors) == []
+    assert lite.pool_stats().idle == 1
+
+
+async def test_sqlite_busy_timeout_cannot_land_late(tmp_path: Path) -> None:
+    uri = f"sqlite:///{tmp_path / 'lock.db'}"
+    async with (
+        await Database.connect(uri, schema=[Authors, Posts]) as first,
+        await Database.connect(uri, connect_timeout=1) as second,
+    ):
+        await create_all(first)
+        async with first.transaction() as tx:
+            await tx.insert(Authors).values(name="locked")
+            async with asyncio.timeout(0.6):
+                with pytest.raises(QueryTimeout):
+                    await second.with_timeout(0.03).insert(Authors).values(name="late")
+        assert await second.select(Authors.name).from_(Authors) == [("locked",)]
+
+
+async def test_sqlite_batch_atomicity(lite: Database) -> None:
+    with pytest.raises(UniqueViolation):
+        await lite.executemany(sql("INSERT INTO authors(name) VALUES (?1)"), [("dupe",), ("dupe",)])
+    assert await lite.select().from_(Authors) == []
+    assert await lite.copy_into(Authors, [{"name": "a"}, {"name": "b"}]) == 2
+    with pytest.raises(UniqueViolation):
+        await lite.insert_many(Authors, [{"name": "c"}, {"name": "b"}], batch_size=1)
+    assert await lite.select(Authors.name).from_(Authors).order_by(Authors.id) == [("a",), ("b",)]
+
+
+async def test_sqlite_schema_and_constraints() -> None:
+    from mizzle import Constraint, check, gt, index
+    from mizzle.core.errors import CheckViolation
+
+    class Inventory(Table, name='order "items"'):
+        id = integer().primary_key()
+        count = integer().not_null().default(2)
+        doubled = integer().generated_always_as(sql("count * 2"))
+        preferences = json[list[int]]().default([2, 3])
+        payload = blob().default(b"\x10")
+
+        @classmethod
+        def config(cls) -> list[Constraint]:
+            return [check("positive", gt(cls.count, 0)), index("by_count").on(cls.count)]
+
+    async with await Database.connect("sqlite:///:memory:", schema=[Inventory]) as db:
+        await create_all(db)
+        rows = await db.insert_many(Inventory, [{}, {}], returning=True)
+        assert [(row.id, row.doubled, row.preferences, row.payload) for row in rows] == [
+            (1, 4, [2, 3], b"\x10"),
+            (2, 4, [2, 3], b"\x10"),
+        ]
+        with pytest.raises(CheckViolation):
+            await db.insert(Inventory).values(count=-1)
+        assert await db.execute(
+            sql("SELECT name FROM sqlite_schema WHERE type='index' AND name='by_count'")
+        ) == [{"name": "by_count"}]
+
+
+async def test_sqlite_set_and_derived_queries(lite: Database) -> None:
+    await lite.insert_many(Authors, [{"name": "Ada"}, {"name": "Bo"}])
+    names = lite.select(Authors.name).from_(Authors)
+    first = names.order_by(Authors.id).limit(1)
+    assert await first.union_all(names).order_by(Authors.name).offset(1) == [("Ada",), ("Bo",)]
+    active = lite.select(Authors.active).from_(Authors).cte("a")
+    assert await lite.with_(active).select(active.c("active", bool)).from_(active) == [
+        (True,),
+        (True,),
+    ]
+    assert await lite.explain(first)
+
+
+@pytest.mark.parametrize(
+    "url", ["sqlite:///", "sqlite:///%FF", "sqlite://host/db", "sqlite:///file.db?cache=shared"]
+)
+async def test_bad_sqlite_url(url: str) -> None:
+    with pytest.raises(QueryError):
+        await Database.connect(url)
+
+
+async def test_sqlite_list_placeholders(lite: Database) -> None:
+    from mizzle import not_in
+
+    await lite.insert_many(Authors, [{"name": "Ada"}, {"name": "Bo"}])
+    by_id = (
+        lite.select(Authors.name)
+        .from_(Authors)
+        .where(in_(Authors.id, placeholder("ids")))
+        .prepare()
+    )
+    assert await by_id.execute(ids=[2]) == [("Bo",)]
+    assert await by_id.execute(ids=[]) == []
+    with pytest.raises(QueryError):
+        await by_id.execute(ids=[None])
+    with pytest.raises(QueryError):
+        await by_id.execute(ids=[True])
+    by_name = (
+        lite.select(Authors.id)
+        .from_(Authors)
+        .where(not_in(Authors.name, placeholder("names")))
+        .prepare()
+    )
+    assert await by_name.execute(names=["Ada", "'quoted'"]) == [(2,)]
+
+
+async def test_sqlite_real_and_json(lite: Database) -> None:
+    await lite.insert(Authors).values(name="Ada")
+    n = 1.2345678901234567
+    await lite.insert(Posts).values(authorId=1, title="precision", score=n)
+    [author] = await lite.query(Authors).find_many(with_={"posts": True})
+    assert author.posts[0].score == n
+    with pytest.raises(QueryError):
+        await lite.insert(Posts).values(authorId=1, title="NaN", score=float("nan"))
+    with pytest.raises(QueryError):
+        await lite.insert(Posts).values(authorId=1, title="invalid", data={"a": set()})
+
+
+async def test_sqlite_duplicate_index_names() -> None:
+    from mizzle import Constraint, index
+    from mizzle.core.errors import SchemaError
+
+    class First(Table, name="first"):
+        num = integer()
+
+        @classmethod
+        def config(cls) -> list[Constraint]:
+            return [index("same_name").on(cls.num)]
+
+    class Second(Table, name="second"):
+        num = integer()
+
+        @classmethod
+        def config(cls) -> list[Constraint]:
+            return [index("SAME_NAME").on(cls.num)]
+
+    async with await Database.connect("sqlite:///:memory:", schema=[First, Second]) as db:
+        with pytest.raises(SchemaError):
+            await create_all(db)
+
+
+async def test_sqlite_insert_select_upsert(lite: Database) -> None:
+    await lite.insert(Authors).values(name="Ada")
+    source = lite.select(Authors.name).from_(Authors)
+    assert (
+        await lite.insert(Authors)
+        .from_select(Authors.name, source)
+        .on_conflict_do_nothing(Authors.name)
+        == 0
+    )
+
+
+async def test_sqlite_cancelled_writer(tmp_path: Path) -> None:
+    uri = f"sqlite:///{tmp_path / 'lock2.db'}"
+    async with (
+        await Database.connect(uri, schema=[Authors, Posts]) as first,
+        await Database.connect(uri, connect_timeout=1) as second,
+    ):
+        await create_all(first)
+        async with first.transaction() as tx:
+            await tx.insert(Authors).values(name="locked")
+            writer = asyncio.create_task(second.insert(Authors).values(name="cancelled").execute())
+            await asyncio.sleep(0.03)
+            writer.cancel()
+            await asyncio.sleep(0.04)
+        with pytest.raises(asyncio.CancelledError):
+            await writer
+        assert await second.select(Authors.name).from_(Authors) == [("locked",)]
+
+
+async def test_sqlite_temporal_types() -> None:
+    from datetime import UTC, date, datetime, timedelta, timezone
+
+    from mizzle.sqlite import date as date_column
+    from mizzle.sqlite import timestamp
+
+    class Events(Table, name="events"):
+        id = integer().primary_key()
+        day = date_column().not_null()
+        created = timestamp().not_null().default(sql("CURRENT_TIMESTAMP"))
+        starts = timestamp(tz=True)
+
+    async with await Database.connect("sqlite:///:memory:", schema=[Events]) as db:
+        await create_all(db)
+        start = datetime(2026, 2, 14, 12, 30, 21, 123456, timezone(timedelta(hours=6)))
+        day = date(2026, 2, 14)
+        [event] = await db.insert(Events).values(day=day, starts=start).returning()
+        assert event.starts == start.astimezone(UTC)
+        assert isinstance(event.created, datetime) and event.created.tzinfo is None
+        assert await db.select(Events.day).from_(Events).where(eq(Events.starts, start)) == [(day,)]
+        with pytest.raises(QueryError):
+            await db.insert(Events).values(day=day, starts=start.replace(tzinfo=None))
+
+
+async def test_empty_in_cannot_match_boolean_named_columns(lite: Database) -> None:
+    from mizzle import not_in
+
+    class Flags(Table, name="flags"):
+        id = integer().primary_key()
+        on = integer("false")
+        off = integer("true")
+
+    await lite.execute(sql('CREATE TABLE flags(id INTEGER PRIMARY KEY, "false" INT, "true" INT)'))
+    await lite.insert(Flags).values(on=1, off=0)
+    assert await lite.delete(Flags).where(in_(Flags.id, [])) == 0
+    assert await lite.select(Flags.id).from_(Flags).where(not_in(Flags.id, [])) == [(1,)]
+
+
+@pytest.mark.parametrize("ids", [None, [[1]], ["1"]])
+async def test_invalid_not_in_cannot_delete_rows(lite: Database, ids: object) -> None:
+    from mizzle import not_in
+
+    await lite.insert(Authors).values(name="Ada")
+    remove = lite.delete(Authors).where(not_in(Authors.id, placeholder("ids"))).prepare()
+    with pytest.raises(QueryError):
+        await remove.execute(ids=ids)
+    assert await lite.select(Authors.name).from_(Authors) == [("Ada",)]
+
+
+async def test_sqlite_prepared_writes_validate_types(lite: Database) -> None:
+    write = lite.insert(Authors).values(name="Ada", active=placeholder("flag")).prepare()
+    with pytest.raises(QueryError):
+        await write.execute(flag="false")
+    assert await write.execute(flag=False) == 1
+    assert await lite.select(Authors.active).from_(Authors) == [(False,)]
+
+
+async def test_sqlite_returning_keeps_table_qualifiers(lite: Database) -> None:
+    with pytest.raises(DatabaseError):
+        await lite.insert(Authors).values(name="Ada").returning(Posts.id)
+    assert await lite.select().from_(Authors) == []
+
+
+async def test_sqlite_boolean_check_ignores_true_column() -> None:
+    from mizzle import Constraint, check
+    from mizzle.core.errors import CheckViolation
+
+    class Flags(Table, name="flags"):
+        other = integer("true")
+        required = boolean().not_null()
+
+        @classmethod
+        def config(cls) -> list[Constraint]:
+            return [check("must_be_true", eq(cls.required, True))]
+
+    async with await Database.connect("sqlite:///:memory:", schema=[Flags]) as db:
+        await create_all(db)
+        with pytest.raises(CheckViolation):
+            await db.insert(Flags).values(other=0, required=False)
+        assert await db.insert(Flags).values(other=0, required=True) == 1
+
+
+@pytest.mark.parametrize("field", ["flag", "day", "stamp", "payload", "amount"])
+async def test_sqlite_malformed_stored_values(field: str) -> None:
+    from mizzle.sqlite import date, timestamp
+
+    class Data(Table, name="data"):
+        flag = boolean()
+        day = date()
+        stamp = timestamp()
+        payload = json[object]()
+        amount = real()
+
+    async with await Database.connect("sqlite:///:memory:", schema=[Data]) as db:
+        await create_all(db)
+        await db.execute(sql(f"INSERT INTO data({field}) VALUES('invalid-private-data')"))
+        with pytest.raises(DatabaseError) as exc:
+            await db.select().from_(Data)
+        assert "invalid-private-data" not in str(exc.value)
+
+
+async def test_sqlite_real_overflow_is_a_query_error(lite: Database) -> None:
+    with pytest.raises(QueryError):
+        await lite.insert(Posts).values(authorId=1, title="overflow", score=10**400)
+
+
+async def test_sqlite_integer_default_cannot_round_to_real() -> None:
+    class Numbers(Table, name="numbers"):
+        value = integer().default(2**63 + 1)
+
+    async with await Database.connect("sqlite:///:memory:", schema=[Numbers]) as db:
+        with pytest.raises(QueryError):
+            await create_all(db)
+
+
+async def test_sqlite_busy_timeout_persists_under_query_deadline() -> None:
+    async with await Database.connect(
+        "sqlite:///:memory:", query_timeout=0.25, connect_timeout=5
+    ) as db:
+        assert await db.execute(sql("PRAGMA busy_timeout")) == [{"timeout": 5000}]
+        await db.execute(sql("; /* configure */ PRAGMA main.busy_timeout = 137"))
+        assert await db.ping()
+        assert await db.execute(sql("PRAGMA busy_timeout")) == [{"timeout": 137}]
+
+
+async def test_sqlite_table_level_integer_key_is_generated() -> None:
+    from mizzle import Constraint, primary_key
+
+    class Data(Table, name="data"):
+        number = integer().not_null()
+        value = text()
+
+        @classmethod
+        def config(cls) -> list[Constraint]:
+            return [primary_key(cls.number, name="custom_pk")]
+
+    async with await Database.connect("sqlite:///:memory:", schema=[Data]) as db:
+        await create_all(db)
+        [row] = await db.insert(Data).values(value="generated").returning()
+        assert row.number == 1
+
+
+async def test_sqlite_without_rowid_rejects_autoincrement() -> None:
+    from mizzle.core.errors import SchemaError
+    from mizzle.sqlite import serial
+
+    class Data(Table, name="data", storage={"without_rowid": True}):
+        number = serial().primary_key()
+
+    async with await Database.connect("sqlite:///:memory:", schema=[Data]) as db:
+        with pytest.raises(SchemaError, match="WITHOUT ROWID"):
+            await create_all(db)
+
+
+async def test_sqlite_executemany_binds_numbered_parameters_by_position(lite: Database) -> None:
+    await lite.executemany(
+        sql("INSERT INTO authors(name, id) VALUES ($2 || '$1', $1) -- $3"),
+        [(10, "Ada"), (20, "Bo")],
+    )
+    assert await lite.select(Authors.id, Authors.name).from_(Authors).order_by(Authors.id) == [
+        (10, "Ada$1"),
+        (20, "Bo$1"),
+    ]
+
+
+async def test_sqlite_default_only_upserts() -> None:
+    class Items(Table, name="items"):
+        id = integer().primary_key()
+        label = text().unique().default("sample")
+
+    async with await Database.connect("sqlite:///:memory:", schema=[Items]) as db:
+        await create_all(db)
+        skip = db.insert(Items).on_conflict_do_nothing(Items.label)
+        assert await db.insert_many(Items, [{}, {}, {"label": "other"}], on_conflict=skip) == 2
+        [updated] = (
+            await db.insert(Items)
+            .values({})
+            .on_conflict_do_update(target=Items.label, set_={"label": "changed"})
+            .returning()
+        )
+        assert (updated.id, updated.label) == (1, "changed")
+
+
+async def test_sqlite_typed_predicate_results(lite: Database) -> None:
+    [(matches, missing)] = (
+        await lite.insert(Authors)
+        .values(name="Ada")
+        .returning(eq(Authors.name, "Ada"), in_(Authors.id, []))
+    )
+    assert matches is True and missing is False
+    [row] = await lite.select({"same": eq(Authors.id, 1)}).from_(Authors)
+    assert row["same"] is True
+
+
+async def test_sqlite_cast_temporal_columns(lite: Database) -> None:
+    from datetime import date, datetime
+
+    from mizzle import cast
+    from mizzle.sqlite import date as day
+    from mizzle.sqlite import timestamp
+
+    await lite.insert(Authors).values(name="2025-06-21")
+    [(d, dt)] = await lite.select(cast(Authors.name, day()), cast(Authors.name, timestamp())).from_(
+        Authors
+    )
+    assert d == date(2025, 6, 21) and dt == datetime(2025, 6, 21)
+
+
+async def test_sqlite_string_functions(lite: Database) -> None:
+    from mizzle import concat, trim
+
+    await lite.insert(Authors).values(name="  Ada  ")
+    assert await lite.select(concat(trim(Authors.name), "!", sql("NULL"))).from_(Authors) == [
+        ("Ada!",)
+    ]
+
+
+async def test_sqlite_current_time_defaults_and_selection() -> None:
+    from datetime import UTC, date, datetime
+
+    from mizzle import current_date, now
+    from mizzle.sqlite import timestamp
+
+    class Events(Table, name="events"):
+        id = integer().primary_key()
+        created = timestamp(tz=True).default(now())
+
+    async with await Database.connect("sqlite:///:memory:", schema=[Events]) as db:
+        await create_all(db)
+        [event] = await db.insert(Events).values({}).returning()
+        [(d, stamp)] = await db.select(current_date(), now()).from_(Events)
+        assert isinstance(d, date) and isinstance(stamp, datetime)
+        assert event.created and event.created.tzinfo is UTC
+        assert stamp.tzinfo is UTC and d == stamp.date()
+
+
+async def test_sqlite_aggregates_preserve_nulls_and_types(lite: Database) -> None:
+    from mizzle import bool_and, bool_or, every, string_agg
+
+    await lite.insert_many(Authors, [{"name": "Ada"}, {"name": "Bo", "active": False}])
+    q = lite.select(
+        bool_and(Authors.active),
+        bool_or(Authors.active),
+        every(Authors.active).filter(eq(Authors.id, 1)),
+        string_agg(Authors.name, ","),
+    ).from_(Authors)
+    [(all_active, any_active, first, names)] = await q
+    assert all_active is False and any_active is True and first is True
+    assert names and sorted(names.split(",")) == ["Ada", "Bo"]
+    assert await q.where(eq(Authors.id, -1)) == [(None, None, None, None)]
+
+
+async def test_sqlite_on_update_now() -> None:
+    from datetime import UTC
+
+    from mizzle.sqlite import timestamp
+
+    class Item(Table, name="item"):
+        id = integer().primary_key()
+        title = text()
+        updated = timestamp(tz=True).on_update_now()
+
+    async with await Database.connect("sqlite:///:memory:", schema=[Item]) as db:
+        await create_all(db)
+        await db.insert(Item).values(title="A")
+        [item] = await db.update(Item).set(title="B").all_rows().returning()
+        assert item.updated and item.updated.tzinfo is UTC
+
+
+async def test_sqlite_extrema_ignore_nulls(lite: Database) -> None:
+    from mizzle import greatest, least
+
+    await lite.insert(Authors).values(name="A")
+    await lite.insert_many(
+        Posts, [{"title": "a", "authorId": 1}, {"title": "b", "authorId": 1, "score": 2.5}]
+    )
+    assert await lite.select(
+        greatest(Posts.score, 1.0), least(Posts.score, 1.0), greatest(Posts.score)
+    ).from_(Posts).order_by(Posts.id) == [(1.0, 1.0, None), (2.5, 1.0, 2.5)]
+
+
+async def test_sqlite_temporary_table_cannot_redirect_model_writes(lite: Database) -> None:
+    from mizzle import alias
+
+    await lite.insert(Authors).values(name="main")
+    await lite.execute(sql("CREATE TEMP TABLE authors AS SELECT * FROM main.authors"))
+    await lite.execute(sql("UPDATE temp.authors SET name='temp'"))
+    await lite.update(Authors).set(name="changed").where(eq(Authors.id, 1))
+    assert await lite.execute(sql("SELECT name FROM temp.authors")) == [{"name": "temp"}]
+    a = alias(Authors, "a")
+    assert await lite.select(a.name).from_(a) == [("changed",)]
+    assert await lite.delete(Authors).where(eq(Authors.name, "changed")).returning(Authors.id) == [
+        (1,)
+    ]
+    assert await lite.execute(sql("SELECT name FROM main.authors")) == []
+
+
+async def test_sqlite_computed_cte_column_names(lite: Database) -> None:
+    from mizzle import cast, first_value, max_
+
+    await lite.insert(Authors).values(name="Ada")
+    q = (
+        lite.select(cast(Authors.id, text()), first_value(Authors.active).over())
+        .from_(Authors)
+        .cte("c")
+    )
+    [(name, active)] = await lite.with_(q).select(q.c("id", str), q.c("first_value", bool)).from_(q)
+    assert name == "1" and active is True
+    sub = lite.select(max_(Authors.active)).from_(Authors).subquery("s")
+    [(highest,)] = await lite.select(sub.c("max", bool)).from_(sub)
+    assert highest is True
+
+
+async def test_sqlite_json_field_text_is_text_in_queries(lite: Database) -> None:
+    from mizzle import get_field_text
+
+    await lite.insert(Authors).values(name="A")
+    await lite.insert(Posts).values(
+        authorId=1, title="T", data={"n": 12, "active": True, "label": "a", "empty": None}
+    )
+    numeric = get_field_text(Posts.data, "n")
+    rows = (
+        await lite.select(
+            numeric,
+            get_field_text(Posts.data, "active"),
+            get_field_text(Posts.data, "label"),
+            get_field_text(Posts.data, "empty"),
+        )
+        .from_(Posts)
+        .where(eq(numeric, "12"))
+    )
+    assert rows == [("12", "true", "a", None)]
+
+
+async def test_sqlite_computed_types_survive_named_subqueries(lite: Database) -> None:
+    from datetime import date
+
+    from mizzle import current_date
+
+    await lite.insert(Authors).values(name="Ada")
+    source = (
+        lite.select({"matched": eq(Authors.id, 1), "today": current_date()})
+        .from_(Authors)
+        .subquery("s")
+    )
+    [(matched, today)] = await lite.select(
+        source.c("matched", bool), source.c("today", date)
+    ).from_(source)
+    assert matched is True
+    assert isinstance(today, date)
+
+
+@pytest.mark.parametrize("command", ["COMMIT", "/* close */ END TRANSACTION", "; -- end\nCOMMIT"])
+async def test_sqlite_raw_commit_cannot_escape_rollback(lite: Database, command: str) -> None:
+    with pytest.raises(DatabaseError, match="raw SQL"):
+        async with lite.transaction() as tx:
+            await tx.insert(Authors).values(name="early")
+            await tx.execute(sql(command))
+    assert await lite.select().from_(Authors) == []
+
+
+async def test_sqlite_raw_savepoint_cannot_release_managed_savepoint(lite: Database) -> None:
+    async with lite.transaction() as tx:
+        await tx.insert(Authors).values(name="outer")
+        with pytest.raises(DatabaseError, match="raw SQL"):
+            async with tx.transaction() as sp:
+                await sp.insert(Authors).values(name="inner")
+                await sp.execute(sql("RELEASE mizzle_1"))
+    assert await lite.select(Authors.name).from_(Authors) == [("outer",)]
+
+
+async def test_sqlite_readonly_transaction_keeps_query_only(lite: Database) -> None:
+    async with lite.transaction(readonly=True) as tx:
+        assert await tx.execute(sql("PRAGMA query_only")) == [{"query_only": 1}]
+        with pytest.raises(DatabaseError):
+            await tx.execute(sql("PRAGMA main.query_only(OFF)"))
+        with pytest.raises(DatabaseError):
+            await tx.insert(Authors).values(name="unwanted")
+    assert await lite.insert(Authors).values(name="after") == 1
+
+
+async def test_sqlite_count_changes_does_not_break_write_counts(lite: Database) -> None:
+    await lite.execute(sql("PRAGMA count_changes = ON"))
+    assert await lite.insert_many(Authors, [{"name": "A"}, {"name": "B"}]) == 2
+    assert await lite.update(Authors).set(active=False).all_rows() == 2
+    assert await lite.delete(Authors).where(eq(Authors.name, "A")) == 1
+
+
+async def test_sqlite_executemany_keeps_count_changes(lite: Database) -> None:
+    await lite.execute(sql("PRAGMA count_changes=ON"))
+    assert (
+        await lite.executemany(sql("INSERT INTO authors(name) VALUES(?1)"), [("A",), ("B",)]) == 2
+    )
+    assert await lite.execute(sql("PRAGMA count_changes")) == [{"count_changes": 1}]
+    assert await lite.select(Authors.name).from_(Authors).order_by(Authors.id) == [("A",), ("B",)]
+
+
+@pytest.mark.parametrize(
+    "key", ["$", "$.name", "", "[0]", 'a."b', "a\\b", "end\\", "a.b", "0", "☕"]
+)
+async def test_sqlite_json_keys_are_literal(lite: Database, key: str) -> None:
+    from mizzle import get_field, get_field_text
+
+    await lite.insert(Authors).values(name="Ada")
+    await lite.insert(Posts).values(authorId=1, title="a", data={key: 7, "name": 12})
+    assert await lite.select(get_field(Posts.data, key), get_field_text(Posts.data, key)).from_(
+        Posts
+    ) == [(7, "7")]
+
+
+async def test_sqlite_json_large_index_cannot_wrap_to_first_item(lite: Database) -> None:
+    from mizzle import get_field, get_field_text
+
+    await lite.insert(Authors).values(name="Ada")
+    await lite.insert(Posts).values(authorId=1, title="a", data=[7, 9])
+    assert await lite.select(
+        get_field(Posts.data, 2**32),
+        get_field_text(Posts.data, -(2**32 + 1)),
+        get_field(Posts.data, -1),
+    ).from_(Posts) == [(None, None, 9)]
+
+
+async def test_sqlite_json_nested_paths_use_container_type(lite: Database) -> None:
+    from mizzle import get_path, get_path_text
+
+    await lite.insert(Authors).values(name="Ada")
+    await lite.insert_many(
+        Posts,
+        [
+            {"authorId": 1, "title": "a", "data": {"k.x": [{"v": True}]}},
+            {"authorId": 1, "title": "b", "data": {"k.x": {"0": {"v": 42}}}},
+        ],
+    )
+    path = ["k.x", "0", "v"]
+    assert await lite.select(
+        get_path(Posts.data, path),
+        get_path_text(Posts.data, path),
+        get_path_text(Posts.data, ["k.x", "-1", "v"]),
+    ).from_(Posts).order_by(Posts.id) == [(True, "true", "true"), (42, "42", None)]
+
+
+async def test_sqlite_json_nul_keys_cannot_alias_other_fields(lite: Database) -> None:
+    from mizzle import get_field, get_path
+
+    await lite.insert(Authors).values(name="A")
+    await lite.insert(Posts).values(authorId=1, title="t", data={"a": 1, "text": "x\0y"})
+    with pytest.raises(QueryError, match="NUL"):
+        await lite.select(get_field(Posts.data, "a\0b")).from_(Posts)
+    with pytest.raises(QueryError, match="NUL"):
+        await lite.select(get_path(Posts.data, ["a", "b\0c"])).from_(Posts)
+    with pytest.raises(QueryError, match="NUL"):
+        await lite.insert(Posts).values(authorId=1, title="t", data=[{"a\0b": 1, "a": 2}])
+    assert await lite.select(get_field(Posts.data, "text")).from_(Posts) == [("x\0y",)]

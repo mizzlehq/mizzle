@@ -173,6 +173,7 @@ function FilterBar({
 
 export function DataGrid({ table, readOnly }: { table: TableInfo; readOnly: boolean }) {
   const [rows, setRows] = useState<Row[]>([])
+  const [rowKeys, setRowKeys] = useState<Row[] | undefined>()
   const [total, setTotal] = useState(0)
   const [offset, setOffset] = useState(0)
   const [order, setOrder] = useState<{ column: string; dir: "asc" | "desc" } | null>(null)
@@ -203,6 +204,7 @@ export function DataGrid({ table, readOnly }: { table: TableInfo; readOnly: bool
         return
       }
       setRows(data.rows)
+      setRowKeys(data.keys)
       setTotal(data.total)
       setSelected(new Set())
       setEditing(null) // S11: the open editor's row index no longer means the same row
@@ -249,10 +251,15 @@ export function DataGrid({ table, readOnly }: { table: TableInfo; readOnly: bool
       const { row: updated } = await api.update(table, editing.key, {
         [editing.column]: text,
       })
-      setRows((current) =>
-        current.map((r) => (JSON.stringify(keyOf(table, r)) === key ? updated : r))
-      )
       setEditing(null)
+      if (rowKeys) {
+        // An edit can change a SQLite key's storage class and sort position.
+        await load()
+      } else {
+        setRows((current) =>
+          current.map((r) => (JSON.stringify(keyOf(table, r)) === key ? updated : r))
+        )
+      }
       toast.success("Row updated")
     } catch (e) {
       toast.error(e instanceof Error ? e.message : String(e))
@@ -261,7 +268,7 @@ export function DataGrid({ table, readOnly }: { table: TableInfo; readOnly: bool
 
   const deleteSelected = async () => {
     try {
-      const keys = [...selected].map((i) => keyOf(table, rows[i]))
+      const keys = [...selected].map((i) => rowKeys?.[i] ?? keyOf(table, rows[i]))
       const { deleted } = await api.remove(table, keys)
       toast.success(`Deleted ${deleted} row${deleted === 1 ? "" : "s"}`)
       setConfirmDelete(false)
@@ -415,7 +422,7 @@ export function DataGrid({ table, readOnly }: { table: TableInfo; readOnly: bool
                         !table.read_only?.includes(c.name) &&
                         setEditing({
                           row: i,
-                          key: keyOf(table, row),
+                          key: rowKeys?.[i] ?? keyOf(table, row),
                           column: c.name,
                           text: editText(value),
                           wasNull: value === null || value === undefined,

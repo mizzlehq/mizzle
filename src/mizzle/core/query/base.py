@@ -5,6 +5,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Iterator, Sequence
 from dataclasses import dataclass, field
+from datetime import UTC, date, datetime
 from typing import Protocol, cast, overload
 
 from mizzle.core.compiler import CompiledQuery
@@ -12,7 +13,22 @@ from mizzle.core.errors import QueryError
 from mizzle.core.naming import Casing
 from mizzle.core.schema.column import ColumnBase
 from mizzle.core.schema.table import Table
-from mizzle.core.sql.nodes import Node
+from mizzle.core.sql.functions import column_of
+from mizzle.core.sql.nodes import (
+    Between,
+    BinaryOp,
+    BoolOp,
+    CteColumn,
+    Exists,
+    Fragment,
+    Func,
+    InList,
+    Node,
+    Not,
+    Nullable,
+    Over,
+    Postfix,
+)
 
 
 class Row(Protocol):
@@ -108,6 +124,44 @@ class Prepared[R]:
 
 
 type Converter = Callable[[object], object]
+
+
+def _expression_converter(node: Node) -> Converter | None:
+    while isinstance(node, Nullable | Over | CteColumn):
+        if isinstance(node, CteColumn):
+            source = node.cte.source_expression(node.name)
+            if source is None:
+                return None
+            node = source
+        else:
+            node = node.expr if isinstance(node, Nullable) else node.func
+    if (column := column_of(node)) is not None:
+        return column.decoder
+    # Some drivers return integers and ISO strings for typed expressions.
+    if isinstance(node, BinaryOp | Between | BoolOp | Exists | InList | Not | Postfix):
+        return bool
+    if isinstance(node, Func) and not node.opaque:
+        if node.name in ("bool_and", "every", "bool_or"):
+            return bool
+        if node.name == "now":
+            return lambda v: (
+                datetime.fromisoformat(v).replace(tzinfo=UTC) if isinstance(v, str) else v
+            )
+    if isinstance(node, Fragment) and node.parts == ("CURRENT_DATE",):
+        return lambda v: date.fromisoformat(v) if isinstance(v, str) else v
+    return None
+
+
+def value_decoder(index: int, node: Node) -> Callable[[Row], object]:
+    convert = _expression_converter(node)
+    if convert is None:
+        return lambda row: row[index]
+
+    def decode(row: Row) -> object:
+        value = row[index]
+        return None if value is None else convert(value)
+
+    return decode
 
 
 def column_decoder(column: ColumnBase) -> Converter | None:

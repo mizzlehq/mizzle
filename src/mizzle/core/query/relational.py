@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import datetime
 import ipaddress
+import json
 import struct
 import uuid
 from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
@@ -265,6 +266,9 @@ def plan_decoder(plan: LoadPlan, *, nested: bool = False) -> RowDecoder:
         values = obj.__dict__
         for index, (name, many, child, what) in enumerate(children, width):
             value = cast(Json, row[index])  # built with json_agg / json_build_array
+            # SQLite returns JSON aggregates as text. PostgreSQL decodes them in the driver.
+            if isinstance(value, str):
+                value = cast(Json, json.loads(value))
             if many:
                 items = [] if value is None else _json_list(value, what)
                 values[name] = [child(_json_list(item, what)) for item in items]

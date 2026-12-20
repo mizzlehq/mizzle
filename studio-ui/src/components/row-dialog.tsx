@@ -24,7 +24,7 @@ export function RowDialog({ table, open, onOpenChange, onCreated }: Props) {
   // A Map: a plain object read values["__proto__"] as its prototype (F44).
   const [values, setValues] = useState(new Map<string, string>())
   const [saving, setSaving] = useState(false)
-  const columns = Object.values(table.columns)
+  const columns = Object.values(table.columns).filter((column) => !column.generated)
 
   const submit = async (event: React.FormEvent) => {
     event.preventDefault()
@@ -59,6 +59,7 @@ export function RowDialog({ table, open, onOpenChange, onCreated }: Props) {
                   <span className="text-muted-foreground font-mono text-xs">{column.type}</span>
                   {column.not_null &&
                     column.default === null &&
+                    !column.auto_id &&
                     !column.type.endsWith("serial") && (
                       <span className="text-destructive text-xs">required</span>
                     )}
@@ -66,7 +67,13 @@ export function RowDialog({ table, open, onOpenChange, onCreated }: Props) {
                 <Input
                   value={values.get(column.name) ?? ""}
                   onChange={(e) => setValues(new Map(values).set(column.name, e.target.value))}
-                  placeholder={column.default ? `default: ${column.default}` : ""}
+                  placeholder={
+                    column.auto_id
+                      ? "Assigned automatically"
+                      : column.default
+                        ? `default: ${column.default}`
+                        : ""
+                  }
                   className="font-mono text-xs"
                 />
               </label>
