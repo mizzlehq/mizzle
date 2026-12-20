@@ -3,7 +3,7 @@
 from pathlib import Path
 
 from pygments.lexers import get_lexer_by_name, get_lexer_for_filename
-from pygments.token import Error, Keyword, Name, _TokenType
+from pygments.token import Comment, Error, Keyword, Name, Punctuation, String, _TokenType
 
 from mizzle.kit.lexer import MizzleLexer
 
@@ -40,3 +40,13 @@ def test_no_errors_in_the_examples_and_docs() -> None:
     assert len(texts) > 5
     for text in texts:
         assert [v for k, v in MizzleLexer().get_tokens(text) if k is Error] == []
+
+
+def test_dollar_quotes_and_block_comments_inside_parens() -> None:
+    # G12: $ was an error; G05: -- inside a $$ string or /* */ comment is not a comment.
+    text = "table t {\n  a text @default($$x -- ) $$)\n  @@check(/* ( /* -- */ ) */ é > 0)\n}\n"
+    got = kinds(text)
+    assert [v for k, v in got if k is Error] == []
+    assert (String, "$$x -- ) $$") in got
+    assert (Comment.Multiline, "*/") in got and (Name.Decorator, "@@check") in got
+    assert got[-1] == (Punctuation, "}")

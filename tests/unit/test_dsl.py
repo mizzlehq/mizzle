@@ -17,6 +17,7 @@ from tests.integration.test_fuzz_migrations import Spec, sanitize, schemas, snap
 
 EXAMPLE = Path(__file__).parents[2] / "examples" / "schema-language"
 dialect = PostgresDialect()
+LONG = "a" * 64  # a name the database would shorten
 
 
 def tables_of(module_path: Path) -> list[type[Table]]:
@@ -755,6 +756,18 @@ def test_format_counts_braces_after_sql_lines(source: str) -> None:
         ("table t {\n  id int\n  @@index(id) @with(fillfactor: 70\n    x: 1)\n}", 4),
         ("table t {\n\n  id int @identity(always by_default)\n}", 3),
         ("table t {\n\n  id int @unique(deferrable initially_deferred)\n}", 3),
+        # G07: the line of the "(" and the lines strip() took off the front count too.
+        ("table t {\n  a int\n  @@index(a) @with(\n    fillfactor: 70\n    x: 1\n  )\n}", 5),
+        (
+            "table t {\n  a int\n  b int\n  @@index(\n    a,\n    b\n"
+            "  ) @with(fillfactor: 70, x y)\n}",
+            7,
+        ),
+        (
+            "role r1\nrole r2\ntable t {\n  a int\n  @@policy(p) @using(\n    a > 0\n"
+            "  ) @to(r1, r2 r3)\n}",
+            7,
+        ),
     ],
 )
 def test_errors_in_option_lists_report_the_file_line(source: str, line: int) -> None:
@@ -794,6 +807,16 @@ def test_lists_inside_parens_span_lines() -> None:
             "table t {\n  a int\n  @@index(a) @ops(default, text_pattern_ops)\n}",
             "x.mizzle:3: index 't_a_idx'",
         ),
+        # G08: the table in its schema, and the object a name or role message is about.
+        (
+            "table t {\n  a int\n}\n\ntable shop.t {\n  a int\n  @@check(a > 0)\n"
+            '  @@check(a < 9) @name("t_check")\n}',
+            "x.mizzle:5: shop.t: two checks",
+        ),
+        (f"table name {{\n  id int\n}}\n\ntable t {{\n  {LONG} int\n}}", "x.mizzle:6: name 'a"),
+        (f'table t {{\n  id int\n\n  @@index(id) @name("{LONG}")\n}}', "x.mizzle:4: name 'a"),
+        (f"\n\ntable {LONG} {{\n  id int\n}}", "x.mizzle:3: name 'a"),
+        ("table role {\n  id int\n}\nrole a @login\nrole a\n", "x.mizzle:5: role 'a'"),
     ],
 )
 def test_builder_errors_report_the_file_line(source: str, message: str) -> None:
@@ -810,3 +833,89 @@ def test_end_of_file_and_byte_order_mark() -> None:
     text = "\ufefftable t {\n  id int\n}\n"
     assert to_snapshot(text)["tables"] == to_snapshot(text[1:])["tables"]
     assert format_mizzle(text) == text[1:]
+
+
+@pytest.mark.parametrize(
+    ("source", "where", "sql"),
+    [
+        ("table t {\n  a text @default($$x -- y$$)\n}", "default", "$$x -- y$$"),
+        ("table t {\n  a text\n  @@check(a <> $$x -- y$$\n  )\n}", "check", "a <> $$x -- y$$"),
+        ("table t {\n  a int\n  @@check(/* a -- b */ a > 0)\n}", "check", "/* a -- b */ a > 0"),
+        (
+            "table t {\n  a int\n  @@check(/* a /* ) */ -- */ a > 0)\n}",
+            "check",
+            "/* a /* ) */ -- */ a > 0",
+        ),
+        ("table t {\n  a text @default(E'it\\'s -- x')\n}", "default", "E'it\\'s -- x'"),
+        (
+            "table t {\n  a text\n  @@check(a <> $q$x\n    -- ) {\n  $q$)\n  b int\n}",
+            "check",
+            "a <> $q$x\n    -- ) {\n  $q$",
+        ),
+        (
+            "table t {\n  a text\n  @@check(a > '' /* (\n  -- } */)\n  b int\n}",
+            "check",
+            "a > '' /* (\n  -- } */",
+        ),
+    ],
+)
+def test_dollar_quotes_block_comments_and_e_strings_inside_parens(
+    source: str, where: str, sql: str
+) -> None:
+    # G05: -- inside them started a comment.
+    snap = to_snapshot(source)
+    t = snap["tables"]["public.t"]
+    found = (
+        t["columns"]["a"]["default"] if where == "default" else t["checks"]["t_check"]["expression"]
+    )
+    assert found == sql
+    formatted = format_mizzle(source)
+    assert format_mizzle(formatted) == formatted
+    assert {**to_snapshot(formatted), "id": ""} == {**snap, "id": ""}
+
+
+@pytest.mark.parametrize("sql", ["$q$x\n    -- ) {\n  $q$", "/* (\n  -- } */ true"])
+def test_format_reads_past_sql_that_spans_lines(sql: str) -> None:
+    # G05: a ( or -- inside a $$ string or /* */ comment kept the ( ) open or closed.
+    source = f"table t {{\n  a text\n  @@check({sql})\n  b    int\n}}\n"
+    assert format_mizzle(source) == source.replace("b    int", "b int")
+
+
+def test_a_value_may_follow_its_key_on_the_next_line() -> None:
+    # G06
+    t = to_snapshot("table t @storage(fillfactor:\n  70) {\n  a int @identity(start:\n    5)\n}")[
+        "tables"
+    ]["public.t"]
+    assert t.get("options") == {"fillfactor": "70"}
+    identity = t["columns"]["a"].get("identity")
+    assert identity is not None and identity["start"] == 5
+
+
+@pytest.mark.parametrize(
+    ("source", "message"),
+    [
+        ("table", "x.mizzle:1: expected a table name, found end of file"),
+        ("table\nt {}", "x.mizzle:1: expected a table name, found end of line"),
+        ("table t {\n  a varchar(", "x.mizzle:2: expected a whole number, found end of file"),
+    ],
+)
+def test_a_missing_name_or_number_says_what_came_instead(source: str, message: str) -> None:
+    # G09: these said found ''.
+    with pytest.raises(SchemaError) as exc:
+        to_python(source, "x.mizzle")
+    assert str(exc.value) == message
+
+
+def test_a_default_of_two_quoted_names_is_sql() -> None:
+    # G10: "a" || "b" was read as the text a" || "b.
+    cols = to_snapshot('table t {\n  a text @default("a" || "b")\n  b text @default("x")\n}')[
+        "tables"
+    ]["public.t"]["columns"]
+    assert cols["a"]["default"] == '"a" || "b"'
+    assert cols["b"]["default"] == "'x'"
+
+
+def test_non_ascii_names_inside_parens() -> None:
+    # G11: PostgreSQL takes them unquoted.
+    t = to_snapshot("table t {\n  `prix_é` int\n  @@check(prix_é > 0)\n}")["tables"]["public.t"]
+    assert t["checks"]["t_check"]["expression"] == "prix_é > 0"

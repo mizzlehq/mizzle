@@ -35,7 +35,9 @@ after each change to the `.mizzle` file, then `mizzle generate`.
 
 `//` starts a comment that runs to the end of the line. Text inside `( )` is SQL (or a
 list such as `@@id(a, b)`, which may span lines): there `--` starts a SQL comment, which
-is left out of the SQL, and `//` is not a comment.
+is left out of the SQL, and `//` is not a comment. A `--` inside a string (`'...'`,
+`E'...'`, `$$...$$`) or a `/* */` comment is not a comment; `/* */` comments stay in the
+SQL.
 
 ## Columns
 
@@ -48,7 +50,8 @@ One column per line: a name, a type, then attributes.
 - **Arrays:** `text[]`.
 - **Other types** (`citext`, a domain): written as given. A type with spaces or quotes
   goes in backticks: `` `interval day to second` ``.
-- **Names** that are not plain words go in backticks: `` `Odd Name` ``.
+- **Names** that are not plain words (ASCII letters, digits and `_`) go in backticks:
+  `` `Odd Name` ``, `` `prix_é` ``. SQL inside `( )` may use any letters: `@@check(prix_é > 0)`.
 
 | Attribute | Meaning |
 |---|---|
