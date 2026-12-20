@@ -4,6 +4,31 @@ from __future__ import annotations
 
 from mizzle.core.errors import SchemaError
 from mizzle.core.schema.column import Column
+from mizzle.core.snapshot import TableSnap
+
+# SQLite folds only ASCII letters when resolving identifiers.
+_CASE = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
+
+
+def identifier_key(name: str) -> str:
+    return name.translate(_CASE)
+
+
+def rowid_column(table: TableSnap) -> str | None:
+    """The declared column that aliases SQLite's rowid, if any."""
+    pk = table["primary_key"]
+    if (
+        not pk
+        or len(pk["columns"]) != 1
+        or "without_rowid" in table.get("options", {})
+        or table.get("sqlite_unsupported") == "PRIMARY KEY DESC"
+    ):
+        return None
+    key = pk["columns"][0]
+    if table["columns"][key]["type"] in ("INTEGER", "INTEGER AUTOINCREMENT"):
+        return key
+    return None
+
 
 STORAGE = {
     "bigint": "INTEGER",

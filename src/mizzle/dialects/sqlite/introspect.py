@@ -16,6 +16,7 @@ from mizzle.core.snapshot import (
     empty_snapshot,
 )
 from mizzle.dialects.base import Connection
+from mizzle.dialects.sqlite.types import identifier_key, rowid_column
 
 _TOKEN = re.compile(
     r"""--[^\n]*|/\*.*?\*/|'(?:''|[^'])*'|"(?:""|[^"])*"|`(?:``|[^`])*`|\[[^\]]*\]|[\w$]+|[^\s]""",
@@ -23,7 +24,7 @@ _TOKEN = re.compile(
 )
 
 
-def tokens(sql: str) -> Iterator[str]:
+def _spans(sql: str) -> Iterator[tuple[str, int]]:
     """Treat a parenthesized group as one token, including nested expressions."""
     depth = start = 0
     for match in _TOKEN.finditer(sql):
@@ -35,9 +36,14 @@ def tokens(sql: str) -> Iterator[str]:
         elif word == ")":
             depth -= 1
             if not depth:
-                yield sql[start : match.end()]
+                yield sql[start : match.end()], match.end()
         elif not depth and not word.startswith(("--", "/*")):
-            yield word
+            yield word, match.end()
+
+
+def tokens(sql: str) -> Iterator[str]:
+    for token, _ in _spans(sql):
+        yield token
 
 
 def unquote(name: str) -> str:
@@ -63,10 +69,13 @@ def _constraints(table: TableSnap, sql: str) -> None:
     # PRAGMA foreign_key_list lists keys in reverse declaration order.
     refs = iter(reversed(list(table["foreign_keys"].values())))
     table["foreign_keys"] = {}
+    columns = {identifier_key(n): n for n in table["columns"]}
     for part in _parts(sql):
         upper = [t.upper() for t in part]
         field = unquote(part[0])
         column = table["columns"].get(field)
+        if any(upper[i : i + 2] == ["ON", "CONFLICT"] for i in range(len(part))):
+            table["sqlite_unsupported"] = "ON CONFLICT"
         name = ""
         for i, token in enumerate(upper):
             if i and upper[i - 1] == "CONSTRAINT":
@@ -75,18 +84,33 @@ def _constraints(table: TableSnap, sql: str) -> None:
             if token == "PRIMARY" and (pk := table["primary_key"]):
                 if name:
                     pk["name"] = name
+                if upper[i + 1 : i + 3] == ["KEY", "DESC"]:
+                    table["sqlite_unsupported"] = "PRIMARY KEY DESC"
+                if i + 2 < len(part) and part[i + 2].startswith("("):
+                    modifiers = {t.upper() for t in tokens(part[i + 2][1:-1])}
+                    if modifiers & {"COLLATE", "DESC"}:
+                        table["sqlite_unsupported"] = (
+                            "a primary key with sort or collation modifiers"
+                        )
             elif token == "AUTOINCREMENT" and column:
                 column["type"] = "INTEGER AUTOINCREMENT"
             elif token == "CHECK":
                 key = name or f"{table['name']}_check{len(table['checks'])}"
+                if key in table["checks"]:
+                    table["sqlite_unsupported"] = "duplicate CHECK constraint names"
                 table["checks"][key] = {"name": key, "expression": part[i + 1][1:-1].strip()}
             elif token == "UNIQUE":
-                cols = (
-                    [field]
-                    if column is not None
-                    else [unquote(t) for t in tokens(part[i + 1][1:-1]) if t != ","]
-                )
+                cols = [field]
+                if column is None:
+                    keys = list(_parts(part[i + 1]))
+                    if any(len(k) > 1 for k in keys):
+                        table["sqlite_unsupported"] = (
+                            "a UNIQUE key with sort or collation modifiers"
+                        )
+                    cols = [columns[identifier_key(unquote(k[0]))] for k in keys]
                 key = name or f"{table['name']}_{'_'.join(cols)}_key"
+                if key in table["uniques"]:
+                    table["sqlite_unsupported"] = "duplicate UNIQUE constraint names"
                 table["uniques"][key] = {"name": key, "columns": cols}
             elif token == "REFERENCES":
                 fk = next(refs, None)
@@ -97,6 +121,8 @@ def _constraints(table: TableSnap, sql: str) -> None:
                     fk["deferrable"] = True
                     if "DEFERRED" in upper:
                         fk["initially_deferred"] = True
+                if fk["name"] in table["foreign_keys"]:
+                    table["sqlite_unsupported"] = "duplicate foreign key names"
                 table["foreign_keys"][fk["name"]] = fk
             elif token == "AS" and column and "generated" in column:
                 column["generated"]["expression"] = part[i + 1][1:-1].strip()
@@ -127,7 +153,7 @@ async def _table(conn: Connection, name: str, sql: str) -> TableSnap:
     if "WITHOUT" in options and "ROWID" in options:
         table.setdefault("options", {})["without_rowid"] = "true"
     primary: dict[int, str] = {}
-    for row in await conn.fetch_dicts("SELECT * FROM pragma_table_xinfo(?)", [name]):
+    for row in await conn.fetch_dicts("SELECT * FROM pragma_table_xinfo(?, 'main')", [name]):
         key = str(row["name"])
         typ = str(row["type"]).upper() or "BLOB"
         if row["pk"]:
@@ -144,12 +170,11 @@ async def _table(conn: Connection, name: str, sql: str) -> TableSnap:
     if primary:
         keys = [primary[i] for i in sorted(primary)]
         table["primary_key"] = {"name": f"{name}_pkey", "columns": keys}
-        if len(keys) == 1 and table["columns"][keys[0]]["type"] == "INTEGER":
-            table["columns"][keys[0]]["not_null"] = True
 
+    columns = {identifier_key(n): n for n in table["columns"]}
     foreign: dict[int, ForeignKeySnap] = {}
     for row in await conn.fetch_dicts(
-        "SELECT * FROM pragma_foreign_key_list(?) ORDER BY id, seq", [name]
+        "SELECT * FROM pragma_foreign_key_list(?, 'main') ORDER BY id, seq", [name]
     ):
         ident = cast(int, row["id"])
         target = str(row["table"])
@@ -165,10 +190,10 @@ async def _table(conn: Connection, name: str, sql: str) -> TableSnap:
                 on_update=None if update == "no action" else update,
             )
         fk = foreign[ident]
-        fk["columns"].append(str(row["from"]))
+        fk["columns"].append(columns[identifier_key(str(row["from"]))])
         if row["to"] is None:
             pk = await conn.fetch(
-                "SELECT name FROM pragma_table_info(?) WHERE pk=?",
+                "SELECT name FROM pragma_table_info(?, 'main') WHERE pk=?",
                 [target, cast(int, row["seq"]) + 1],
             )
             if not pk:
@@ -179,20 +204,24 @@ async def _table(conn: Connection, name: str, sql: str) -> TableSnap:
         fk["name"] = f"{name}_{'_'.join(fk['columns'])}_fkey"
         table["foreign_keys"][str(ident)] = fk
     _constraints(table, sql)
+    if (alias := rowid_column(table)) is not None:
+        table["columns"][alias]["not_null"] = True
     for idx, unique, definition in await conn.fetch(
-        'SELECT i.name,i."unique",s.sql FROM pragma_index_list(?) i '
-        "JOIN sqlite_schema s ON s.name=i.name WHERE i.origin='c'",
+        """SELECT i.name,i."unique",s.sql FROM pragma_index_list(?, 'main') i """
+        "JOIN main.sqlite_schema s ON s.name=i.name AND s.type='index' WHERE i.origin='c'",
         [name],
     ):
-        parts = list(tokens(str(definition)))
-        group = next(t for t in parts if t.startswith("("))
-        where = str(definition).split(group, 1)[1].strip()
-        cols = await conn.fetch("SELECT name FROM pragma_index_info(?) ORDER BY seqno", [idx])
+        parts = _spans(str(definition))
+        group = next(t for t, _ in parts if t.startswith("("))
+        where = next((end for token, end in parts if token.upper() == "WHERE"), None)
+        cols = await conn.fetch(
+            "SELECT name FROM pragma_index_info(?, 'main') ORDER BY seqno", [idx]
+        )
         index = IndexSnap(
             name=str(idx),
             unique=bool(unique),
             columns=[],
-            where=where[5:].strip() if where else None,
+            where=str(definition)[where:].strip() if where else None,
         )
         if len(list(tokens(group[1:-1]))) == 2 * len(cols) - 1 and all(
             c[0] is not None for c in cols
@@ -209,7 +238,7 @@ async def introspect(conn: Connection, schemas: Sequence[str]) -> Snapshot:
         raise SchemaError("SQLite supports only the main schema")
     result = empty_snapshot("sqlite")
     rows = await conn.fetch(
-        "SELECT name,sql FROM sqlite_schema WHERE type='table' AND name NOT GLOB 'sqlite_*' "
+        "SELECT name,sql FROM main.sqlite_schema WHERE type='table' AND name NOT GLOB 'sqlite_*' "
         "AND name <> '__mizzle_migrations' ORDER BY name",
         [],
     )
@@ -217,4 +246,17 @@ async def introspect(conn: Connection, schemas: Sequence[str]) -> Snapshot:
         if str(sql).upper().startswith("CREATE VIRTUAL TABLE"):
             raise SchemaError(f"SQLite virtual table {name} needs a custom migration")
         result["tables"][f"main.{name}"] = await _table(conn, str(name), str(sql))
+    tables = {identifier_key(t["name"]): t for t in result["tables"].values()}
+    for table in tables.values():
+        for fk in table["foreign_keys"].values():
+            target = tables.get(identifier_key(fk["ref_table"]))
+            if target is None:
+                table["sqlite_unsupported"] = "a reference to a missing table"
+                continue
+            fk["ref_table"] = target["name"]
+            columns = {identifier_key(n): n for n in target["columns"]}
+            if any(identifier_key(c) not in columns for c in fk["ref_columns"]):
+                table["sqlite_unsupported"] = "a reference to a missing column"
+                continue
+            fk["ref_columns"] = [columns[identifier_key(c)] for c in fk["ref_columns"]]
     return result

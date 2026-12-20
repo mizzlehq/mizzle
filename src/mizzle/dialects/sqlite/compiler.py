@@ -13,7 +13,7 @@ from mizzle.core.query.returning import Returning
 from mizzle.core.schema.column import MISSING, ColumnBase
 from mizzle.core.sql.alias import real_table
 from mizzle.core.sql.functions import column_of
-from mizzle.core.sql.nodes import AnyAll, BinaryOp, Placeholder
+from mizzle.core.sql.nodes import AnyAll, BinaryOp, InList, Placeholder
 
 if TYPE_CHECKING:
     from mizzle.core.query.insert import OnConflict
@@ -40,9 +40,27 @@ class SQLiteCompiler(Compiler):
 
     @override
     def literal(self, value: object) -> str:
+        if isinstance(value, int) and not -(2**63) <= value < 2**63:
+            raise QueryError("SQLite integer literals must fit in signed 64 bits")
+        if self.inline_literals and isinstance(value, bool):
+            return str(int(value))  # TRUE/FALSE may refer to a column in a CHECK.
         if isinstance(value, bytes):
             return f"X'{value.hex()}'"
         return super().literal(value)
+
+    @override
+    def value(self, column: ColumnBase, value: object) -> str:
+        # SQLite affinity alone permits text in numeric and boolean columns.
+        if isinstance(value, Placeholder):
+            value = replace(value, column=column, validate_write=True)
+        return super().value(column, value)
+
+    @override
+    def visit_InList(self, node: InList) -> str:
+        if isinstance(node.values, tuple) and not node.values:
+            # SQLite resolves TRUE and FALSE as column names when present.
+            return "1" if node.negate else "0"
+        return super().visit_InList(node)
 
     @override
     def visit_BinaryOp(self, node: BinaryOp) -> str:
@@ -59,7 +77,8 @@ class SQLiteCompiler(Compiler):
                     if not isinstance(items, list | tuple):
                         raise QueryError("expected a list or tuple for in_()")
                     entries = cast(Sequence[object], items)
-                    array.validate(entries)
+                    for entry in entries:
+                        column.validate(entry)
                     return encode_json([column.encode(v) for v in entries])
 
                 array.encoder = encode
@@ -85,12 +104,12 @@ class SQLiteCompiler(Compiler):
 
     @override
     def returning_clause(self, node: Returning[object], /) -> str:
-        # SQLite's RETURNING cannot use a target alias as a qualifier.
-        previous, self.qualify_columns = self.qualify_columns, False
+        # SQLite requires the real target name here, even for an aliased write.
+        self._scopes.append({node.table: real_table(node.table).__table__.name})
         try:
             return super().returning_clause(node)
         finally:
-            self.qualify_columns = previous
+            self._scopes.pop()
 
     @override
     def on_conflict_clause(self, table: type[Table], conflict: OnConflict, /) -> str:
@@ -160,7 +179,10 @@ class SQLiteCompiler(Compiler):
                     ref = f"CASE WHEN {ref} IS NOT NULL THEN hex({ref}) END"
                 elif column.sql_type == "real":
                     # SQLite JSON normally rounds REAL values to 15 significant digits.
-                    ref = f"CASE WHEN {ref} IS NOT NULL THEN printf('%!.17g', {ref}) END"
+                    ref = (
+                        f"CASE WHEN typeof({ref}) = 'real' THEN printf('%!.17g', {ref}) "
+                        f"ELSE {ref} END"
+                    )
                 values.append(ref)
             values.extend(
                 f"json({self._child(lk, child, alias)})" for _, lk, child in plan.children

@@ -536,7 +536,9 @@ def cmd_reset(config: Config, args: Args) -> int:
                 record = dialect.record_migration(
                     config.migrations_schema, migration.name, migration.hash()
                 )
-                await apply_statements(conn, migration.statements(), record)
+                await apply_statements(
+                    conn, migration.statements(), record, custom=migration.custom
+                )
 
             try:
                 async with conn.transaction():  # all drops, or none
@@ -721,6 +723,11 @@ def cmd_pull(config: Config, args: Args) -> int:
             return live, previous
 
     snapshot, previous = asyncio.run(_with_driver(config, run))
+    if config.dialect_name == "sqlite":
+        from mizzle.dialects.sqlite.ddl import require_reproducible
+
+        for table in snapshot["tables"].values():
+            require_reproducible(table)
     # The file's text first: a .mizzle file that cannot be written must not leave a recorded
     # migration behind (the next pull --update would then see nothing to do).
     if out.suffix == ".mizzle":

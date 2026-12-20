@@ -233,8 +233,18 @@ def build_steps(
             if current is None:
                 raise SchemaError(f"table {schema}.{table} does not exist")
             changes = _change_column(operation, data, schema, table, current, dialect, enums)
-            if dialect.name == "sqlite" and (operation == "alter_column" or len(changes) > 1):
-                return _sqlite_rebuild(current, changes)
+            if dialect.name == "sqlite":
+                from mizzle.dialects.sqlite.migrations import can_append
+
+                if (
+                    operation == "alter_column"
+                    or len(changes) > 1
+                    or any(
+                        isinstance(step, AddColumn) and not can_append(step.column)
+                        for step in changes
+                    )
+                ):
+                    return _sqlite_rebuild(current, changes)
             return changes
 
 

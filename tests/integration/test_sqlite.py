@@ -383,3 +383,133 @@ async def test_sqlite_temporal_types() -> None:
         assert await db.select(Events.day).from_(Events).where(eq(Events.starts, start)) == [(day,)]
         with pytest.raises(QueryError):
             await db.insert(Events).values(day=day, starts=start.replace(tzinfo=None))
+
+
+async def test_empty_in_cannot_match_boolean_named_columns(lite: Database) -> None:
+    from mizzle import not_in
+
+    class Flags(Table, name="flags"):
+        id = integer().primary_key()
+        on = integer("false")
+        off = integer("true")
+
+    await lite.execute(sql('CREATE TABLE flags(id INTEGER PRIMARY KEY, "false" INT, "true" INT)'))
+    await lite.insert(Flags).values(on=1, off=0)
+    assert await lite.delete(Flags).where(in_(Flags.id, [])) == 0
+    assert await lite.select(Flags.id).from_(Flags).where(not_in(Flags.id, [])) == [(1,)]
+
+
+@pytest.mark.parametrize("ids", [None, [[1]], ["1"]])
+async def test_invalid_not_in_cannot_delete_rows(lite: Database, ids: object) -> None:
+    from mizzle import not_in
+
+    await lite.insert(Authors).values(name="Ada")
+    remove = lite.delete(Authors).where(not_in(Authors.id, placeholder("ids"))).prepare()
+    with pytest.raises(QueryError):
+        await remove.execute(ids=ids)
+    assert await lite.select(Authors.name).from_(Authors) == [("Ada",)]
+
+
+async def test_sqlite_prepared_writes_validate_types(lite: Database) -> None:
+    write = lite.insert(Authors).values(name="Ada", active=placeholder("flag")).prepare()
+    with pytest.raises(QueryError):
+        await write.execute(flag="false")
+    assert await write.execute(flag=False) == 1
+    assert await lite.select(Authors.active).from_(Authors) == [(False,)]
+
+
+async def test_sqlite_returning_keeps_table_qualifiers(lite: Database) -> None:
+    with pytest.raises(DatabaseError):
+        await lite.insert(Authors).values(name="Ada").returning(Posts.id)
+    assert await lite.select().from_(Authors) == []
+
+
+async def test_sqlite_boolean_check_ignores_true_column() -> None:
+    from mizzle import Constraint, check
+    from mizzle.core.errors import CheckViolation
+
+    class Flags(Table, name="flags"):
+        other = integer("true")
+        required = boolean().not_null()
+
+        @classmethod
+        def config(cls) -> list[Constraint]:
+            return [check("must_be_true", eq(cls.required, True))]
+
+    async with await Database.connect("sqlite:///:memory:", schema=[Flags]) as db:
+        await create_all(db)
+        with pytest.raises(CheckViolation):
+            await db.insert(Flags).values(other=0, required=False)
+        assert await db.insert(Flags).values(other=0, required=True) == 1
+
+
+@pytest.mark.parametrize("field", ["flag", "day", "stamp", "payload", "amount"])
+async def test_sqlite_malformed_stored_values(field: str) -> None:
+    from mizzle.sqlite import date, timestamp
+
+    class Data(Table, name="data"):
+        flag = boolean()
+        day = date()
+        stamp = timestamp()
+        payload = json[object]()
+        amount = real()
+
+    async with await Database.connect("sqlite:///:memory:", schema=[Data]) as db:
+        await create_all(db)
+        await db.execute(sql(f"INSERT INTO data({field}) VALUES('invalid-private-data')"))
+        with pytest.raises(DatabaseError) as exc:
+            await db.select().from_(Data)
+        assert "invalid-private-data" not in str(exc.value)
+
+
+async def test_sqlite_real_overflow_is_a_query_error(lite: Database) -> None:
+    with pytest.raises(QueryError):
+        await lite.insert(Posts).values(authorId=1, title="overflow", score=10**400)
+
+
+async def test_sqlite_integer_default_cannot_round_to_real() -> None:
+    class Numbers(Table, name="numbers"):
+        value = integer().default(2**63 + 1)
+
+    async with await Database.connect("sqlite:///:memory:", schema=[Numbers]) as db:
+        with pytest.raises(QueryError):
+            await create_all(db)
+
+
+async def test_sqlite_busy_timeout_persists_under_query_deadline() -> None:
+    async with await Database.connect(
+        "sqlite:///:memory:", query_timeout=0.25, connect_timeout=5
+    ) as db:
+        assert await db.execute(sql("PRAGMA busy_timeout")) == [{"timeout": 5000}]
+        await db.execute(sql("/* configure */ PRAGMA main.busy_timeout = 137"))
+        assert await db.ping()
+        assert await db.execute(sql("PRAGMA busy_timeout")) == [{"timeout": 137}]
+
+
+async def test_sqlite_table_level_integer_key_is_generated() -> None:
+    from mizzle import Constraint, primary_key
+
+    class Data(Table, name="data"):
+        number = integer().not_null()
+        value = text()
+
+        @classmethod
+        def config(cls) -> list[Constraint]:
+            return [primary_key(cls.number, name="custom_pk")]
+
+    async with await Database.connect("sqlite:///:memory:", schema=[Data]) as db:
+        await create_all(db)
+        [row] = await db.insert(Data).values(value="generated").returning()
+        assert row.number == 1
+
+
+async def test_sqlite_without_rowid_rejects_autoincrement() -> None:
+    from mizzle.core.errors import SchemaError
+    from mizzle.sqlite import serial
+
+    class Data(Table, name="data", storage={"without_rowid": True}):
+        number = serial().primary_key()
+
+    async with await Database.connect("sqlite:///:memory:", schema=[Data]) as db:
+        with pytest.raises(SchemaError, match="WITHOUT ROWID"):
+            await create_all(db)

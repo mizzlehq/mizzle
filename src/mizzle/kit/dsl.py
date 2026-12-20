@@ -1350,7 +1350,10 @@ class _Writer:
         pk = t["primary_key"]
         single_pk = (
             pk["columns"][0]
-            if pk and len(pk["columns"]) == 1 and pk["name"] == f"{name}_pkey"
+            if pk
+            and len(pk["columns"]) == 1
+            and pk["name"] == f"{name}_pkey"
+            and t["columns"][pk["columns"][0]]["not_null"]
             else None
         )
         uniques = {

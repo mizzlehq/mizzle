@@ -5,7 +5,7 @@ from __future__ import annotations
 from mizzle.core.errors import SchemaError
 from mizzle.core.snapshot import ColumnSnap, IndexSnap, Snapshot, TableSnap
 from mizzle.dialects.sqlite.compiler import SQLiteCompiler
-from mizzle.dialects.sqlite.types import builder_name
+from mizzle.dialects.sqlite.types import builder_name, identifier_key
 
 quote = SQLiteCompiler().quote
 
@@ -37,7 +37,13 @@ def column_sql(c: ColumnSnap, primary: str | None = None) -> str:
     return text
 
 
+def require_reproducible(table: TableSnap) -> None:
+    if reason := table.get("sqlite_unsupported"):
+        raise SchemaError(f"SQLite table {table['name']} uses {reason}, use a custom migration")
+
+
 def create_table(table: TableSnap, *, strict: bool = False) -> str:
+    require_reproducible(table)
     if any(key in table for key in ("comment", "rls", "policies", "unlogged")):
         raise SchemaError(f"unsupported SQLite table options on {table['name']}")
     flags = table.get("options", {})
@@ -45,6 +51,10 @@ def create_table(table: TableSnap, *, strict: bool = False) -> str:
         raise SchemaError("SQLite storage supports strict=True and without_rowid=True")
     if "without_rowid" in flags and not table["primary_key"]:
         raise SchemaError("SQLite WITHOUT ROWID requires a primary key")
+    if "without_rowid" in flags and any(
+        c["type"] == "INTEGER AUTOINCREMENT" for c in table["columns"].values()
+    ):
+        raise SchemaError("SQLite WITHOUT ROWID cannot use AUTOINCREMENT")
     if "strict" in flags and any(
         c["type"] not in ("INTEGER", "INTEGER AUTOINCREMENT", "INT", "TEXT", "BLOB", "REAL", "ANY")
         for c in table["columns"].values()
@@ -87,7 +97,7 @@ def create_table(table: TableSnap, *, strict: bool = False) -> str:
                 clause += " INITIALLY DEFERRED"
         parts.append(clause)
     guard = "" if strict else "IF NOT EXISTS "
-    return f"CREATE TABLE {guard}{quote(table['name'])} ({', '.join(parts)}){suffix}"
+    return f"CREATE TABLE {guard}main.{quote(table['name'])} ({', '.join(parts)}){suffix}"
 
 
 def create_statements(snapshot: Snapshot) -> list[str]:
@@ -98,7 +108,7 @@ def create_statements(snapshot: Snapshot) -> list[str]:
     names: set[str] = set()
 
     def reserve(name: str) -> None:
-        key = name.lower()
+        key = identifier_key(name)
         if key == "__mizzle_migrations":
             raise SchemaError("reserved SQLite migration table name")
         if key in names:
@@ -122,4 +132,6 @@ def create_index(table: str, index: IndexSnap, *, strict: bool = False) -> str:
     keys = index.get("expression") or ", ".join(quote(n) for n in index["columns"])
     tail = f" WHERE {index['where']}" if index["where"] else ""
     guard = "" if strict else "IF NOT EXISTS "
-    return f"CREATE {unique}INDEX {guard}{quote(index['name'])} ON {quote(table)} ({keys}){tail}"
+    return (
+        f"CREATE {unique}INDEX {guard}main.{quote(index['name'])} ON {quote(table)} ({keys}){tail}"
+    )

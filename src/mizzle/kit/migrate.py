@@ -5,9 +5,10 @@ from __future__ import annotations
 import logging
 from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
+from itertools import pairwise
 from typing import cast
 
-from mizzle.core.errors import MigrationError, MigrationTampered
+from mizzle.core.errors import ForeignKeyViolation, MigrationError, MigrationTampered
 from mizzle.core.steps import Statement
 from mizzle.dialects.base import Connection, Dialect, Driver
 from mizzle.kit.journal import BASELINE, Migration, MigrationsDir
@@ -21,11 +22,18 @@ async def migration_lock(
 ) -> AsyncGenerator[None]:
     await dialect.acquire_migration_lock(conn, timeout)
     try:
-        yield
         if dialect.name == "sqlite":
-            if await conn.fetch("PRAGMA foreign_key_check", []):
-                raise MigrationError("SQLite foreign key check failed, rolling back schema changes")
+            from mizzle.dialects.sqlite.driver import SQLiteConnection
+            from mizzle.dialects.sqlite.migrations import check_foreign_keys
+
+            assert isinstance(conn, SQLiteConnection)
+            # DROP TABLE during a rebuild must never cascade into child tables.
+            async with conn.foreign_keys(False):
+                yield
+            await check_foreign_keys(conn)
             await conn.execute("COMMIT", [])
+        else:
+            yield
     finally:
         try:
             await dialect.release_migration_lock(conn)
@@ -34,7 +42,11 @@ async def migration_lock(
 
 
 async def apply_statements(
-    conn: Connection, statements: list[Statement], after: tuple[str, list[object]] | None = None
+    conn: Connection,
+    statements: list[Statement],
+    after: tuple[str, list[object]] | None = None,
+    *,
+    custom: bool = False,
 ) -> None:
     """Run statements; ``after`` (e.g. the history record) runs only once all succeeded.
 
@@ -48,7 +60,14 @@ async def apply_statements(
     if isinstance(conn, SQLiteConnection):
         from mizzle.dialects.sqlite.migrations import apply_sqlite
 
-        await apply_sqlite(conn, statements, after)
+        if custom:
+            async with conn.foreign_keys(True):
+                try:
+                    await apply_sqlite(conn, statements, after)
+                except ForeignKeyViolation as exc:
+                    raise MigrationError("SQLite foreign key violation in custom SQL") from exc
+        else:
+            await apply_sqlite(conn, statements, after)
         return
     batch: list[Statement] = []
 
@@ -197,6 +216,8 @@ async def baseline_present(conn: Connection, dialect: Dialect, migration: Migrat
     for kind in _BASELINE_KINDS:
         for name in want.get(kind, {}):
             if name in have.get(kind, {}):
+                if dialect.name == "sqlite" and have[kind][name] != want[kind][name]:
+                    raise MigrationError(f"{name} differs from the pulled SQLite baseline")
                 found = True
             else:
                 missing.append(f"{kind[:-1]} {name}")
@@ -247,6 +268,7 @@ async def run_migrations(
                     applied.pop(old, None)
                 applied[migration.name] = digest
         done: list[str] = []
+        previous = {b.name: a for a, b in pairwise(migrations)}
         for migration in pending_migrations(migrations, applied, target, dialect=dialect.name):
             if on_apply is not None:
                 on_apply(migration)
@@ -254,6 +276,10 @@ async def run_migrations(
             statements = migration.statements()
             if await baseline_present(conn, dialect, migration):
                 statements = []  # pulled from this database: only recorded (K7)
-            await apply_statements(conn, statements, record)
+            elif dialect.name == "sqlite" and not migration.custom and migration.name in previous:
+                from mizzle.dialects.sqlite.migrations import check_table_drops
+
+                await check_table_drops(conn, statements, previous[migration.name].snapshot())
+            await apply_statements(conn, statements, record, custom=migration.custom)
             done.append(migration.name)
         return done

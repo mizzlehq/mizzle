@@ -112,7 +112,11 @@ class CompiledQuery:
             if p is not None:
                 value = values[p.name]
                 if p.in_list:  # as a literal list (G28)
+                    if value is None:
+                        raise QueryError("in_()/not_in() need a sequence, got None")
                     no_none(value)
+                if p.validate_write and p.column is not None:
+                    p.column.validate(value)
                 value = _bound(p.column, value) if p.column else value
             params.append(value)
         return CompiledQuery(

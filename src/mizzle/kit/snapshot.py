@@ -191,8 +191,15 @@ def build_snapshot(
                     if constraint.initially_deferred:
                         tbl_pk["initially_deferred"] = True
                     snap["primary_key"] = tbl_pk
-                    for cname in names(constraint.columns):  # the database enforces this
-                        snap["columns"][cname]["not_null"] = True
+                    # Ordinary SQLite tables permit NULL in non-rowid primary keys.
+                    required = True
+                    if dialect.name == "sqlite":
+                        from mizzle.dialects.sqlite.types import rowid_column
+
+                        required = bool(snap.get("options")) or rowid_column(snap) is not None
+                    if required:
+                        for cname in tbl_pk["columns"]:
+                            snap["columns"][cname]["not_null"] = True
                 case ForeignKey():
                     cols = names(constraint.columns)
                     refs = list(constraint.references())

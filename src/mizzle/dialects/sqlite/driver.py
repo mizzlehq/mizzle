@@ -36,6 +36,15 @@ _ERRORS: dict[int, type[DatabaseError]] = {
 }
 
 
+def _busy_pragma(sql: str) -> bool:
+    # A temporary deadline must neither mask a timeout read nor undo an explicit write.
+    if "busy_timeout" not in sql.lower():
+        return False
+    from mizzle.dialects.sqlite.introspect import tokens
+
+    return next(tokens(sql), "").upper() == "PRAGMA"
+
+
 def database_path(url: str) -> str:
     # Three slashes for a relative path, four for an absolute path.
     if url.partition("://")[0].lower() != "sqlite":
@@ -81,7 +90,7 @@ class SQLiteConnection:
             previous_busy_ms: int | None = None
             self._db.set_progress_handler(lambda: int(cancelled.is_set()), 1000)
             try:
-                if seconds is not None and math.isfinite(seconds):
+                if seconds is not None and math.isfinite(seconds) and not _busy_pragma(sql):
                     with closing(self._db.execute("PRAGMA busy_timeout")) as cur:
                         busy_ms = cast(int, cur.fetchone()[0])
                     if busy_ms > seconds * 1000:
@@ -230,6 +239,25 @@ class SQLiteConnection:
         finally:
             if enable_readonly:
                 await self.execute("PRAGMA query_only = OFF", [])
+
+    @asynccontextmanager
+    async def foreign_keys(self, enabled: bool) -> AsyncGenerator[None]:
+        # PRAGMA foreign_keys silently does nothing inside BEGIN IMMEDIATE.
+        # Use the connection setting so custom SQL can run with cascades enabled
+        # in the same atomic migration batch as copy-and-replace operations.
+        option = sqlite3.SQLITE_DBCONFIG_ENABLE_FKEY
+        previous = await self._run("PRAGMA foreign_keys", lambda: self._db.getconfig(option))
+
+        async def set_enabled(value: bool) -> None:
+            await self._run("PRAGMA foreign_keys", lambda: self._db.setconfig(option, value))
+
+        try:
+            if previous != enabled:
+                await set_enabled(enabled)
+            yield
+        finally:
+            if previous != enabled:
+                await set_enabled(previous)
 
     async def studio_query(
         self, sql: str, limit: int, readonly: bool

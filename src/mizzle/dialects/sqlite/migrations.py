@@ -30,7 +30,9 @@ from mizzle.dialects.sqlite.ddl import (
     create_table,
     names_sql,
     quote,
+    require_reproducible,
 )
+from mizzle.dialects.sqlite.types import identifier_key, rowid_column
 
 if TYPE_CHECKING:
     from mizzle.kit.diff import RenameResolver
@@ -64,7 +66,7 @@ class Rebuild(Step):
         return f"rebuild table {name}" + (f" dropping {', '.join(removed)}" if removed else "")
 
 
-def _can_append(column: ColumnSnap) -> bool:
+def can_append(column: ColumnSnap) -> bool:
     # SQLite rejects ADD COLUMN with a computed default, or a stored expression.
     default = column["default"]
     if "generated" in column:
@@ -94,7 +96,13 @@ def plan(old: Snapshot, new: Snapshot, resolve: RenameResolver) -> list[Step]:
             steps.append(DropTable("main", name))
             continue
         if name != target:
-            steps.append(RenameTable("main", name, target))
+            if identifier_key(name) == identifier_key(target):
+                # SQLite rejects a direct rename to a name differing only in case.
+                temporary = f"__mizzle_rename_{name}"
+                steps.append(RenameTable("main", name, temporary))
+                steps.append(RenameTable("main", temporary, target))
+            else:
+                steps.append(RenameTable("main", name, target))
         desired = after[target]
         left, right = table["columns"], desired["columns"]
         renames = resolve(
@@ -110,7 +118,7 @@ def plan(old: Snapshot, new: Snapshot, resolve: RenameResolver) -> list[Step]:
             dict(table, name=target, indexes={}, columns={})
             == dict(desired, indexes={}, columns={})
             and all(right.get(n) == col for n, col in left.items())
-            and all(_can_append(col) for col in appended)
+            and all(can_append(col) for col in appended)
         )
         if not simple:
             steps.append(Rebuild(table, desired, renames))
@@ -131,17 +139,19 @@ def plan(old: Snapshot, new: Snapshot, resolve: RenameResolver) -> list[Step]:
 
 
 def _implicit_rowid(table: TableSnap) -> bool:
-    if "without_rowid" in table.get("options", {}):
-        return False
-    pk = table["primary_key"]
-    return not (
-        pk
-        and len(pk["columns"]) == 1
-        and table["columns"][pk["columns"][0]]["type"] in ("INTEGER", "INTEGER AUTOINCREMENT")
-    )
+    return "without_rowid" not in table.get("options", {}) and rowid_column(table) is None
+
+
+def _rowid_alias(table: TableSnap) -> str:
+    taken = {identifier_key(c) for c in table["columns"]}
+    for alias in ("rowid", "_rowid_", "oid"):
+        if alias not in taken:
+            return alias
+    raise MigrationError(f"cannot preserve the hidden rowid of {table['name']}, use custom SQL")
 
 
 def _rebuild(step: Rebuild) -> list[str]:
+    require_reproducible(step.before)
     table = step.after
     name = table["name"]
     temporary = f"__mizzle_new_{name}"
@@ -155,11 +165,7 @@ def _rebuild(step: Rebuild) -> list[str]:
     if _implicit_rowid(step.before) and _implicit_rowid(table):
         # A plain INSERT SELECT would renumber rows after deletes. SQLite exposes
         # the hidden rowid under three names unless a user column shadows them.
-        taken = {c.lower() for c in (*old, *table["columns"])}
-        for alias in ("rowid", "_rowid_", "oid"):
-            if alias not in taken:
-                pairs.append((alias, alias))
-                break
+        pairs.append((_rowid_alias(table), _rowid_alias(step.before)))
     if not pairs:
         raise MigrationError(f"rebuilding {name} has no columns to copy, use a custom migration")
     source = ", ".join("src." + quote(src) for _, src in pairs)
@@ -170,17 +176,18 @@ def _rebuild(step: Rebuild) -> list[str]:
 
         literal = SQLiteCompiler().literal
         sequence.append(
-            "UPDATE sqlite_sequence SET seq = max(seq, coalesce("
-            f"(SELECT seq FROM sqlite_sequence WHERE name={literal(name)}),0)) "
+            "UPDATE main.sqlite_sequence SET seq = max(seq, coalesce("
+            f"(SELECT seq FROM main.sqlite_sequence WHERE name={literal(name)}),0)) "
             f"WHERE name={literal(temporary)}"
         )
     columns = names_sql([dest for dest, _ in pairs])
     return [
         create_table({**table, "name": temporary}, strict=True),
-        f"INSERT INTO {quote(temporary)} {columns} SELECT {source} FROM {quote(name)} AS src",
+        f"INSERT INTO main.{quote(temporary)} {columns} "
+        f"SELECT {source} FROM main.{quote(name)} AS src",
         *sequence,
-        f"DROP TABLE {quote(name)}",
-        f"ALTER TABLE {quote(temporary)} RENAME TO {quote(name)}",
+        f"DROP TABLE main.{quote(name)}",
+        f"ALTER TABLE main.{quote(temporary)} RENAME TO {quote(name)}",
     ]
 
 
@@ -191,19 +198,19 @@ def render_steps(steps: Sequence[Step]) -> list[Statement]:
             case CreateTable(table):
                 sql = create_table(table, strict=True)
             case DropTable(_, name):
-                sql = f"DROP TABLE {quote(name)}"
+                sql = f"DROP TABLE main.{quote(name)}"
             case RenameTable(_, old, new):
-                sql = f"ALTER TABLE {quote(old)} RENAME TO {quote(new)}"
+                sql = f"ALTER TABLE main.{quote(old)} RENAME TO {quote(new)}"
             case RenameColumn(_, name, old, new):
-                sql = f"ALTER TABLE {quote(name)} RENAME COLUMN {quote(old)} TO {quote(new)}"
+                sql = f"ALTER TABLE main.{quote(name)} RENAME COLUMN {quote(old)} TO {quote(new)}"
             case AddColumn(_, name, col):
-                sql = f"ALTER TABLE {quote(name)} ADD COLUMN {column_sql(col)}"
+                sql = f"ALTER TABLE main.{quote(name)} ADD COLUMN {column_sql(col)}"
             case DropColumn(_, name, key):
-                sql = f"ALTER TABLE {quote(name)} DROP COLUMN {quote(key)}"
+                sql = f"ALTER TABLE main.{quote(name)} DROP COLUMN {quote(key)}"
             case CreateIndex(_, name, index):
                 sql = create_index(name, index, strict=True)
             case DropIndex(_, name):
-                sql = f"DROP INDEX {quote(name)}"
+                sql = f"DROP INDEX main.{quote(name)}"
             case Rebuild():
                 result.extend(Statement(s) for s in _rebuild(step))
                 continue
@@ -215,6 +222,8 @@ def render_steps(steps: Sequence[Step]) -> list[Statement]:
 
 def split_sql(text: str) -> list[str]:
     """Use SQLite's parser for triggers, quoted semicolons and multi-statement seeds."""
+    from mizzle.dialects.sqlite.introspect import tokens
+
     result: list[str] = []
     start = 0
     for i, char in enumerate(text):
@@ -223,7 +232,25 @@ def split_sql(text: str) -> list[str]:
             start = i + 1
     if rest := text[start:].strip():
         result.append(rest)
-    return result
+    return [s for s in result if any(t != ";" for t in tokens(s))]
+
+
+async def check_foreign_keys(conn: Connection) -> None:
+    # foreign_key_check only lists broken rows. An empty child table can
+    # still refer to a dropped parent, making subsequent inserts fail.
+    if await conn.fetch("PRAGMA main.foreign_key_check", []):
+        raise MigrationError("SQLite foreign key check failed, rolling back schema changes")
+    missing = await conn.fetch(
+        """SELECT child.name, fk."table" FROM main.sqlite_schema AS child
+           JOIN pragma_foreign_key_list(child.name, 'main') AS fk
+           LEFT JOIN main.sqlite_schema AS parent
+             ON parent.type='table' AND parent.name=fk."table" COLLATE NOCASE
+           WHERE child.type='table' AND parent.name IS NULL LIMIT 1""",
+        [],
+    )
+    if missing:
+        child, parent = missing[0]
+        raise MigrationError(f"SQLite foreign key from {child} refers to missing table {parent}")
 
 
 class SQLiteMigrations:
@@ -232,14 +259,11 @@ class SQLiteMigrations:
         return render_steps(steps)
 
     async def acquire_migration_lock(self, conn: Connection, timeout: float) -> None:
-        # Prevent a DROP during a rebuild from cascading into child tables. The final
-        # foreign_key_check runs before COMMIT, while the write lock is still held.
         [(busy,)] = await conn.fetch("PRAGMA busy_timeout", [])
         milliseconds = max(0, min(2147483647, int(timeout * 1000)))
         try:
-            await conn.execute("PRAGMA foreign_keys = OFF", [])
+            await conn.execute(f"PRAGMA busy_timeout = {milliseconds}", [])
             try:
-                await conn.execute(f"PRAGMA busy_timeout = {milliseconds}", [])
                 await conn.execute("BEGIN IMMEDIATE", [], timeout if timeout > 0 else None)
             finally:
                 await conn.execute(f"PRAGMA busy_timeout = {busy}", [])
@@ -259,12 +283,11 @@ class SQLiteMigrations:
 
         if isinstance(conn, SQLiteConnection):
             await conn.reset()
-        await conn.execute("PRAGMA foreign_keys = ON", [])
 
     async def ensure_migrations_table(self, conn: Connection, schema: str) -> None:
         _check_schema(schema)
         await conn.execute(
-            "CREATE TABLE IF NOT EXISTS __mizzle_migrations "
+            "CREATE TABLE IF NOT EXISTS main.__mizzle_migrations "
             "(name TEXT PRIMARY KEY NOT NULL, hash TEXT "
             "NOT NULL, applied_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)",
             [],
@@ -272,28 +295,28 @@ class SQLiteMigrations:
 
     async def drop_migrations_table(self, conn: Connection, schema: str) -> None:
         _check_schema(schema)
-        await conn.execute("DROP TABLE IF EXISTS __mizzle_migrations", [])
+        await conn.execute("DROP TABLE IF EXISTS main.__mizzle_migrations", [])
 
     async def applied_migrations(self, conn: Connection, schema: str) -> dict[str, str]:
         _check_schema(schema)
         if not await conn.fetch(
-            "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='__mizzle_migrations'", []
+            "SELECT 1 FROM main.sqlite_schema WHERE type='table' AND name='__mizzle_migrations'", []
         ):
             return {}
         return {
             str(n): str(digest)
             for n, digest in await conn.fetch(
-                "SELECT name, hash FROM __mizzle_migrations ORDER BY rowid", []
+                "SELECT name, hash FROM main.__mizzle_migrations ORDER BY rowid", []
             )
         }
 
     def record_migration(self, schema: str, name: str, hash: str) -> tuple[str, list[object]]:
         _check_schema(schema)
-        return "INSERT INTO __mizzle_migrations (name, hash) VALUES (?, ?)", [name, hash]
+        return "INSERT INTO main.__mizzle_migrations (name, hash) VALUES (?, ?)", [name, hash]
 
     def forget_migration(self, schema: str, name: str) -> tuple[str, list[object]]:
         _check_schema(schema)
-        return "DELETE FROM __mizzle_migrations WHERE name = ?", [name]
+        return "DELETE FROM main.__mizzle_migrations WHERE name = ?", [name]
 
 
 def _check_schema(schema: str) -> None:
@@ -313,10 +336,52 @@ def forbidden_command(sql: str) -> str | None:
     )
 
 
+def _table_operation(words: list[str]) -> tuple[str, list[str]] | None:
+    from mizzle.dialects.sqlite.introspect import unquote
+
+    if len(words) < 3 or words[1].upper() != "TABLE":
+        return None
+    rest = words[2:]
+    if [w.upper() for w in rest[:2]] == ["IF", "EXISTS"]:
+        rest = rest[2:]
+    if len(rest) >= 3 and rest[1] == ".":
+        rest = rest[2:]
+    return (unquote(rest[0]), rest[1:]) if rest else None
+
+
+async def check_table_drops(
+    conn: Connection, statements: Sequence[Statement], previous: Snapshot
+) -> None:
+    """Check the original table before a generated drop or copy-and-replace."""
+    from mizzle.dialects.sqlite.introspect import introspect, tokens, unquote
+
+    renamed: dict[str, str] = {}
+    drops: set[str] = set()
+    for statement in statements:
+        for sql in split_sql(statement.sql):
+            words = list(tokens(sql))
+            if not (operation := _table_operation(words)):
+                continue
+            name, rest = operation
+            if words[0].upper() == "DROP":
+                drops.add(renamed.get(name, name))
+            elif words[0].upper() == "ALTER" and len(rest) >= 3 and rest[:2] == ["RENAME", "TO"]:
+                renamed[unquote(rest[2])] = renamed.get(name, name)
+    if drops:
+        live = await introspect(conn, ["main"])
+        for name in sorted(drops):
+            key = f"main.{name}"
+            if key in previous["tables"] and live["tables"].get(key) != previous["tables"][key]:
+                raise MigrationError(
+                    f"{key} differs from the previous migration snapshot, "
+                    "reconcile the schema before replacing the table"
+                )
+
+
 async def apply_sqlite(
     conn: Connection, statements: Sequence[Statement], after: tuple[str, list[object]] | None
 ) -> None:
-    from mizzle.dialects.sqlite.introspect import tokens, unquote
+    from mizzle.dialects.sqlite.introspect import tokens
 
     async with conn.transaction():
         for statement in statements:
@@ -330,10 +395,12 @@ async def apply_sqlite(
                     raise MigrationError(
                         "SQLite migrations cannot change transactions or attach databases"
                     )
-                if len(words) > 2 and words[0].upper() == "DROP" and words[1].upper() == "TABLE":
-                    name = unquote(words[2])
+                if words[0].upper() == "DROP" and (operation := _table_operation(words)):
+                    name, _ = operation
                     if await conn.fetch(
-                        "SELECT 1 FROM sqlite_schema WHERE type='trigger' AND tbl_name=?", [name]
+                        "SELECT 1 FROM main.sqlite_schema WHERE type='trigger' "
+                        "AND tbl_name=? COLLATE NOCASE",
+                        [name],
                     ):
                         raise MigrationError(
                             f"{name} has triggers, use a custom migration to preserve them"

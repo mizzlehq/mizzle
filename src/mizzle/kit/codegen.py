@@ -295,7 +295,7 @@ class _SchemaWriter:
         pk = table["primary_key"]
         is_pk = pk is not None and pk["columns"] == [cname] and pk["name"] == f"{tname}_pkey"
         identity = column.get("identity")
-        if is_pk and pk is not None:
+        if is_pk and pk is not None and column["not_null"]:
             pk_opts = ", ".join(
                 f"{opt}=True" for opt in ("deferrable", "initially_deferred") if pk.get(opt)
             )
@@ -471,7 +471,11 @@ class _SchemaWriter:
             return "".join(f", {n}=True" for n in names if snap.get(n))
 
         pk = table["primary_key"]
-        if pk is not None and not (len(pk["columns"]) == 1 and pk["name"] == f"{tname}_pkey"):
+        if pk is not None and not (
+            len(pk["columns"]) == 1
+            and pk["name"] == f"{tname}_pkey"
+            and table["columns"][pk["columns"][0]]["not_null"]
+        ):
             defer = flags(pk, ("deferrable", "initially_deferred"))
             items.append(f"primary_key({cols(pk['columns'])}, name={pk['name']!r}{defer})")
         for u in table["uniques"].values():

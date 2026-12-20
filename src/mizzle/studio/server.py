@@ -655,7 +655,7 @@ def _key_match(
         to = _compared_type(_column(table, c), base[c])
         param = _param(params, to, values[c], base[c], sqlite)
         ref = f"t.{quote(c)}"
-        parts.append(f"{ref} = {param}" if sqlite else _compare("eq", ref, param, ops.get(c)))
+        parts.append(f"{ref} IS {param}" if sqlite else _compare("eq", ref, param, ops.get(c)))
     return " AND ".join(parts)
 
 
@@ -879,12 +879,10 @@ async def tables(studio: Studio, _request: Request) -> Response:
             name: {**col, "base_type": base[name]} if base[name] != col["type"] else col
             for name, col in t["columns"].items()
         }
-        if studio.sqlite and (pk := t["primary_key"]) and len(pk["columns"]) == 1:
-            key = pk["columns"][0]
-            if "without_rowid" not in t.get("options", {}) and t["columns"][key]["type"] in (
-                "INTEGER",
-                "INTEGER AUTOINCREMENT",
-            ):
+        if studio.sqlite:
+            from mizzle.dialects.sqlite.types import rowid_column
+
+            if (key := rowid_column(t)) is not None:
                 columns[key] = {**columns[key], "auto_id": True}
         listed.append(
             {

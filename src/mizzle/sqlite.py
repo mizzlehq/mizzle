@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import json as _json
 import math
+from collections.abc import Callable
 from datetime import UTC, datetime
 from datetime import date as _date
 from typing import cast, override
 
-from mizzle.core.errors import QueryError, SchemaError
+from mizzle.core.errors import DatabaseError, QueryError, SchemaError
 from mizzle.core.schema.column import Column
+from mizzle.core.schema.constraints import PrimaryKey
 from mizzle.core.schema.types import text
 from mizzle.core.sql.nodes import Raw
 from mizzle.db import Database
@@ -41,8 +43,17 @@ class _Integer(Column[int | None]):
     def has_default(self) -> bool:
         # A single INTEGER PRIMARY KEY is SQLite's rowid alias.
         storage = self.table.__table__.storage if self.table is not None else None
-        rowid = not storage or storage.get("without_rowid") != "true"
-        return (self.is_primary_key and rowid) or super().has_default
+        if super().has_default:
+            return True
+        if storage and storage.get("without_rowid") == "true":
+            return False
+        return self.is_primary_key or (
+            self.table is not None
+            and any(
+                isinstance(key, PrimaryKey) and len(key.columns) == 1 and key.columns[0] is self
+                for key in self.table.config()
+            )
+        )
 
 
 def integer(name: str | None = None) -> Column[int | None]:
@@ -55,18 +66,39 @@ def serial(name: str | None = None) -> Column[int | None]:
     return _Integer("bigserial", (int,), name)
 
 
+def _decoder(kind: str, parse: Callable[[object], object]) -> Callable[[object], object]:
+    # Files edited outside the ORM can contain data of any storage class.
+    def decode(value: object) -> object:
+        try:
+            return parse(value)
+        except (ValueError, TypeError, OverflowError, RecursionError, QueryError) as exc:
+            raise DatabaseError(f"invalid stored SQLite {kind} value", original=exc) from None
+
+    return decode
+
+
 def boolean(name: str | None = None) -> Column[bool | None]:
-    return Column("boolean", (bool,), name, decoder=bool)
+    def decode(value: object) -> bool:
+        if value not in (0, 1):
+            raise ValueError
+        return bool(value)
+
+    return Column("boolean", (bool,), name, decoder=_decoder("boolean", decode))
 
 
 def real(name: str | None = None) -> Column[float | None]:
     def finite(value: object) -> float:
-        number = float(cast(float | int | str, value))
+        try:
+            number = float(cast(float | int | str, value))
+        except (OverflowError, ValueError, TypeError):
+            raise QueryError("SQLite real() requires a finite number") from None
         if not math.isfinite(number):
             raise QueryError("SQLite real() requires a finite number")
         return number
 
-    column = Column[float | None]("real", (float, int), name, encoder=finite, decoder=finite)
+    column = Column[float | None](
+        "real", (float, int), name, encoder=finite, decoder=_decoder("real", finite)
+    )
     column.json_decoder = lambda v: v
     return column
 
@@ -88,7 +120,7 @@ def date(name: str | None = None) -> Column[_date | None]:
         (_date,),
         name,
         encoder=encode,
-        decoder=lambda v: _date.fromisoformat(str(v)),
+        decoder=_decoder("date", lambda v: _date.fromisoformat(str(v))),
     )
     column.json_decoder = lambda v: v
     return column
@@ -112,7 +144,11 @@ def timestamp(name: str | None = None, *, tz: bool = False) -> Column[datetime |
         return stamp.astimezone(UTC) if stamp.tzinfo else stamp.replace(tzinfo=UTC)
 
     column = Column[datetime | None](
-        "timestamptz" if tz else "timestamp", (datetime,), name, encoder=encode, decoder=decode
+        "timestamptz" if tz else "timestamp",
+        (datetime,),
+        name,
+        encoder=encode,
+        decoder=_decoder("timestamp", decode),
     )
     column.json_decoder = lambda v: v
     return column
@@ -127,7 +163,7 @@ class json[T](Column[T | None]):
             None,
             name,
             encoder=encode_json,
-            decoder=lambda v: cast(object, _json.loads(str(v))),
+            decoder=_decoder("JSON", lambda v: cast(object, _json.loads(str(v)))),
         )
 
 

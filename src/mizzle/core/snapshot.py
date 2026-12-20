@@ -128,6 +128,7 @@ class TableSnap(TypedDict):
     checks: dict[str, CheckSnap]
     foreign_keys: dict[str, ForeignKeySnap]
     indexes: dict[str, IndexSnap]
+    sqlite_unsupported: NotRequired[str]  # readable, but cannot be recreated faithfully
     # Absent unless used, so snapshots written before these fields existed compare equal.
     rls: NotRequired[RlsSnap]
     policies: NotRequired[dict[str, PolicySnap]]

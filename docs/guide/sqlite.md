@@ -58,7 +58,10 @@ timezone-aware datetimes and returns them in UTC.
 
 SQLite assigns a row ID when an `integer().primary_key()` column is omitted on insert.
 Use `serial().primary_key()` when deleted IDs must never be reused. This enables
-SQLite's `AUTOINCREMENT` policy.
+SQLite's `AUTOINCREMENT` policy. A named table-level primary key on one integer
+column also receives an automatic ID. For composite keys on ordinary SQLite tables,
+use `.not_null()` on each column that must have a value. SQLite can otherwise accept
+multiple rows with a null key component.
 
 Set `storage={"strict": True}` on the table for a `STRICT` table. Use the native
 `integer`, `text`, `real` and `blob` builders there. Other builders use declared type
@@ -107,7 +110,14 @@ history with `mizzle status`. To migrate during application startup, use
 SQLite takes a write lock with `BEGIN IMMEDIATE` before reading the migration
 history. Pending migrations and their history records commit together. Simple column
 additions use `ALTER TABLE`. Changes that need a new table copy the data, replace
-the old table, and recreate the indexes. Foreign keys are checked before commit.
+the old table, and recreate the indexes. Before a generated migration drops or
+rebuilds a table, Mizzle compares its live definition with the previous snapshot.
+If they differ, review the changes with `mizzle doctor` and reconcile the schema
+before retrying. This protects data and indexes added outside the migration history.
+
+Custom migrations run with foreign key actions such as `ON DELETE CASCADE` enabled.
+Generated rebuilds suspend those actions while replacing the table. Mizzle checks
+foreign keys before commit, including references to missing tables.
 Allow space for the copy and take a backup before changing a populated database.
 
 Give renames explicitly, for example `mizzle generate --rename users.name=nickname`.
@@ -124,6 +134,8 @@ that can lose data still require confirmation or `--allow-data-loss`.
 For an existing SQLite database, set `DATABASE_URL` to its file and use
 `mizzle pull` to generate Python models. Review the output before using it. A first
 pull creates a baseline migration that can also initialize an empty database.
+On an existing database, the baseline checks the definitions of the tables it
+will adopt. A matching table name alone is insufficient.
 `mizzle pull --out app.mizzle` writes the schema language form.
 
 A SQLite schema file can use `int`, `serial`, `text`, `real`, `bool`, `blob`,
@@ -162,7 +174,10 @@ Connection settings such as PRAGMAs persist between queries.
 
 The migration kit manages tables and indexes in `main`. Use custom SQL for views
 and triggers. Pull reports these objects and a rebuild stops if an existing trigger
-would be lost. Virtual tables and attached databases are outside schema management.
+would be lost. Pull and rebuild also stop for definitions Mizzle cannot reproduce,
+including constraint-level `ON CONFLICT` policies, `PRIMARY KEY DESC`, and sort or
+collation modifiers inside a `UNIQUE` key. Use a custom migration for these tables.
+Virtual tables and attached databases are outside schema management.
 Pull preserves external declarations such as `DECIMAL(12,2)` and `VARCHAR(80)`
 using `custom("DECIMAL(12,2)")` in Python or a backtick-quoted type in a schema
 file. These columns use the Python values returned by `sqlite3`. Review generated
