@@ -1,83 +1,21 @@
 # Changelog
 
-## Unreleased
+## 0.4.2
 
-- Writes from Pydantic models retain explicitly set fields when serialization
-  aliases are enabled. CTEs and subqueries decode projected values by SQL name.
-- Adding an identity to a populated table respects its start, direction and
-  increment. Schema discovery ignores query aliases.
-- Migration planning distinguishes enum casts from unrelated names and
-  strings, and recognizes escaped identifiers in generated expressions.
-- Enum arrays retain their dimensions in generated Python types. Enum names
-  containing brackets or matching built-in types work in migrations and casts.
-- JSON and JSONB arrays support exact decimals. Nested JSONB defaults compare
-  consistently with PostgreSQL, and JSON array defaults preserve exponents.
-
-- Comparisons on the left of `IN` and `NOT IN` keep their parentheses, so
-  nested filters select and update the intended rows.
-- Migrations preserve stored values when removing a generated expression
-  and widening its source together. They also handle renamed sources and
-  SQL expressions that reference a replaced enum.
-- Type generation distinguishes same-named enums imported from different
-  modules. Studio preserves signed zero and decimal scale in array input.
-- Cancelling `Database.close()` lets shutdown finish for the primary and
-  all replicas. A second call waits for the same shutdown.
-
-- COPY resolves table aliases to the physical table and schema. Bulk upserts
-  run Python update hooks only for actual batches. Cancelling a pool shutdown
-  no longer leaves idle connections open.
-- Migration directives inside SQL literals and block comments stay inert.
-  Schema validation catches duplicate default-schema tables. Migrations handle
-  enum name collisions, views of replaced enums and generated columns whose
-  source changes type or collation.
-- Queries support filtered ordered-set aggregates and nested comparisons.
-  Direct array reads and writes apply scalar converters across dimensions,
-  including `custom()` columns without `py_type`.
-  Pydantic accepts numeric scales larger than the precision.
-- Studio preserves plain JSON documents that PostgreSQL cannot convert to
-  JSONB and keeps JSON strings intact in arrays of domains.
-- Schema files distinguish dotted enum names from qualified references.
-  Type generation handles read-only tables and duplicate class names.
-
-- Related rows preserve multidimensional arrays and return time zone aware
-  timestamps in UTC. Relations reject keys from unrelated tables, and default
-  Pydantic update models omit every column in a composite primary key.
-- Studio preserves JSON strings and nested documents when entering values
-  for `json[]` and `jsonb[]` columns.
-- Enum migrations now handle quoted names and names shared with built-in
-  types. Generated schemas retain enums used only by views.
-- Schema generation rejects zero bit widths, repeated storage options and
-  conflicting index names on materialized views. Foreign keys and editor
-  completions distinguish literal dots in table names from schema separators.
-
-- Pulling a schema into `.mizzle` now preserves multiline view definitions,
-  empty enums, numeric enum labels and built-in types that share an enum's name.
-- Schema validation now reports duplicate enum labels, invalid identity options,
-  empty view queries and references on view columns. Long numeric options with
-  leading zeros parse normally. Out-of-range values produce a schema error.
-- Schema generation now handles long zero-padded integers and keeps text with
-  non-ASCII digits quoted. PostgreSQL defaults preserve the element widths of
-  multidimensional `char` and `bit` casts, timestamp rounding and finite dates
-  at the limits of Python's datetime range.
-- Fixed: a text default like `"00123"` lost its leading zeros, a cast in a SQL default
-  (`5 / 2::numeric`, `1.9::int`, `'abc'::varchar(1)`, `'00123'::int`, `'abc'::char`)
-  was dropped, a quoted jsonb or bit default like `'123'` lost its quotes, a
-  timestamptz literal inside an expression was rewritten, and an enum default
-  behind other casts became the plain label. A default with casts may show one
+- Fixed: SQL defaults keep their exact meaning: casts, quotes, leading zeros,
+  timestamps, enum and array defaults. A default with casts may show one
   `SET DEFAULT` change after the upgrade.
-- Fixed: `pull` wrote a domain named `double` as the built-in type.
-- Fixed: `pull --update` could record a change and then fail to write the file; the
-  retry then said it was up to date.
-- Fixed: `.mizzle` files now reject `@login(false)`, `@using()` or a bare `@using`,
-  two policies with one name, two primary keys, two `->` on one column, and
-  attributes on view columns.
-- Fixed: Python generation for non-Latin table names and for vector types without
-  a size.
-- Fixed: the editor finds columns of a one-line table, and completes names that
-  need backticks with them.
-- Fixed: `copy_into()` on a table with a `custom()` column checks `columns=` and
-  every row before it inserts, as COPY does. `copy_into()` reads each Pydantic
-  model once.
+- Fixed: migrations around enums that are reordered or renamed, generated
+  columns whose source changes, views, identities on filled tables, and
+  `-- mizzle:` text inside SQL strings.
+- Fixed: `pull` keeps views, enums and types that share a built-in's name.
+- Fixed: queries with nested comparisons, filtered `percentile_*` and `mode`,
+  and multidimensional arrays (enums, timestamps, JSON, `custom()`).
+- Fixed: `copy_into()` with an alias, bulk upserts with `on_update` hooks,
+  Pydantic models with aliases or `numeric(2,4)`, and cancelled `close()`.
+- Fixed: `.mizzle` files reject more mistakes (duplicate names, bad options).
+- Fixed: `mizzle typegen` for same-named tables or enums and identity-only tables.
+- Fixed: Studio keeps JSON text, signed zero and decimal scale as typed.
 - Docs: `.mizzle` code is colored. mizzle adds a `mizzle` language to Pygments.
 
 ## 0.4.1
