@@ -1,7 +1,7 @@
 // node --test src/lib/pg-text.test.ts (Node 24 runs TypeScript as is)
 import assert from "node:assert/strict"
 import { test } from "node:test"
-import { jsonArrayToPg, toDbText } from "./pg-text.ts"
+import { jsonArrayToPg, newRow, toDbText } from "./pg-text.ts"
 
 const column = (type: string) => ({ name: "c", type, not_null: false, default: null })
 
@@ -56,4 +56,18 @@ test("floating and decimal arrays keep signed zero and scale (B33)", () => {
   assert.equal(toDbText(column("numeric[]"), "[1.00]"), '{"1.00"}')
   const domain = { ...column("prices"), base_type: "numeric[]" }
   assert.equal(toDbText(domain, "[[1.00], [0.000]]"), '{{"1.00"},{"0.000"}}')
+})
+
+test("a new row keeps a column named __proto__ (F44)", () => {
+  const columns = [
+    { ...column("integer"), name: "id" },
+    { ...column("text"), name: "__proto__" },
+  ]
+  const typed = new Map([
+    ["id", "1"],
+    ["__proto__", "typed"],
+  ])
+  assert.equal(JSON.stringify(newRow(columns, typed)), '{"id":"1","__proto__":"typed"}')
+  // Untyped and empty fields are left out, so the default applies.
+  assert.equal(JSON.stringify(newRow(columns, new Map([["id", ""]]))), "{}")
 })
