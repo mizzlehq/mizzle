@@ -165,7 +165,9 @@ extensions and `public`'s owner and grants survive. The migrations table is alwa
 so every migration runs again even when its schema is outside `schema_filter`.
 
 `reset` is destructive, so it shows the host and database and asks you to type the
-database name. The URL must name the database (`postgresql://host/NAME`). Without a terminal (CI) it refuses unless you pass `--force`. `--force`
+database name. The URL must name the database (`postgresql://host/NAME`). A URL that
+leaves the server to a connection service (`?service=` or `PGSERVICE`) is refused unless it
+also names the host and port, so the server you confirm is the one reset drops on. Without a terminal (CI) it refuses unless you pass `--force`. `--force`
 skips the prompt but still requires `--database <name>` matching the database in the URL,
 so `DATABASE_URL=<production> mizzle reset --force` cannot wipe production by accident. It
 takes the same advisory lock as `migrate`, so a concurrent `migrate` waits instead of

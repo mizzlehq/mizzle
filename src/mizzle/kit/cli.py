@@ -409,13 +409,18 @@ def _url_target(url: str) -> tuple[str, str]:
     # Where the driver connects: the URL's host, else ?host=, else PGHOST (F15).
     query = {k: v[-1] for k, v in parse_qs(parsed.query).items()}
     # The driver percent-decodes the host and database name, so compare them decoded (G23).
-    host = (
-        unquote(parsed.hostname or "")
-        or query.get("host")
-        or os.environ.get("PGHOST")
-        or "localhost"
-    )
-    if port := port or query.get("port") or os.environ.get("PGPORT"):
+    host = unquote(parsed.hostname or "") or query.get("host")
+    port = port or query.get("port")
+    # A connection service fills in what the URL leaves out from a service file; rather
+    # than guess which file and entry, ask for the server in the URL (H35).
+    if (service := query.get("service") or os.environ.get("PGSERVICE")) and not (host and port):
+        raise MigrationError(
+            f"the database URL uses the connection service {service!r}, so reset cannot "
+            "name the server it would drop on; put the host and port in the URL "
+            "(postgresql://HOST:PORT/NAME)"
+        )
+    host = host or os.environ.get("PGHOST") or "localhost"
+    if port := port or os.environ.get("PGPORT"):
         host = f"{host}:{port}"
     return host, unquote(parsed.path.lstrip("/"))
 
@@ -695,13 +700,16 @@ def cmd_pull(config: Config, args: Args) -> int:
 
     async def run(driver: Driver, dialect: Dialect) -> tuple[Snapshot, Snapshot]:
         previous = _latest(directory, dialect)
+        # The filter's schemas and those the project already manages, as push reads: a
+        # table in another schema was recorded as dropped (H34).
+        schemas = _schemas(config, previous)
         async with driver.acquire() as conn:
-            for what in await dialect.skipped_objects(conn, config.schema_filter):
+            for what in await dialect.skipped_objects(conn, schemas):
                 print(f"warning: pull skips {what} (not managed by mizzle)", file=sys.stderr)
             # --update keeps the roles the schema manages, and compares its policies and
             # expressions as the database prints them (K6-8).
             roles = list(previous.get("roles", {})) if update else []
-            live = await dialect.introspect(conn, config.schema_filter, roles)
+            live = await dialect.introspect(conn, schemas, roles)
             if update:
                 previous = await dialect.normalize_snapshot(conn, previous)
             return live, previous

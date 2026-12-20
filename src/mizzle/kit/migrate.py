@@ -20,22 +20,19 @@ async def apply_statements(
     """Run statements; ``after`` (e.g. the history record) runs only once all succeeded.
 
     Fully transactional lists run in one transaction (all or nothing). Otherwise consecutive
-    transactional statements are grouped and the others run alone.
+    transactional statements are grouped and the others run alone. ``after`` commits with
+    the last group, or in its own transaction when a no-transaction statement ends the list,
+    so a failed record never leaves the last group committed (H33).
     """
-    if all(s.transactional for s in statements):
-        async with conn.transaction():
-            for s in statements:
-                await conn.execute(s.sql, [])
-            if after is not None:
-                await conn.execute(*after)
-        return
     batch: list[Statement] = []
 
-    async def flush() -> None:
-        if batch:
+    async def flush(record: tuple[str, list[object]] | None = None) -> None:
+        if batch or record is not None:
             async with conn.transaction():
                 for s in batch:
                     await conn.execute(s.sql, [])
+                if record is not None:
+                    await conn.execute(*record)
             batch.clear()
 
     for s in statements:
@@ -44,9 +41,7 @@ async def apply_statements(
         else:
             await flush()
             await conn.execute(s.sql, [])
-    await flush()
-    if after is not None:
-        await conn.execute(*after)
+    await flush(after)
 
 
 def resolve_target(migrations: list[Migration], target: str) -> int:

@@ -28,7 +28,9 @@ CREATE TABLE "users" (
     ...
 ```
 
-`migrate` records applied migrations in `__mizzle_migrations`. Each migration runs in its
+`migrate` records applied migrations in `public.__mizzle_migrations` (or the
+`migrations_schema` you set), always by its full name, whatever the role's `search_path`.
+Each migration runs in its
 own transaction: it applies fully or not at all. (One exception: `ALTER TYPE ... ADD VALUE`
 for a new enum value runs on its own, first, since PostgreSQL cannot use the value in the
 transaction that adds it. It can run again, so a migration that fails later can be fixed
@@ -153,7 +155,10 @@ Each migration runs in one transaction, so do not write `BEGIN`, `COMMIT` or `RO
 CREATE INDEX CONCURRENTLY posts_body_idx ON posts (body);
 ```
 
-Such a chunk cannot be rolled back if a later statement fails, so keep it last.
+Such a chunk cannot be rolled back if a later statement fails, so keep it last. The
+history record commits with the last transactional chunk (or right after a final
+no-transaction one), so a failure leaves at most the no-transaction chunks applied, never
+a committed chunk with the migration unrecorded.
 
 `check` does not warn about edits to custom migrations. `mizzle drop` deletes the latest
 migration if it has not been applied yet. A custom migration keeps the schema snapshot as it
@@ -472,7 +477,7 @@ them. View queries and policy conditions come back as `sql(...)`, the way Postgr
 prints them. Review the file before you commit it.
 
 `schema_filter = ["public", "auth"]` in `mizzle.toml` sets which schemas `pull` and `push`
-read. A foreign key to a table in a schema they do not read (`public.profiles` to
+read, on top of the schemas the latest snapshot already manages. A foreign key to a table in a schema they do not read (`public.profiles` to
 `auth.users`) is left alone like the objects in
 [Not managed by mizzle](#not-managed-by-mizzle): never dropped, and named in a warning.
 
