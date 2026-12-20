@@ -704,10 +704,6 @@ def cmd_pull(config: Config, args: Args) -> int:
             return live, previous
 
     snapshot, previous = asyncio.run(_with_driver(config, run))
-    for key, table in list(snapshot["tables"].items()):
-        if not table["columns"]:  # a Table needs a column: CREATE TABLE t () (G20)
-            print(f"warning: pull skips table {key} (it has no columns)", file=sys.stderr)
-            del snapshot["tables"][key]
     # The file's text first: a .mizzle file that cannot be written must not leave a recorded
     # migration behind (the next pull --update would then see nothing to do).
     if out.suffix == ".mizzle":

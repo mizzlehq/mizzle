@@ -82,6 +82,12 @@ def _unmanaged_relation(oid: str) -> str:
     )
 
 
+# A Table needs a column, so CREATE TABLE t () is not read (not managed, G20).
+_HAS_COLUMNS = (
+    f"EXISTS (SELECT 1 FROM pg_catalog.pg_attribute a WHERE a.attrelid {EQ} c.oid"
+    f" AND a.attnum {_GT} 0 AND NOT a.attisdropped)"
+)
+
 _TABLES = f"""
 SELECT c.oid, n.nspname AS schema, c.relname AS name,
        c.relrowsecurity AS rls, c.relforcerowsecurity AS rls_force,
@@ -94,7 +100,7 @@ LEFT JOIN pg_catalog.pg_class tc ON tc.oid {EQ} c.reltoastrelid
 -- A partitioned table reads as a plain one; its partitions and inheritance children are
 -- not read (not managed, K6-6), nor are an extension's tables (K6-3).
 WHERE c.relkind {_chars("r", "p")} AND n.nspname {EQ} ANY($1::pg_catalog.text[])
-  AND c.relname {NE} $2 AND NOT {_unmanaged_relation("c.oid")}
+  AND c.relname {NE} $2 AND NOT {_unmanaged_relation("c.oid")} AND {_HAS_COLUMNS}
 ORDER BY n.nspname, c.relname
 """
 
@@ -278,6 +284,11 @@ SELECT pg_catalog.concat(CASE WHEN c.relispartition THEN 'partition '
 FROM pg_catalog.pg_inherits i JOIN pg_catalog.pg_class c ON c.oid {EQ} i.inhrelid
 JOIN pg_catalog.pg_namespace n ON n.oid {EQ} c.relnamespace
 WHERE {_IN_SCHEMAS} AND c.relkind {_chars("r", "p", "f")}  -- not indexes (K4-10)
+UNION ALL
+SELECT pg_catalog.concat('table ', c.oid{_REL}, ' (it has no columns)')
+FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid {EQ} c.relnamespace
+WHERE c.relkind {_chars("r", "p")} AND {_IN_SCHEMAS} AND NOT c.relispartition
+  AND c.relname {NE} $2 AND NOT {_unmanaged_relation("c.oid")} AND NOT {_HAS_COLUMNS}
 UNION ALL
 SELECT pg_catalog.concat('grants on ', c.oid{_REL})
 FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid {EQ} c.relnamespace

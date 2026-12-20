@@ -2159,10 +2159,15 @@ async def test_pull_skips_a_table_without_columns(
     await execute(kit_url, "CREATE TABLE nocols (); CREATE TABLE t (id int PRIMARY KEY)")
     module = fresh_project(project, monkeypatch)
     assert await cli("pull") == 0
-    assert "warning: pull skips table public.nocols (it has no columns)" in capsys.readouterr().err
+    assert "warning: pull skips table nocols (it has no columns)" in capsys.readouterr().err
     assert "nocols" not in module.read_text()
     assert await cli("generate") == 0
     assert "No schema changes." in capsys.readouterr().out
+    # Introspection does not read it either, so push does not drop the table pull skipped.
+    assert await cli("migrate") == 0
+    capsys.readouterr()
+    assert await cli("push", "--dry-run") == 0
+    assert "nocols" not in capsys.readouterr().out
 
 
 async def test_drop_as_a_read_only_role(

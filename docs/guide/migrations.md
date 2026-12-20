@@ -171,8 +171,8 @@ After `migrate`, the next `generate` finds no changes.
 ## Not managed by mizzle
 
 Functions, triggers, domains, composite types, extensions, exclusion constraints,
-partitions and grants are left alone by `generate`, `push` and `pull`: they are never
-created, changed, dropped or reported as drift (`pull` names them in a warning, and reads a
+partitions, grants and tables with no columns are left alone by `generate`, `push` and
+`pull`: they are never created, changed, dropped or reported as drift (`pull` names them in a warning, and reads a
 partitioned table as a plain one). Write them in a custom migration:
 
 ```bash
