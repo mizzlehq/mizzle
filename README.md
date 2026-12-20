@@ -41,6 +41,11 @@ turns it into the Python module, so queries stay typed.
 
 **mizzle studio** opens your database in the browser to browse, filter and edit data.
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/mizzlehq/mizzle/main/docs/assets/studio-dark.png">
+  <img alt="mizzle studio showing the products table" src="https://raw.githubusercontent.com/mizzlehq/mizzle/main/docs/assets/studio-light.png">
+</picture>
+
 ## Quick look
 
 ```bash

@@ -402,6 +402,10 @@ await db.select().from_(Items).order_by(cosine_distance(Items.embedding, query))
 mizzle studio --read-only
 ```
 
+![mizzle studio showing the products table](assets/studio-light.png#only-light)
+![mizzle studio showing the products table](assets/studio-dark.png#only-dark)
+
+
 **typegen.** TypedDicts for rows, inserts and updates. [More](guide/integrations.md#typegen)
 
 ```bash

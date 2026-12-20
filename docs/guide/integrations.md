@@ -169,6 +169,9 @@ policies and roles: [Migrations](migrations.md#row-level-security-and-policies).
 
 ## mizzle studio
 
+![mizzle studio showing the products table](../assets/studio-light.png#only-light)
+![mizzle studio showing the products table](../assets/studio-dark.png#only-dark)
+
 ```bash
 pip install "mizzle[studio]"
 mizzle studio                 # opens the browser
