@@ -56,6 +56,10 @@ class Config:
     def dialect(self) -> Dialect:
         if self.dialect_name == "postgresql":
             return PostgresDialect()
+        if self.dialect_name == "sqlite":
+            from mizzle.dialects.sqlite import SQLiteDialect
+
+            return SQLiteDialect()
         raise MigrationError(f"unsupported dialect {self.dialect_name!r}")
 
     def url(self) -> str:
@@ -194,15 +198,17 @@ def _from_mapping(root: Path, data: dict[str, object], source: Path) -> Config:
     casing = data.get("casing")
     if casing not in (None, "snake_case"):
         raise MigrationError(f"{source}: casing must be 'snake_case'")
+    dialect = _str(data, "dialect", "postgresql", source)
+    default_schema = "main" if dialect == "sqlite" else "public"
     return Config(
         root=root,
         schema=schema,
         out=root / _str(data, "out", "migrations", source),
-        dialect_name=_str(data, "dialect", "postgresql", source),
+        dialect_name=dialect,
         url_env=_str(data, "url_env", "DATABASE_URL", source),
         casing=None if casing is None else "snake_case",
-        schema_filter=_str_list(data, "schema_filter", ["public"], source),
-        migrations_schema=_str(data, "migrations_schema", "public", source),
+        schema_filter=_str_list(data, "schema_filter", [default_schema], source),
+        migrations_schema=_str(data, "migrations_schema", default_schema, source),
         seed=root / _str(data, "seed", "seeds", source),
     )
 

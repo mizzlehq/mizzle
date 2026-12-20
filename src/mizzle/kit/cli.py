@@ -9,7 +9,6 @@ import copy
 import hashlib
 import importlib
 import json
-import logging
 import os
 import sys
 import uuid
@@ -40,6 +39,7 @@ from mizzle.kit.migrate import (
     apply_statements,
     baseline_present,
     history_complete,
+    migration_lock,
     partial_squash_message,
     pending_migrations,
     refuse_partial_squash,
@@ -50,12 +50,11 @@ from mizzle.kit.migrate import (
 )
 from mizzle.kit.snapshot import build_snapshot
 
-log = logging.getLogger("mizzle")
-
 
 class Args(Protocol):
     """Parsed arguments; each subcommand sets only its own options (see ``_parser``)."""
 
+    dialect: str | None
     command: str
     config: Path | None
     func: Callable[[Config, Args], int]
@@ -379,7 +378,9 @@ def _migrate_dry_run(config: Config, args: Args, directory: MigrationsDir) -> in
                     applied = {}
                 else:
                     raise
-            pending = pending_migrations(directory.migrations(), applied, args.to)
+            pending = pending_migrations(
+                directory.migrations(), applied, args.to, dialect=dialect.name
+            )
             # A baseline migrate would only record prints no SQL (K4-18).
             return [(m, await baseline_present(conn, dialect, m)) for m in pending]
 
@@ -445,7 +446,13 @@ def cmd_reset(config: Config, args: Args) -> int:
     if not migrations:
         print("No migrations to run.")
         return 0
-    host, database = _url_target(config.url())
+    if config.dialect_name == "sqlite":
+        from mizzle.dialects.sqlite.driver import database_path
+
+        database = database_path(config.url())
+        host = "sqlite"
+    else:
+        host, database = _url_target(config.url())
     if not database:
         # The driver would connect to ?dbname=, PGDATABASE or the user name instead, so the
         # name the user confirms could differ from the database dropped (B56).
@@ -463,7 +470,7 @@ def cmd_reset(config: Config, args: Args) -> int:
     # does not drop, so it fails the second time) could leave the database half reset.
     hand = _hand_written(directory)
     for migration in migrations:
-        if word := migration.transaction_control():
+        if word := migration.transaction_control(config.dialect_name):
             # Every migration runs inside reset's transaction; a COMMIT in one ended it, so
             # the drops stayed while reset reported a rollback (B52).
             raise MigrationError(
@@ -514,65 +521,58 @@ def cmd_reset(config: Config, args: Args) -> int:
 
     async def run(driver: Driver, dialect: Dialect) -> int:
         latest = directory.latest_snapshot()
-        async with driver.acquire() as conn:
-            await dialect.acquire_migration_lock(conn, args.lock_timeout)
-            try:
-                schemas = _schemas(config, latest)
-                live = await dialect.introspect(conn, schemas, list(latest.get("roles", {})))
-                managed_live = _managed_only(live, latest)
-                steps = diff(
-                    managed_live,
-                    empty_snapshot(config.dialect_name),
-                    no_renames,
-                    compare_expressions=False,
+        async with driver.acquire() as conn, migration_lock(conn, dialect, args.lock_timeout):
+            schemas = _schemas(config, latest)
+            live = await dialect.introspect(conn, schemas, list(latest.get("roles", {})))
+            managed_live = _managed_only(live, latest)
+            steps = diff(
+                managed_live,
+                empty_snapshot(config.dialect_name),
+                no_renames,
+                compare_expressions=False,
+            )
+
+            async def rerun(migration: Migration) -> None:
+                record = dialect.record_migration(
+                    config.migrations_schema, migration.name, migration.hash()
                 )
+                await apply_statements(conn, migration.statements(), record)
 
-                async def rerun(migration: Migration) -> None:
-                    record = dialect.record_migration(
-                        config.migrations_schema, migration.name, migration.hash()
-                    )
-                    await apply_statements(conn, migration.statements(), record)
-
-                try:
-                    async with conn.transaction():  # all drops, or none
-                        for statement in dialect.render(steps):
-                            await conn.execute(statement.sql, [])
-                        # The history table is not in the schema diff; always clear it so
-                        # every migration runs again even when its schema is not managed.
-                        await dialect.drop_migrations_table(conn, config.migrations_schema)
-                        await dialect.ensure_migrations_table(conn, config.migrations_schema)
-                        for migration in migrations[:first]:
-                            await rerun(migration)
-                except DatabaseError as exc:
-                    hint = (
-                        f" Hand-written SQL in {', '.join(hand)} may create objects reset "
-                        "does not drop; drop them by hand, or recreate the database."
-                        if hand
-                        else ""
-                    )
-                    raise MigrationError(
-                        f"reset failed and was rolled back; the database is unchanged: {exc}{hint}"
-                    ) from exc
-                for migration in migrations[:first]:  # printed once they are committed
-                    print(f"Applied {migration.name}")
-                for done, migration in enumerate(migrations[first:], first):
-                    try:
+            try:
+                async with conn.transaction():  # all drops, or none
+                    for statement in dialect.render(steps):
+                        await conn.execute(statement.sql, [])
+                    # The history table is not in the schema diff; always clear it so
+                    # every migration runs again even when its schema is not managed.
+                    await dialect.drop_migrations_table(conn, config.migrations_schema)
+                    await dialect.ensure_migrations_table(conn, config.migrations_schema)
+                    for migration in migrations[:first]:
                         await rerun(migration)
-                    except DatabaseError as exc:
-                        raise MigrationError(
-                            f"reset dropped the managed objects and re-ran {done} "
-                            f"migration(s), then {migration.name} failed: {exc}. The database "
-                            "is partly reset: a statement that cannot run in a transaction "
-                            "cannot be rolled back. Fix the cause, then run `mizzle migrate` "
-                            "to apply the rest"
-                        ) from exc
-                    print(f"Applied {migration.name}")
-                return len(migrations)
-            finally:
+            except DatabaseError as exc:
+                hint = (
+                    f" Hand-written SQL in {', '.join(hand)} may create objects reset "
+                    "does not drop; drop them by hand, or recreate the database."
+                    if hand
+                    else ""
+                )
+                raise MigrationError(
+                    f"reset failed and was rolled back; the database is unchanged: {exc}{hint}"
+                ) from exc
+            for migration in migrations[:first]:  # printed once they are committed
+                print(f"Applied {migration.name}")
+            for done, migration in enumerate(migrations[first:], first):
                 try:
-                    await dialect.release_migration_lock(conn)
-                except Exception:  # the connection may be broken; the lock dies with it
-                    log.warning("could not release the migration lock", exc_info=True)
+                    await rerun(migration)
+                except DatabaseError as exc:
+                    raise MigrationError(
+                        f"reset dropped the managed objects and re-ran {done} "
+                        f"migration(s), then {migration.name} failed: {exc}. The database "
+                        "is partly reset: a statement that cannot run in a transaction "
+                        "cannot be rolled back. Fix the cause, then run `mizzle migrate` "
+                        "to apply the rest"
+                    ) from exc
+                print(f"Applied {migration.name}")
+            return len(migrations)
 
     applied = asyncio.run(_with_driver(config, run))
     print(f"Reset: applied {applied} migration(s).")
@@ -674,7 +674,13 @@ def cmd_push(config: Config, args: Args) -> int:
                     raise MigrationError("push changes the database directly; pass --force")
                 if not _confirm("Apply these changes?"):
                     return 1
-            await apply_statements(conn, statements)
+            if dialect.name == "sqlite":
+                async with migration_lock(conn, dialect, 60):
+                    if live != await dialect.introspect(conn, ["main"]):
+                        raise MigrationError("SQLite schema changed during push, run push again")
+                    await apply_statements(conn, statements)
+            else:
+                await apply_statements(conn, statements)
         print(f"Applied {len(steps)} change(s).")
         return 0
 
@@ -928,7 +934,10 @@ def cmd_info(config: Config, args: Args) -> int:
     async def inspect(driver: Driver, dialect: Dialect) -> tuple[str, dict[str, str], list[Step]]:
         async with driver.acquire() as conn:
             [row] = await conn.fetch_dicts(
-                "SELECT pg_catalog.current_setting('server_version') AS v", []
+                "SELECT sqlite_version() AS v"
+                if dialect.name == "sqlite"
+                else "SELECT pg_catalog.current_setting('server_version') AS v",
+                [],
             )
             latest = _latest(directory, dialect)
             try:
@@ -960,7 +969,8 @@ def cmd_info(config: Config, args: Args) -> int:
         partial = None
     except MigrationError as exc:  # migrate refuses this state; say so here too (B62)
         partial = str(exc)
-    print(f"  database:    PostgreSQL {version}")
+    engine = "SQLite" if config.dialect_name == "sqlite" else "PostgreSQL"
+    print(f"  database:    {engine} {version}")
     print(f"  applied:     {len(migrations) - pending} applied, {pending} pending")
     if changed:
         print(f"  changed:     {len(changed)} applied migration(s) edited after they were applied")
@@ -1008,12 +1018,29 @@ def cmd_typegen(config: Config, args: Args) -> int:
     return 0
 
 
+def _schema_dialect(args: Args) -> str:
+    if args.dialect:
+        return args.dialect
+    if args.config or Path("mizzle.toml").exists():
+        return load_config(args.config).dialect_name
+    if Path("pyproject.toml").exists():
+        from mizzle.kit.config import load_toml
+
+        tool = load_toml(Path("pyproject.toml")).get("tool")
+        if isinstance(tool, dict) and "mizzle" in tool:
+            return load_config().dialect_name
+    return "postgresql"
+
+
 def cmd_schema(args: Args) -> int:
     from mizzle.kit.dsl import to_python
 
     source = Path(args.file)
     out = Path(args.out) if args.out else source.with_suffix(".py")
-    out.write_text(to_python(source.read_text(encoding="utf-8"), str(source)), encoding="utf-8")
+    out.write_text(
+        to_python(source.read_text(encoding="utf-8"), str(source), dialect=_schema_dialect(args)),
+        encoding="utf-8",
+    )
     print(f"Wrote {out}")
     return 0
 
@@ -1022,13 +1049,15 @@ def cmd_format(args: Args) -> int:
     from mizzle.kit.dsl import format_mizzle
 
     if args.files == ["-"]:  # stdin to stdout, for editors
-        sys.stdout.write(format_mizzle(sys.stdin.read(), "stdin.mizzle"))
+        sys.stdout.write(
+            format_mizzle(sys.stdin.read(), "stdin.mizzle", dialect=_schema_dialect(args))
+        )
         return 0
     changed: list[str] = []
     for name in args.files:
         path = Path(name)
         text = path.read_text(encoding="utf-8")
-        formatted = format_mizzle(text, name)
+        formatted = format_mizzle(text, name, dialect=_schema_dialect(args))
         if formatted != text:
             changed.append(name)
             if not args.check:
@@ -1051,12 +1080,18 @@ def cmd_init(args: Args) -> int:
         schema_file=Path(args.schema),
         out=args.out or "migrations",
         url_env=args.url_env,
+        dialect=args.dialect or "postgresql",
         in_pyproject=args.pyproject,
         force=args.force,
     ):
         print(f"  {line}")
+    example = (
+        "sqlite:///app.db"
+        if args.dialect == "sqlite"
+        else "postgresql://user:password@localhost:5432/db"
+    )
     print(
-        f"\nNext:\n  export {args.url_env}=postgresql://user:password@localhost:5432/db\n"
+        f"\nNext:\n  export {args.url_env}={example}\n"
         "  mizzle generate   # write the first migration from your schema\n"
         "  mizzle migrate    # apply it"
     )
@@ -1103,6 +1138,7 @@ def _parser() -> argparse.ArgumentParser:
         p.add_argument("--allow-data-loss", action="store_true")
 
     p = sub.add_parser("init", help="set up mizzle in this project")
+    p.add_argument("--dialect", choices=("postgresql", "sqlite"))
     p.add_argument("--schema", default="db/schema.py", help="schema module file to create")
     p.add_argument("--out", default="migrations", help="migrations folder")
     p.add_argument("--url-env", default="DATABASE_URL", help="env var with the database URL")
@@ -1190,11 +1226,13 @@ def _parser() -> argparse.ArgumentParser:
     p.set_defaults(func=cmd_typegen)
 
     p = sub.add_parser("schema", help="write a Python schema module from a .mizzle file")
+    p.add_argument("--dialect", choices=("postgresql", "sqlite"))
     p.add_argument("file", help="the .mizzle file")
     p.add_argument("--out", help="where to write it (default: the same name, .py)")
     p.set_defaults(func=cmd_schema)
 
     p = sub.add_parser("format", help="format .mizzle files")
+    p.add_argument("--dialect", choices=("postgresql", "sqlite"))
     p.add_argument("files", nargs="+", help="the .mizzle files; - reads stdin, writes stdout")
     p.add_argument("--check", action="store_true", help="change nothing; exit 1 if one would")
     p.set_defaults(func=cmd_format)

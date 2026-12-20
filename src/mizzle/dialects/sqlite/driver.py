@@ -10,6 +10,7 @@ import time
 from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager, closing, suppress
+from pathlib import Path
 from typing import Never, cast, final
 from urllib.parse import unquote
 
@@ -37,6 +38,8 @@ _ERRORS: dict[int, type[DatabaseError]] = {
 
 def database_path(url: str) -> str:
     # Three slashes for a relative path, four for an absolute path.
+    if url.partition("://")[0].lower() != "sqlite":
+        raise QueryError("SQLite requires a sqlite:/// database URL")
     suffix = url.partition("://")[2]
     if suffix == ":memory:":
         return suffix
@@ -203,7 +206,7 @@ class SQLiteConnection:
     ) -> AsyncGenerator[None]:
         if isolation not in (None, "serializable"):
             raise QueryError("SQLite supports serializable transactions")
-        nested = self._depth > 0
+        nested = self._depth > 0 or self._db.in_transaction
         name = f"mizzle_{self._depth}"
         enable_readonly = readonly and (await self.fetch("PRAGMA query_only", []))[0][0] == 0
         try:
@@ -227,6 +230,53 @@ class SQLiteConnection:
         finally:
             if enable_readonly:
                 await self.execute("PRAGMA query_only = OFF", [])
+
+    async def studio_query(
+        self, sql: str, limit: int, readonly: bool
+    ) -> tuple[list[str], list[Row]]:
+        """Bound SQL editor results and keep the editor in its configured database."""
+
+        def authorize(
+            action: int, arg: str | None, value: str | None, _db: str | None, _source: str | None
+        ) -> int:
+            if action in (sqlite3.SQLITE_ATTACH, sqlite3.SQLITE_DETACH):
+                return sqlite3.SQLITE_DENY
+            if action == sqlite3.SQLITE_PRAGMA:
+                allowed = {
+                    "table_info",
+                    "table_xinfo",
+                    "index_list",
+                    "index_info",
+                    "index_xinfo",
+                    "foreign_key_list",
+                    "foreign_key_check",
+                    "database_list",
+                    "compile_options",
+                    "integrity_check",
+                    "quick_check",
+                }
+                if (arg or "").lower() in allowed or value is None:
+                    return sqlite3.SQLITE_OK
+                return sqlite3.SQLITE_DENY
+            if readonly and action not in (
+                sqlite3.SQLITE_SELECT,
+                sqlite3.SQLITE_READ,
+                sqlite3.SQLITE_FUNCTION,
+                sqlite3.SQLITE_RECURSIVE,
+            ):
+                return sqlite3.SQLITE_DENY
+            return sqlite3.SQLITE_OK
+
+        def run() -> tuple[list[str], list[Row]]:
+            self._db.set_authorizer(authorize)
+            try:
+                with closing(self._db.execute(sql)) as cursor:
+                    keys = [field[0] for field in cursor.description or ()]
+                    return keys, cast(list[Row], cursor.fetchmany(limit))
+            finally:
+                self._db.set_authorizer(None)
+
+        return await self._run(sql, run)
 
     async def reset(self) -> None:
         if self._db.in_transaction:
@@ -260,18 +310,26 @@ class SQLiteDriver:
         url: str,
         *,
         cache: int,
+        readonly: bool = False,
         query_timeout: float | None,
         acquire_timeout: float | None,
         connect_timeout: float,
         on_connect: Callable[[Connection], Awaitable[None]] | None,
     ) -> SQLiteDriver:
         path = database_path(url)
+        uri = readonly and path != ":memory:"
+        if uri:
+            path = Path(path).absolute().as_uri() + "?mode=ro"
         worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="mizzle-sqlite")
 
         def open_db() -> sqlite3.Connection:
             try:
                 return sqlite3.connect(
-                    path, isolation_level=None, cached_statements=cache, timeout=connect_timeout
+                    path,
+                    uri=uri,
+                    isolation_level=None,
+                    cached_statements=cache,
+                    timeout=connect_timeout,
                 )
             except sqlite3.Error as exc:
                 raise ConnectionError("could not open SQLite database", original=exc) from None

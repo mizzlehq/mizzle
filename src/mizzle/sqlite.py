@@ -16,6 +16,7 @@ from mizzle.db import Database
 from mizzle.dialects.sqlite import SQLiteDialect
 from mizzle.dialects.sqlite.compiler import encode_json
 from mizzle.dialects.sqlite.ddl import create_statements
+from mizzle.dialects.sqlite.types import custom
 from mizzle.kit.snapshot import build_snapshot
 
 __all__ = [
@@ -23,10 +24,12 @@ __all__ = [
     "blob",
     "boolean",
     "create_all",
+    "custom",
     "date",
     "integer",
     "json",
     "real",
+    "serial",
     "text",
     "timestamp",
 ]
@@ -37,12 +40,19 @@ class _Integer(Column[int | None]):
     @override
     def has_default(self) -> bool:
         # A single INTEGER PRIMARY KEY is SQLite's rowid alias.
-        return self.is_primary_key or super().has_default
+        storage = self.table.__table__.storage if self.table is not None else None
+        rowid = not storage or storage.get("without_rowid") != "true"
+        return (self.is_primary_key and rowid) or super().has_default
 
 
 def integer(name: str | None = None) -> Column[int | None]:
     """Signed 64-bit integer. A primary key may be omitted on insert."""
     return _Integer("bigint", (int,), name)
+
+
+def serial(name: str | None = None) -> Column[int | None]:
+    """Use with primary_key() to request SQLite AUTOINCREMENT and prevent ID reuse."""
+    return _Integer("bigserial", (int,), name)
 
 
 def boolean(name: str | None = None) -> Column[bool | None]:
@@ -74,7 +84,11 @@ def date(name: str | None = None) -> Column[_date | None]:
         return value.isoformat()
 
     column = Column[_date | None](
-        "text", (_date,), name, encoder=encode, decoder=lambda v: _date.fromisoformat(str(v))
+        "date",
+        (_date,),
+        name,
+        encoder=encode,
+        decoder=lambda v: _date.fromisoformat(str(v)),
     )
     column.json_decoder = lambda v: v
     return column
@@ -97,7 +111,9 @@ def timestamp(name: str | None = None, *, tz: bool = False) -> Column[datetime |
             return stamp
         return stamp.astimezone(UTC) if stamp.tzinfo else stamp.replace(tzinfo=UTC)
 
-    column = Column[datetime | None]("text", (datetime,), name, encoder=encode, decoder=decode)
+    column = Column[datetime | None](
+        "timestamptz" if tz else "timestamp", (datetime,), name, encoder=encode, decoder=decode
+    )
     column.json_decoder = lambda v: v
     return column
 
@@ -107,7 +123,7 @@ class json[T](Column[T | None]):
 
     def __init__(self, name: str | None = None) -> None:
         super().__init__(
-            "text",
+            "json text",
             None,
             name,
             encoder=encode_json,

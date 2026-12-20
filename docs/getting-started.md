@@ -8,7 +8,8 @@ pip install "mizzle[pydantic]"   # Pydantic models from your tables
 pip install "mizzle[studio]"     # mizzle studio, the data browser
 ```
 
-mizzle needs Python 3.12+ and PostgreSQL 14+.
+mizzle needs Python 3.12+. This walkthrough uses PostgreSQL 14+. For local files
+and in-memory databases, see the [SQLite guide](guide/sqlite.md).
 
 ## Set up a project
 

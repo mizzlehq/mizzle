@@ -34,7 +34,7 @@ from mizzle.dialects.postgres.ddl import enum_type
 # The decorators of config()/query() and View.query too (K4-15).
 _RESERVED_ATTRS = {
     *("config", "from_db", "sql", "one", "many", "Column", "Any", *pg.__all__),
-    *("classmethod", "override", "query"),
+    *("classmethod", "override", "query", "blob"),
 }
 
 _SIMPLE_TYPES = {
@@ -224,6 +224,20 @@ class _SchemaWriter:
         return var
 
     def factory(self, sql_type: str, kwargs: str, *, custom: bool = False) -> str:
+        if self.snapshot["dialect"] == "sqlite":
+            from mizzle.dialects.sqlite.types import builder_name
+
+            builder = builder_name(sql_type)
+            if builder is None:
+                self.pg_imports.add("custom")
+                return f"custom({sql_type!r}{', ' + kwargs if kwargs else ''})"
+            if builder == "timestamptz":
+                builder = "timestamp"
+                kwargs = "tz=True" + (", " + kwargs if kwargs else "")
+            self.pg_imports.add(builder)
+            if builder == "json":
+                builder = "json[object]"
+            return f"{builder}({kwargs})"
         if custom:
             self.pg_imports.add("custom")
             return f"custom({sql_type!r}{', ' + kwargs if kwargs else ''})"
@@ -560,7 +574,7 @@ class _SchemaWriter:
         for k, table in self.snapshot["tables"].items():
             attrs = self.attrs[k]
             kw = f"name={table['name']!r}"
-            if table["schema"] != "public":
+            if table["schema"] != ("main" if self.snapshot["dialect"] == "sqlite" else "public"):
                 kw += f", schema={table['schema']!r}"
             if comment := table.get("comment"):
                 kw += f", comment={comment!r}"
@@ -670,7 +684,8 @@ class _SchemaWriter:
             mizzle_names.add("Constraint")
         header.append(f"from mizzle import {', '.join(sorted(mizzle_names))}")
         if self.pg_imports:
-            header.append(f"from mizzle.pg import {', '.join(sorted(self.pg_imports))}")
+            module = "sqlite" if self.snapshot["dialect"] == "sqlite" else "pg"
+            header.append(f"from mizzle.{module} import {', '.join(sorted(self.pg_imports))}")
         return "\n".join(header) + "\n\n\n" + body + "\n"
 
 

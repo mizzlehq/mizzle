@@ -383,11 +383,3 @@ async def test_sqlite_temporal_types() -> None:
         assert await db.select(Events.day).from_(Events).where(eq(Events.starts, start)) == [(day,)]
         with pytest.raises(QueryError):
             await db.insert(Events).values(day=day, starts=start.replace(tzinfo=None))
-
-
-async def test_sqlite_migrations_unsupported(lite: Database, tmp_path: Path) -> None:
-    from mizzle.core.errors import MigrationError
-    from mizzle.kit import migrate
-
-    with pytest.raises(MigrationError, match="sqlite"):
-        await migrate(lite, tmp_path)

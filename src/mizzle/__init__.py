@@ -1,4 +1,4 @@
-"""mizzle: a fully typed async ORM for PostgreSQL."""
+"""mizzle: a fully typed async ORM for PostgreSQL and SQLite."""
 
 from mizzle.core.errors import (
     AfterCommitError,

@@ -3,54 +3,78 @@
 from __future__ import annotations
 
 from mizzle.core.errors import SchemaError
-from mizzle.core.snapshot import ColumnSnap, Snapshot, TableSnap
+from mizzle.core.snapshot import ColumnSnap, IndexSnap, Snapshot, TableSnap
 from mizzle.dialects.sqlite.compiler import SQLiteCompiler
+from mizzle.dialects.sqlite.types import builder_name
 
-_quote = SQLiteCompiler().quote
-
-
-def _names(names: list[str]) -> str:
-    return "(" + ", ".join(_quote(n) for n in names) + ")"
+quote = SQLiteCompiler().quote
 
 
-def _column(c: ColumnSnap) -> str:
+def names_sql(names: list[str]) -> str:
+    return "(" + ", ".join(quote(n) for n in names) + ")"
+
+
+def column_sql(c: ColumnSnap, primary: str | None = None) -> str:
     if "identity" in c or "comment" in c:
         raise SchemaError("SQLite does not support identity clauses or column comments")
-    text = f"{_quote(c['name'])} {c['type']}"
+
+    declared = c["type"]
+    # A custom declared type is a single name, never SQL clauses.
+    text = f"{quote(c['name'])} {declared if builder_name(declared) else quote(declared)}"
+    if c["type"] == "INTEGER AUTOINCREMENT":
+        if primary is None:
+            raise SchemaError("SQLite serial() requires a single-column primary key")
+        text = f"{quote(c['name'])} INTEGER CONSTRAINT {quote(primary)} PRIMARY KEY AUTOINCREMENT"
     if c["not_null"]:
         text += " NOT NULL"
     if c["default"] is not None:
         text += f" DEFAULT ({c['default']})"
     if collation := c.get("collation"):
-        text += f" COLLATE {_quote(collation)}"
+        text += f" COLLATE {quote(collation)}"
     if generated := c.get("generated"):
         mode = "STORED" if generated["stored"] else "VIRTUAL"
         text += f" GENERATED ALWAYS AS ({generated['expression']}) {mode}"
     return text
 
 
-def _table(table: TableSnap) -> str:
-    if any(key in table for key in ("comment", "rls", "policies", "options", "unlogged")):
+def create_table(table: TableSnap, *, strict: bool = False) -> str:
+    if any(key in table for key in ("comment", "rls", "policies", "unlogged")):
         raise SchemaError(f"unsupported SQLite table options on {table['name']}")
-    parts = [_column(c) for c in table["columns"].values()]
-    if pk := table["primary_key"]:
+    flags = table.get("options", {})
+    if any(k not in ("strict", "without_rowid") or v != "true" for k, v in flags.items()):
+        raise SchemaError("SQLite storage supports strict=True and without_rowid=True")
+    if "without_rowid" in flags and not table["primary_key"]:
+        raise SchemaError("SQLite WITHOUT ROWID requires a primary key")
+    if "strict" in flags and any(
+        c["type"] not in ("INTEGER", "INTEGER AUTOINCREMENT", "INT", "TEXT", "BLOB", "REAL", "ANY")
+        for c in table["columns"].values()
+    ):
+        raise SchemaError("SQLite STRICT tables require native storage types")
+    suffix = " " + ", ".join(k.upper().replace("_", " ") for k in sorted(flags)) if flags else ""
+    pk = table["primary_key"]
+    parts = [
+        column_sql(c, pk["name"] if pk and pk["columns"] == [c["name"]] else None)
+        for c in table["columns"].values()
+    ]
+    if pk:
         if pk.get("deferrable"):
             raise SchemaError("SQLite cannot defer primary keys")
-        parts.append(f"CONSTRAINT {_quote(pk['name'])} PRIMARY KEY {_names(pk['columns'])}")
+        if not any(c["type"] == "INTEGER AUTOINCREMENT" for c in table["columns"].values()):
+            parts.append(f"CONSTRAINT {quote(pk['name'])} PRIMARY KEY {names_sql(pk['columns'])}")
     for unique in table["uniques"].values():
         if unique.get("deferrable") or unique.get("nulls_not_distinct"):
             raise SchemaError("unsupported SQLite unique constraint")
-        parts.append(f"CONSTRAINT {_quote(unique['name'])} UNIQUE {_names(unique['columns'])}")
+        parts.append(f"CONSTRAINT {quote(unique['name'])} UNIQUE {names_sql(unique['columns'])}")
     for check in table["checks"].values():
         if check.get("not_valid"):
             raise SchemaError("SQLite cannot defer check validation")
-        parts.append(f"CONSTRAINT {_quote(check['name'])} CHECK ({check['expression']})")
+        parts.append(f"CONSTRAINT {quote(check['name'])} CHECK ({check['expression']})")
     for fk in table["foreign_keys"].values():
         if fk["ref_schema"] != "main" or fk.get("not_valid"):
             raise SchemaError("unsupported SQLite foreign key")
         clause = (
-            f"CONSTRAINT {_quote(fk['name'])} FOREIGN KEY {_names(fk['columns'])} "
-            f"REFERENCES {_quote(fk['ref_table'])} {_names(fk['ref_columns'])}"
+            f"CONSTRAINT {quote(fk['name'])} FOREIGN KEY {names_sql(fk['columns'])} "
+            f"REFERENCES {quote(fk['ref_table'])} {names_sql(fk['ref_columns'])}"
         )
         for event, action in (("DELETE", fk["on_delete"]), ("UPDATE", fk["on_update"])):
             if action:
@@ -62,7 +86,8 @@ def _table(table: TableSnap) -> str:
             if fk.get("initially_deferred"):
                 clause += " INITIALLY DEFERRED"
         parts.append(clause)
-    return f"CREATE TABLE IF NOT EXISTS {_quote(table['name'])} ({', '.join(parts)})"
+    guard = "" if strict else "IF NOT EXISTS "
+    return f"CREATE TABLE {guard}{quote(table['name'])} ({', '.join(parts)}){suffix}"
 
 
 def create_statements(snapshot: Snapshot) -> list[str]:
@@ -74,6 +99,8 @@ def create_statements(snapshot: Snapshot) -> list[str]:
 
     def reserve(name: str) -> None:
         key = name.lower()
+        if key == "__mizzle_migrations":
+            raise SchemaError("reserved SQLite migration table name")
         if key in names:
             raise SchemaError(f"duplicate SQLite table or index name {name!r}")
         names.add(key)
@@ -81,16 +108,18 @@ def create_statements(snapshot: Snapshot) -> list[str]:
     statements: list[str] = []
     for table in snapshot["tables"].values():
         reserve(table["name"])
-        statements.append(_table(table))
+        statements.append(create_table(table))
         for index in table["indexes"].values():
             reserve(index["name"])
-            if any(k in index for k in ("method", "opclasses", "options", "nulls_not_distinct")):
-                raise SchemaError(f"unsupported SQLite index options on {index['name']}")
-            unique = "UNIQUE " if index["unique"] else ""
-            keys = index.get("expression") or ", ".join(_quote(n) for n in index["columns"])
-            tail = f" WHERE {index['where']}" if index["where"] else ""
-            statements.append(
-                f"CREATE {unique}INDEX IF NOT EXISTS {_quote(index['name'])} "
-                f"ON {_quote(table['name'])} ({keys}){tail}"
-            )
+            statements.append(create_index(table["name"], index))
     return statements
+
+
+def create_index(table: str, index: IndexSnap, *, strict: bool = False) -> str:
+    if any(k in index for k in ("method", "opclasses", "options", "nulls_not_distinct")):
+        raise SchemaError(f"unsupported SQLite index options on {index['name']}")
+    unique = "UNIQUE " if index["unique"] else ""
+    keys = index.get("expression") or ", ".join(quote(n) for n in index["columns"])
+    tail = f" WHERE {index['where']}" if index["where"] else ""
+    guard = "" if strict else "IF NOT EXISTS "
+    return f"CREATE {unique}INDEX {guard}{quote(index['name'])} ON {quote(table)} ({keys}){tail}"

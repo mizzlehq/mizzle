@@ -108,7 +108,12 @@ export function App() {
               <DataGrid table={table} readOnly={readOnly} />
             </TabsContent>
             <TabsContent value="structure" className="min-h-0 flex-1 overflow-auto">
-              <StructureView table={table} readOnly={readOnly} onChanged={() => void load()} />
+              <StructureView
+                sqlite={meta?.dialect === "sqlite"}
+                table={table}
+                readOnly={readOnly}
+                onChanged={() => void load()}
+              />
             </TabsContent>
           </Tabs>
         ) : (
@@ -120,6 +125,7 @@ export function App() {
       {createOpen && (
         <DdlDialog
           kind="create_table"
+          sqlite={meta?.dialect === "sqlite"}
           schema={newTableSchema(meta?.schemas ?? [], table)}
           schemas={meta?.schemas}
           table=""

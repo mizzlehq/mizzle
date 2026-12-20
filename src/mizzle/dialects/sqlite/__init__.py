@@ -2,27 +2,22 @@
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 
 from mizzle.core.errors import QueryError, SchemaError
 from mizzle.core.naming import Casing
 from mizzle.core.schema.column import MISSING, ColumnBase
+from mizzle.core.snapshot import Snapshot
 from mizzle.core.sql.nodes import Node
 from mizzle.dialects.base import Connection, ResetMode
 from mizzle.dialects.sqlite.compiler import SQLiteCompiler
 from mizzle.dialects.sqlite.driver import SQLiteDriver
-
-_STORAGE = {
-    "bigint": "INTEGER",
-    "integer": "INTEGER",
-    "boolean": "INTEGER",
-    "text": "TEXT",
-    "real": "REAL",
-    "blob": "BLOB",
-}
+from mizzle.dialects.sqlite.introspect import introspect
+from mizzle.dialects.sqlite.migrations import SQLiteMigrations
+from mizzle.dialects.sqlite.types import STORAGE, custom
 
 
-class SQLiteDialect:
+class SQLiteDialect(SQLiteMigrations):
     name: str = "sqlite"
     default_schema: str = "main"
 
@@ -43,6 +38,7 @@ class SQLiteDialect:
         server_settings: Mapping[str, str] | None = None,
         connect_timeout: float = 10.0,
         acquire_timeout: float | None = 30.0,
+        readonly: bool = False,
     ) -> SQLiteDriver:
         del pool_size, pool_min_size, max_idle  # A single persistent connection per Database.
         if server_settings or reset_connections != "auto":
@@ -54,14 +50,17 @@ class SQLiteDialect:
             acquire_timeout=acquire_timeout,
             connect_timeout=connect_timeout,
             on_connect=on_connect,
+            readonly=readonly,
         )
 
     def column_type(self, column: ColumnBase) -> str:
-        if column.enum is not None or column.item is not None or column.sql_type not in _STORAGE:
+        if isinstance(column, custom):
+            return column.sql_type
+        if column.enum is not None or column.item is not None or column.sql_type not in STORAGE:
             raise SchemaError(
                 f"unsupported SQLite type for {column.qualified_name}: {column.sql_type}"
             )
-        return _STORAGE[column.sql_type]
+        return STORAGE[column.sql_type]
 
     def column_default(self, column: ColumnBase, casing: Casing | None) -> str | None:
         value = column.default_value
@@ -80,3 +79,39 @@ class SQLiteDialect:
 
     def truncate_name(self, name: str) -> str:
         return name
+
+    def normalize_type(self, sql_type: str) -> str:
+        return sql_type.upper()
+
+    def same_type(self, a: str, b: str) -> bool:
+        return self.normalize_type(a) == self.normalize_type(b)
+
+    def normalize_default(self, text: str | None, column_type: str | None = None) -> str | None:
+        del column_type
+        return text
+
+    async def normalize_snapshot(self, conn: Connection, snapshot: Snapshot) -> Snapshot:
+        del conn
+        return snapshot
+
+    async def skipped_objects(self, conn: Connection, schemas: Sequence[str]) -> list[str]:
+        del schemas
+        return [
+            f"{kind} {name}"
+            for kind, name in await conn.fetch(
+                "SELECT type,name FROM sqlite_schema WHERE type IN ('view','trigger')", []
+            )
+        ]
+
+    async def introspect(
+        self,
+        conn: Connection,
+        schemas: Sequence[str],
+        roles: Sequence[str] = (),
+        *,
+        references: Sequence[str] | None = None,
+    ) -> Snapshot:
+        del references
+        if roles:
+            raise SchemaError("SQLite does not support database roles")
+        return await introspect(conn, schemas)

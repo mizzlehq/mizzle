@@ -76,7 +76,7 @@ nav:
   - Getting started: getting-started.md
   - All features: features.md
   - Guide:
-      - SQLite preview: guide/sqlite.md
+      - SQLite: guide/sqlite.md
       - Schema: guide/schema.md
       - Schema language: guide/schema-language.md
       - Queries: guide/queries.md

@@ -6,9 +6,10 @@ them, and leaves the rest to SQL you write.
 ## Databases and async support
 
 mizzle talks to PostgreSQL 15 to 19 through asyncpg (14 still works, but CI no longer
-tests it: its support ended in November 2026). The [SQLite preview](guide/sqlite.md) supports Python
-models, initial table creation and async queries. Migrations, the schema language and
-Studio require PostgreSQL. MySQL and synchronous queries are unsupported. From
+tests it: its support ended in November 2026). [SQLite](guide/sqlite.md) supports queries,
+migrations, schema push and pull, the schema language and Studio. It manages tables
+and indexes in the main database. Views, triggers and virtual tables need custom SQL.
+MySQL and synchronous queries are unsupported. From
 synchronous code, run the query in an event loop.
 
 ```python

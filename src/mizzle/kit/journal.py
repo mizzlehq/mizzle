@@ -125,9 +125,21 @@ class Migration:
     def statements(self) -> list[Statement]:
         return parse_sql(self.sql())
 
-    def transaction_control(self) -> str | None:
+    def transaction_control(self, dialect: str = "postgresql") -> str | None:
         """The first COMMIT, BEGIN... in the migration. Each statement is read on its own:
         a breakpoint ends one even without a ';' before it (K4-17)."""
+        if dialect == "sqlite":
+            from mizzle.dialects.sqlite.migrations import forbidden_command, split_sql
+
+            return next(
+                (
+                    w
+                    for s in self.statements()
+                    for sql in split_sql(s.sql)
+                    if (w := forbidden_command(sql))
+                ),
+                None,
+            )
         return next((w for s in self.statements() if (w := transaction_control(s.sql))), None)
 
     def snapshot(self) -> Snapshot:

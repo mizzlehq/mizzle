@@ -67,7 +67,7 @@ from mizzle.core.snapshot import ColumnSnap, EnumSnap, TableSnap
 from mizzle.dialects.base import Connection, Dialect, Driver
 from mizzle.dialects.postgres.ddl import SERIAL_TYPES, enum_type, literal, quote
 from mizzle.kit.config import Config
-from mizzle.kit.migrate import apply_statements
+from mizzle.kit.migrate import apply_statements, migration_lock
 from mizzle.kit.sqltext import first_token, split_statements
 from mizzle.studio.ddl import build_steps, statement_rows
 
@@ -235,6 +235,20 @@ class Studio:
     saved: dict[str, str] = field(default_factory=dict)
     state_path: Path | None = None
 
+    @property
+    def sqlite(self) -> bool:
+        return self.dialect.name == "sqlite"
+
+    def grid_projection(self, table: TableSnap, base: Mapping[str, str]) -> str:
+        if self.sqlite:
+            return ", ".join(quote(c) for c in table["columns"])
+        return _row_sql(base, self.text_columns(table))
+
+    def grid_row(self, table: TableSnap, row: Row) -> JSON:
+        if self.sqlite:
+            return {name: jsonable(v) for name, v in zip(table["columns"], row, strict=True)}
+        return _row_json(cast(str, row[0]))
+
     def pool(self) -> Driver:
         if self.driver is None:
             raise StudioError("not connected", 503)
@@ -249,7 +263,7 @@ class Studio:
                     await self.dialect.introspect(conn, [s], references=self.schemas)
                     for s in self.schemas
                 ]
-                rows = await conn.fetch_dicts(_BASE_TYPES, [self.schemas])
+                rows = [] if self.sqlite else await conn.fetch_dicts(_BASE_TYPES, [self.schemas])
             self.tables = {
                 (t["schema"], t["name"]): t for s in snapshots for t in s["tables"].values()
             }
@@ -290,6 +304,8 @@ class Studio:
         """For a read: the cached table, re-read when its columns changed outside Studio. A
         stale type decoded a column changed to jsonb as JSON, and saving that wrote numbers
         back as strings (S5-4)."""
+        if self.sqlite:
+            return await self.table(schema, name, fresh=True)
         table, base = await self.table(schema, name)
         async with self.pool().acquire() as conn, conn.transaction(readonly=True):
             rows = await conn.fetch_dicts(f"{_BASE_TYPES} AND c.relname {_EQ} $2", [[schema], name])
@@ -299,6 +315,8 @@ class Studio:
 
     def read_only_columns(self, table: TableSnap) -> list[str]:
         """Composite columns: the grid shows them, but does not write them (S5-2)."""
+        if self.sqlite:
+            return [n for n, c in table["columns"].items() if "generated" in c]
         composites = self.composites.get((table["schema"], table["name"]), [])
         return [c for c in table["columns"] if c in composites]
 
@@ -516,9 +534,29 @@ WHERE t.typtype OPERATOR(pg_catalog.<>) 'd' AND t.typcategory OPERATOR(pg_catalo
 _JSON_TYPE = re.compile(r"jsonb?")
 
 
-def _param(params: list[object], type_name: str, value: object, base: str) -> str:
+def _param(
+    params: list[object], type_name: str, value: object, base: str, sqlite: bool = False
+) -> str:
     """``value`` cast to ``type_name``: the column's type for a value written,
     ``_compared_type`` for one compared."""
+    if sqlite:
+        if isinstance(value, dict | list):
+            value = json.dumps(value)
+        if base == "BLOB" and isinstance(value, str):
+            if not value.startswith("\\x"):
+                raise StudioError("enter binary values as hexadecimal with a backslash-x prefix")
+            try:
+                value = bytes.fromhex(value[2:])
+            except ValueError:
+                raise StudioError("invalid hexadecimal value") from None
+        if (
+            base.startswith("BOOL")
+            and isinstance(value, str)
+            and value.lower() in ("true", "false")
+        ):
+            value = value.lower() == "true"
+        params.append(value)
+        return f"?{len(params)}"
     if not _JSON_TYPE.fullmatch(base) and isinstance(value, dict | list):
         # S4-8: an array (or a composite in a filter) as the grid has it (to_jsonb's JSON).
         # Its text form is not the type's input syntax ("[1, 2]"), so the server's own
@@ -563,6 +601,7 @@ def _where(
     filters: list[object],
     params: list[object],
     ops: Mapping[str, Ops],
+    sqlite: bool = False,
 ) -> str:
     parts: list[str] = []
     for item in filters:
@@ -572,10 +611,19 @@ def _where(
         op = f.get("op")
         if isinstance(op, str) and op in _COMPARE:
             b = base[column["name"]]
-            value = _param(params, _compared_type(column, b), f.get("value"), b)
+            value = _param(params, _compared_type(column, b), f.get("value"), b, sqlite)
+            if sqlite:
+                operator = {"eq": "=", "ne": "<>", "lt": "<", "lte": "<=", "gt": ">", "gte": ">="}[
+                    op
+                ]
+                parts.append(f"{ref} {operator} {value}")
+                continue
             parts.append(_compare(op, ref, value, ops.get(column["name"])))
         elif op in ("like", "ilike"):
             params.append(_as_text(f.get("value")) or "")
+            if sqlite:
+                parts.append(f"{ref} LIKE ?{len(params)}")
+                continue
             like = "~~" if op == "like" else "~~*"
             pattern = f"${len(params)}::pg_catalog.text"
             parts.append(f"{ref}::pg_catalog.text OPERATOR(pg_catalog.{like}) {pattern}")
@@ -594,6 +642,7 @@ def _key_match(
     key_values: object,
     params: list[object],
     ops: Mapping[str, Ops],
+    sqlite: bool = False,
 ) -> str:
     pk = table["primary_key"]
     if pk is None:
@@ -604,9 +653,9 @@ def _key_match(
     parts: list[str] = []
     for c in pk["columns"]:
         to = _compared_type(_column(table, c), base[c])
-        parts.append(
-            _compare("eq", f"t.{quote(c)}", _param(params, to, values[c], base[c]), ops.get(c))
-        )
+        param = _param(params, to, values[c], base[c], sqlite)
+        ref = f"t.{quote(c)}"
+        parts.append(f"{ref} = {param}" if sqlite else _compare("eq", ref, param, ops.get(c)))
     return " AND ".join(parts)
 
 
@@ -622,7 +671,9 @@ def _unsortable(base: Mapping[str, str]) -> list[str]:
     return [name for name, t in base.items() if _UNSORTABLE.fullmatch(t)]
 
 
-def _order_sql(table: TableSnap, base: Mapping[str, str], q: Mapping[str, str]) -> str:
+def _order_sql(
+    table: TableSnap, base: Mapping[str, str], q: Mapping[str, str], sqlite: bool = False
+) -> str:
     order = q.get("order")
     if order:
         column = _column(table, order)
@@ -635,7 +686,11 @@ def _order_sql(table: TableSnap, base: Mapping[str, str], q: Mapping[str, str]) 
     # S13: the key (or ctid) breaks ties, or OFFSET paging repeats and skips rows. A ctid
     # is unique per partition or child table only, so tableoid comes first (S4-7).
     pk = table["primary_key"]
-    sort += [f"t.{quote(c)}" for c in pk["columns"]] if pk else ["t.tableoid", "t.ctid"]
+    sort += (
+        [f"t.{quote(c)}" for c in pk["columns"]]
+        if pk
+        else (["t.rowid"] if sqlite else ["t.tableoid", "t.ctid"])
+    )
     return " ORDER BY " + ", ".join(sort)
 
 
@@ -824,6 +879,13 @@ async def tables(studio: Studio, _request: Request) -> Response:
             name: {**col, "base_type": base[name]} if base[name] != col["type"] else col
             for name, col in t["columns"].items()
         }
+        if studio.sqlite and (pk := t["primary_key"]) and len(pk["columns"]) == 1:
+            key = pk["columns"][0]
+            if "without_rowid" not in t.get("options", {}) and t["columns"][key]["type"] in (
+                "INTEGER",
+                "INTEGER AUTOINCREMENT",
+            ):
+                columns[key] = {**columns[key], "auto_id": True}
         listed.append(
             {
                 **t,
@@ -872,19 +934,20 @@ async def list_rows(studio: Studio, request: Request) -> Response:
     if limit < 0 or offset < 0:
         raise StudioError("limit and offset must be >= 0")
     params: list[object] = []
-    where = _where(table, base, filters, params, studio.operators(table))
-    order_sql = _order_sql(table, base, q)
+    where = _where(table, base, filters, params, studio.operators(table), studio.sqlite)
+    order_sql = _order_sql(table, base, q, studio.sqlite)
     source = f"{_relation(table)} AS t"
     # S7-1: READ ONLY, also in a read-write Studio. Reading a table runs code of the
     # database's (an RLS policy, a type's output function): it must not be able to write.
     async with studio.pool().acquire() as conn, conn.transaction(readonly=True):
-        [total] = await conn.fetch(f"SELECT pg_catalog.count(*) FROM {source}{where}", params)
+        count = "count" if studio.sqlite else "pg_catalog.count"
+        [total] = await conn.fetch(f"SELECT {count}(*) FROM {source}{where}", params)
         rows = await conn.fetch(
-            f"SELECT {_row_sql(base, studio.text_columns(table))} FROM {source}{where}{order_sql}"
+            f"SELECT {studio.grid_projection(table, base)} FROM {source}{where}{order_sql}"
             f" LIMIT {limit} OFFSET {offset}",
             params,
         )
-    return JSONResponse({"total": total[0], "rows": [_row_json(cast(str, r[0])) for r in rows]})
+    return JSONResponse({"total": total[0], "rows": [studio.grid_row(table, r) for r in rows]})
 
 
 def _download_name(schema: str, table: str, fmt: str) -> str:
@@ -919,11 +982,11 @@ async def export_rows(studio: Studio, request: Request) -> Response:
     except ValueError as exc:
         raise StudioError(f"bad query parameters: {exc}") from exc
     params: list[object] = []
-    where = _where(table, base, filters, params, studio.operators(table))
-    order_sql = _order_sql(table, base, q)
+    where = _where(table, base, filters, params, studio.operators(table), studio.sqlite)
+    order_sql = _order_sql(table, base, q, studio.sqlite)
     source = f"{_relation(table)} AS t"
     row = (
-        _row_sql(base, studio.text_columns(table)) if fmt == "csv" else _ROW
+        studio.grid_projection(table, base) if fmt == "csv" or studio.sqlite else _ROW
     )  # JSON export: the server's own JSON
     sql = f"SELECT {row} FROM {source}{where}{order_sql}"
     headers = {
@@ -935,6 +998,8 @@ async def export_rows(studio: Studio, request: Request) -> Response:
     batch_size = 1000
 
     def chunk(batch: Sequence[Row], first: bool) -> bytes:
+        if studio.sqlite:
+            batch = [(json.dumps(studio.grid_row(table, r)),) for r in batch]
         if fmt == "csv":
             return _csv_chunk(columns, types, batch)
         # The server's own JSON text: exact numbers, nothing re-encoded.
@@ -1001,12 +1066,13 @@ async def insert_row(studio: Studio, request: Request) -> Response:
     _reject_composites(studio, table, values, text_ok=True)
     params: list[object] = []
     target = f"{_relation(table)} AS t"
-    returning = _row_sql(base, studio.text_columns(table))
+    returning = studio.grid_projection(table, base)
     if values:
         columns = [_column(table, c) for c in values]
         names = ", ".join(quote(c["name"]) for c in columns)
         placeholders = ", ".join(
-            _param(params, c["type"], values[c["name"]], base[c["name"]]) for c in columns
+            _param(params, c["type"], values[c["name"]], base[c["name"]], studio.sqlite)
+            for c in columns
         )
         sql = f"INSERT INTO {target} ({names}) VALUES ({placeholders}) RETURNING {returning}"
     else:
@@ -1015,7 +1081,7 @@ async def insert_row(studio: Studio, request: Request) -> Response:
         rows = await conn.fetch(sql, params)
     if not rows:  # S14: a BEFORE trigger returned NULL (or a rule did nothing)
         raise StudioError("no row was inserted: a trigger or rule on the table skipped it", 409)
-    return JSONResponse({"row": _row_json(cast(str, rows[0][0]))}, status_code=201)
+    return JSONResponse({"row": studio.grid_row(table, rows[0])}, status_code=201)
 
 
 async def update_row(studio: Studio, request: Request) -> Response:
@@ -1027,14 +1093,15 @@ async def update_row(studio: Studio, request: Request) -> Response:
         raise StudioError("values must not be empty")
     _reject_composites(studio, table, values)
     params: list[object] = []
-    match = _key_match(table, base, body.get("key"), params, studio.operators(table))
+    match = _key_match(table, base, body.get("key"), params, studio.operators(table), studio.sqlite)
     key_params = list(params)  # the key's placeholders come first, so ``match`` reuses them
     sets = ", ".join(
-        f"{quote(c['name'])} = {_param(params, c['type'], values[c['name']], base[c['name']])}"
+        f"{quote(c['name'])} = "
+        f"{_param(params, c['type'], values[c['name']], base[c['name']], studio.sqlite)}"
         for c in (_column(table, name) for name in values)
     )
     target = f"{_relation(table)} AS t"
-    returning = _row_sql(base, studio.text_columns(table))
+    returning = studio.grid_projection(table, base)
     sql = f"UPDATE {target} SET {sets} WHERE {match} RETURNING {returning}"
     async with studio.pool().acquire() as conn, conn.transaction():
         rows = await conn.fetch(sql, params)
@@ -1044,7 +1111,7 @@ async def update_row(studio: Studio, request: Request) -> Response:
             raise StudioError("no row was updated: a trigger or rule on the table skipped it", 409)
     if not rows:
         raise StudioError("row not found", 404)
-    return JSONResponse({"row": _row_json(cast(str, rows[0][0]))})
+    return JSONResponse({"row": studio.grid_row(table, rows[0])})
 
 
 def _reject_composites(
@@ -1075,7 +1142,7 @@ async def delete_rows(studio: Studio, request: Request) -> Response:
     async with studio.pool().acquire() as conn, conn.transaction():
         for k in keys:
             params: list[object] = []
-            match = _key_match(table, base, k, params, studio.operators(table))
+            match = _key_match(table, base, k, params, studio.operators(table), studio.sqlite)
             sql = f"DELETE FROM {_relation(table)} AS t WHERE {match}"
             count = await conn.execute(sql, params)
             _one_row(count)
@@ -1241,7 +1308,12 @@ async def run_sql(studio: Studio, request: Request) -> Response:
     text = (await _body(request)).get("sql")
     if not isinstance(text, str) or not text.strip():
         raise StudioError("sql must be a non-empty string")
-    statements = split_statements(text)
+    if studio.sqlite:
+        from mizzle.dialects.sqlite.migrations import split_sql
+
+        statements = split_sql(text)
+    else:
+        statements = split_statements(text)
     if not statements:
         raise StudioError("sql must be a non-empty string")
 
@@ -1288,6 +1360,12 @@ async def run_sql(studio: Studio, request: Request) -> Response:
         return _text_rows(rows)
 
     async def statement_rows(conn: Connection, statement: str) -> _Shown:
+        if studio.sqlite:
+            from mizzle.dialects.sqlite.driver import SQLiteConnection
+
+            assert isinstance(conn, SQLiteConnection)
+            keys, raw = await conn.studio_query(statement, MAX_SQL_ROWS + 1, studio.read_only)
+            return keys, [[jsonable(v) for v in row] for row in raw]
         body = statement[first_token(statement) :]
         if studio.read_only:  # already inside the READ ONLY transaction
             return await first_rows(conn, statement)
@@ -1345,7 +1423,9 @@ async def run_sql(studio: Studio, request: Request) -> Response:
                 finally:
                     # S4-2: a transaction the batch left open (BEGIN with no COMMIT, or a
                     # failed statement inside it) is rolled back, never committed.
-                    if any(_TX_CONTROL.match(s[first_token(s) :]) for s in statements):
+                    if not studio.sqlite and any(
+                        _TX_CONTROL.match(s[first_token(s) :]) for s in statements
+                    ):
                         await conn.execute("ROLLBACK", [])
                     # S4-3: the batch may have changed the schema.
                     studio.tables = None
@@ -1408,6 +1488,7 @@ def _configured_schema(studio: Studio, data: Mapping[str, object]) -> None:
 async def ddl_preview(studio: Studio, request: Request) -> Response:
     """Generate the SQL for an operation without running it (the review screen)."""
     data = await _body(request)
+    data.setdefault("schema", studio.dialect.default_schema)
     _configured_schema(studio, data)
     current = await _current_table(studio, data)
     steps = build_steps(studio.dialect, data, current, _enum_names(studio))
@@ -1417,6 +1498,7 @@ async def ddl_preview(studio: Studio, request: Request) -> Response:
 async def ddl_apply(studio: Studio, request: Request) -> Response:
     _writable(studio)
     data = await _body(request)
+    data.setdefault("schema", studio.dialect.default_schema)
     _configured_schema(studio, data)
     current = await _current_table(studio, data)
     steps = build_steps(studio.dialect, data, current, _enum_names(studio))
@@ -1426,6 +1508,16 @@ async def ddl_apply(studio: Studio, request: Request) -> Response:
     # unlisted it is searched first, and a temporary type left on this pooled connection
     # must not stand in for a real one. The statement calls only pg_catalog functions.
     statements = studio.dialect.render(steps, qualify=True)
+    if studio.sqlite:
+        async with studio.pool().acquire() as conn, migration_lock(conn, studio.dialect, 60):
+            live = await studio.dialect.introspect(conn, studio.schemas)
+            if current is not None and live["tables"].get("main." + current["name"]) != current:
+                raise StudioError("the schema changed, refresh and try again", 409)
+            await apply_statements(conn, statements)
+        studio.tables = None
+        return JSONResponse(
+            {"applied": len(statements), "statements": statement_rows(studio.dialect, steps)}
+        )
     async with studio.pool().acquire() as conn:
         await conn.execute(
             "SELECT pg_catalog.set_config('search_path', "
@@ -1712,9 +1804,17 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(_app: Starlette) -> AsyncGenerator[None]:
-        studio.driver = await dialect.connect(url, pool_size=4, statement_cache_size=100)
+        if read_only and studio.sqlite:
+            from mizzle.dialects.sqlite import SQLiteDialect
+
+            assert isinstance(dialect, SQLiteDialect)
+            studio.driver = await dialect.connect(
+                url, pool_size=1, statement_cache_size=0, readonly=True
+            )
+        else:
+            studio.driver = await dialect.connect(url, pool_size=4, statement_cache_size=100)
         try:
-            if read_only:
+            if read_only and not studio.sqlite:
                 async with studio.driver.acquire() as conn:
                     _refuse_privileged(await _privileged(conn))
             studio.load_state()
@@ -1848,7 +1948,7 @@ def serve(
             f"the --auth / MIZZLE_STUDIO_AUTH password needs at least {MIN_PASSWORD_LENGTH} "
             f"non-space characters (got {_strength(basic_auth[1])})"
         )
-    if read_only:
+    if read_only and config.dialect_name != "sqlite":
         _refuse_privileged(asyncio.run(privileged_roles(config.dialect(), config.url())))
     static_dir = ui_path(ui_dir)  # downloads and verifies the UI on first run
     app = create_app(

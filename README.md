@@ -5,7 +5,7 @@
   </picture>
 </p>
 
-<h3 align="center">Fully typed async ORM for Python</h3>
+<h3 align="center">Fully typed async ORM for Python, PostgreSQL and SQLite</h3>
 
 <p align="center">
   <a href="https://github.com/mizzlehq/mizzle">GitHub</a> •
@@ -23,7 +23,7 @@ queries that read like the SQL they produce. Every row comes back typed, so your
 type checker know `user.email` is a `str` — no code generation, no plugins.
 
 PostgreSQL uses [asyncpg](https://github.com/MagicStack/asyncpg). The
-[SQLite preview](docs/guide/sqlite.md) uses Python’s built-in `sqlite3` for local files
+[SQLite dialect](https://mizzle.readthedocs.io/en/latest/guide/sqlite/) uses Python’s built-in `sqlite3` for local files
 and in-memory databases. Try it with `python examples/sqlite_quickstart.py`.
 
 Values are always sent as bind parameters, `update` and
@@ -33,7 +33,9 @@ data into logs.
 Need nested data? Relational queries load a user with their posts and comments in a single
 SQL statement, typed all the way down.
 
-## PostgreSQL ecosystem
+## Ecosystem
+
+Start with `mizzle init --dialect sqlite` for SQLite or `mizzle init` for PostgreSQL.
 
 **mizzle CLI** generates SQL migrations from your schema, applies them safely (even with
 many app servers starting at once), pushes changes straight to a dev database, and pulls an

@@ -27,6 +27,23 @@ class Users(Table, name="users"):
 '''
 
 
+SQLITE_STARTER = '''"""Database schema. Edit it, then run `mizzle generate` and `mizzle migrate`."""
+
+from typing import final
+
+from mizzle import Table, sql
+from mizzle.sqlite import integer, text, timestamp
+
+
+@final  # tables are never subclassed; also lets strict type checkers skip annotations
+class Users(Table, name="users"):
+    id = integer().primary_key()
+    email = text().not_null().unique()
+    name = text()
+    created_at = timestamp(tz=True).not_null().default(sql("CURRENT_TIMESTAMP"))
+'''
+
+
 def _module_name(schema_file: Path, root: Path) -> str:
     """``app/db/schema.py`` -> ``app.db.schema`` (must be importable from the project root)."""
     if schema_file.suffix != ".py":
@@ -67,6 +84,7 @@ def init_project(
     url_env: str = "DATABASE_URL",
     in_pyproject: bool = False,
     force: bool = False,
+    dialect: str = "postgresql",
 ) -> list[str]:
     """Create the mizzle files under ``root``. Returns human-readable lines of what happened.
 
@@ -78,6 +96,10 @@ def init_project(
     module = _module_name(schema_file, root)
     settings = _toml_settings(module, out, url_env)
 
+    starter = STARTER_SCHEMA
+    if dialect == "sqlite":
+        settings = 'dialect = "sqlite"\n' + settings
+        starter = SQLITE_STARTER
     own = root / "mizzle.toml"
     pyproject = root / "pyproject.toml"
     has_tool_section = pyproject.exists() and "mizzle" in cast(
@@ -104,7 +126,7 @@ def init_project(
         done.append(f"kept existing {schema_file.relative_to(root)}")
     else:
         schema_file.parent.mkdir(parents=True, exist_ok=True)
-        schema_file.write_text(STARTER_SCHEMA, encoding="utf-8")
+        schema_file.write_text(starter, encoding="utf-8")
         done.append(f"wrote starter schema {schema_file.relative_to(root)}")
 
     migrations = root / out

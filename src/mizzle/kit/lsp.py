@@ -126,11 +126,21 @@ def _name(uri: str) -> str:
     return PurePosixPath(unquote(urlparse(uri).path)).name or "schema.mizzle"
 
 
+def _dialect() -> str:
+    # Read settings from the language server's own project. Never import user code.
+    from mizzle.kit.config import load_config
+
+    try:
+        return load_config().dialect_name
+    except (MizzleError, OSError):
+        return "postgresql"
+
+
 def _diagnostics(uri: str, text: str) -> Json:
     from mizzle.kit.dsl import to_python
 
     try:
-        to_python(text, _name(uri))
+        to_python(text, _name(uri), dialect=_dialect())
     except MizzleError as exc:
         found = _LINE.match(str(exc))
         line = int(found.group(1)) - 1 if found else 0
@@ -157,7 +167,7 @@ def _format(uri: str, text: str | None) -> list[Json] | None:
     if text is None:
         return None
     try:
-        formatted = format_mizzle(text, _name(uri))
+        formatted = format_mizzle(text, _name(uri), dialect=_dialect())
     except MizzleError:
         return None  # the error is already shown; leave the file as it is
     if formatted == text:
@@ -340,11 +350,26 @@ _INDEX_METHODS = ("btree", "hash", "gist", "spgist", "gin", "brin")
 
 
 @functools.cache
-def _types() -> tuple[str, ...]:
+def _types(dialect: str = "postgresql") -> tuple[str, ...]:
     """Every type name the reader builds a mizzle.pg column for."""
     from mizzle import pg
     from mizzle.kit.dsl import _ALIASES, _builtin  # pyright: ignore[reportPrivateUsage]
 
+    if dialect == "sqlite":
+        return (
+            "blob",
+            "bool",
+            "boolean",
+            "date",
+            "int",
+            "integer",
+            "json",
+            "real",
+            "serial",
+            "text",
+            "timestamp",
+            "timestamptz",
+        )
     names = {*pg.__all__, *_ALIASES, "timestamptz", "timetz"}
     return tuple(sorted(n for n in names if _builtin(n, [], None) is not None))
 
@@ -457,5 +482,5 @@ def _completion(text: str, line: int, character: int) -> list[Json]:
         and before.endswith((" ", "\t"))
     ):  # a column's type
         enums = (k for k, v in outline.kinds.items() if v == "enum")
-        return _items(_types(), _TYPE) + _names(enums, _ENUM)
+        return _items(_types(_dialect()), _TYPE) + _names(enums, _ENUM)
     return []

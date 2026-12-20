@@ -2,6 +2,8 @@ export type Column = {
   name: string
   type: string
   base_type?: string
+  auto_id?: boolean
+  generated?: { expression: string; stored: boolean }
   not_null: boolean
   default: string | null
 }

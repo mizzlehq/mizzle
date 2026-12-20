@@ -57,13 +57,13 @@ from mizzle.dialects.base import (
     Connection,
     CopyFormat,
     CopyOutput,
+    Dialect,
     Driver,
     IsolationLevel,
     Notification,
     PoolStats,
     Reconnected,
     ResetMode,
-    RuntimeDialect,
 )
 from mizzle.dialects.postgres import PostgresDialect
 from mizzle.dialects.postgres.types import CustomColumn
@@ -224,7 +224,7 @@ class Session(QueryBuilder):
     With read replicas, lock-free selects and relational queries outside a transaction go
     to a replica (in turn); everything else goes to the primary."""
 
-    _dialect: RuntimeDialect
+    _dialect: Dialect
     _driver: Driver | None
     _replicas: tuple[Driver, ...]
     _next_replica: itertools.count[int]
@@ -251,7 +251,7 @@ class Session(QueryBuilder):
     def __init__(
         self,
         *,
-        dialect: RuntimeDialect,
+        dialect: Dialect,
         driver: Driver | None,
         casing: Casing | None = None,
         logger: QueryLogger | None = None,
@@ -852,7 +852,7 @@ class Session(QueryBuilder):
         await _run_commit_hooks(deferred)
 
     @property
-    def dialect(self) -> RuntimeDialect:
+    def dialect(self) -> Dialect:
         return self._dialect
 
     @property
@@ -1245,7 +1245,7 @@ def _payload(text: str) -> str:
     return text
 
 
-def dialect_for_url(url: str) -> RuntimeDialect:
+def dialect_for_url(url: str) -> Dialect:
     scheme, sep, _ = url.partition("://")
     if sep and scheme.lower() in ("postgresql", "postgres"):  # case-insensitive (RFC 3986)
         return PostgresDialect()
@@ -1272,7 +1272,7 @@ class Database(Session):
     def __init__(
         self,
         *,
-        dialect: RuntimeDialect | None = None,
+        dialect: Dialect | None = None,
         schema: Sequence[type[Table]] = (),
         casing: Casing | None = None,
         logger: QueryLogger | None = None,
