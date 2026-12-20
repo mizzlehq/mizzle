@@ -191,7 +191,10 @@ export const api = {
     const params = filterParams(q)
     params.set("limit", String(q.limit))
     params.set("offset", String(q.offset))
-    return request<{ total: number; rows: Row[] }>("GET", `${rowsPath(table)}?${params}`)
+    return request<{ total: number; rows: Row[]; keys?: Row[] }>(
+      "GET",
+      `${rowsPath(table)}?${params}`
+    )
   },
   export: (
     table: TableInfo,

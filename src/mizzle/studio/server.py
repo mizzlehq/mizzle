@@ -622,7 +622,7 @@ def _where(
         elif op in ("like", "ilike"):
             params.append(_as_text(f.get("value")) or "")
             if sqlite:
-                parts.append(f"{ref} LIKE ?{len(params)}")
+                parts.append(f"{ref} LIKE ?{len(params)} ESCAPE '\\'")
                 continue
             like = "~~" if op == "like" else "~~*"
             pattern = f"${len(params)}::pg_catalog.text"
@@ -634,6 +634,39 @@ def _where(
         else:
             raise StudioError(f"unknown filter operator {op!r}")
     return f" WHERE {' AND '.join(parts)}" if parts else ""
+
+
+def _sqlite_key(value: object) -> JSON:
+    # SQLite's declared type does not determine a key's storage class. A
+    # blob and its hex display string can both be keys in the same column.
+    if isinstance(value, bytes):
+        return {"blob": value.hex()}
+    if isinstance(value, str):
+        return {"text": value}
+    if isinstance(value, int) and abs(value) > _EXACT_INT:
+        return {"integer": str(value)}
+    if isinstance(value, float):
+        return {"real": repr(value)}
+    return jsonable(value)
+
+
+def _sqlite_key_value(value: object) -> object:
+    fields = _object(value, "SQLite key")
+    if len(fields) == 1:
+        kind, raw = next(iter(fields.items()))
+        if isinstance(raw, str):
+            try:
+                if kind == "text":
+                    return raw
+                if kind == "blob":
+                    return bytes.fromhex(raw)
+                if kind == "integer":
+                    return int(raw)
+                if kind == "real" and not math.isnan(number := float(raw)):
+                    return number
+            except ValueError:
+                pass
+    raise StudioError("invalid SQLite key")
 
 
 def _key_match(
@@ -653,7 +686,11 @@ def _key_match(
     parts: list[str] = []
     for c in pk["columns"]:
         to = _compared_type(_column(table, c), base[c])
-        param = _param(params, to, values[c], base[c], sqlite)
+        if sqlite and isinstance(values[c], dict):
+            params.append(_sqlite_key_value(values[c]))
+            param = f"?{len(params)}"
+        else:
+            param = _param(params, to, values[c], base[c], sqlite)
         ref = f"t.{quote(c)}"
         parts.append(f"{ref} IS {param}" if sqlite else _compare("eq", ref, param, ops.get(c)))
     return " AND ".join(parts)
@@ -945,7 +982,14 @@ async def list_rows(studio: Studio, request: Request) -> Response:
             f" LIMIT {limit} OFFSET {offset}",
             params,
         )
-    return JSONResponse({"total": total[0], "rows": [studio.grid_row(table, r) for r in rows]})
+    result: dict[str, object] = {
+        "total": total[0],
+        "rows": [studio.grid_row(table, r) for r in rows],
+    }
+    if studio.sqlite and (pk := table["primary_key"]):
+        positions = {name: i for i, name in enumerate(table["columns"]) if name in pk["columns"]}
+        result["keys"] = [{name: _sqlite_key(r[i]) for name, i in positions.items()} for r in rows]
+    return JSONResponse(result)
 
 
 def _download_name(schema: str, table: str, fmt: str) -> str:

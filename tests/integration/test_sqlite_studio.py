@@ -239,3 +239,51 @@ def test_sqlite_desc_integer_key_is_not_automatic(tmp_path: Path) -> None:
         key = c.get("/api/tables").json()["tables"][0]["columns"]["id"]
         assert not key.get("auto_id")
         assert not key["not_null"]
+
+
+def test_sqlite_grid_distinguishes_text_and_blob_keys(tmp_path: Path) -> None:
+    path = tmp_path / "keys.db"
+    with sqlite3.connect(path) as db:
+        db.executescript(r"""
+            CREATE TABLE items(id BLOB PRIMARY KEY, title TEXT);
+            INSERT INTO items VALUES ('\x41','text'),(X'41','blob');
+        """)
+    with client(path) as c:
+        page = c.get(ROWS).json()
+        keys = page.get("keys", [{"id": r["id"]} for r in page["rows"]])
+        answer = c.patch(ROWS, json={"key": keys[0], "values": {"title": "edited"}})
+        assert answer.status_code == 200, answer.text
+        assert [r["title"] for r in c.get(ROWS).json()["rows"]] == ["edited", "blob"]
+        assert c.request("DELETE", ROWS, json={"keys": keys[1:]}).json() == {"deleted": 1}
+        assert [r["title"] for r in c.get(ROWS).json()["rows"]] == ["edited"]
+
+
+def test_sqlite_grid_contains_escapes_wildcards(tmp_path: Path) -> None:
+    path = tmp_path / "like.db"
+    with sqlite3.connect(path) as db:
+        db.executescript(r"""
+            CREATE TABLE items(title TEXT);
+            INSERT INTO items VALUES ('50%_off\today'), ('5012off\today');
+        """)
+    with client(path) as c:
+        filters = json.dumps([{"column": "title", "op": "ilike", "value": r"%50\%\_off\\today%"}])
+        assert c.get(ROWS, params={"filters": filters}).json()["rows"] == [
+            {"title": r"50%_off\today"}
+        ]
+
+
+def test_sqlite_grid_keeps_key_storage_across_browser_roundtrip(tmp_path: Path) -> None:
+    path = tmp_path / "numeric.db"
+    with sqlite3.connect(path) as db:
+        db.executescript("""
+            CREATE TABLE items(id BLOB PRIMARY KEY, title TEXT);
+            INSERT INTO items VALUES (9007199254740993,'int'), ('9007199254740993','text'),
+                (1.25,'real'),('1.25','decimal');
+        """)
+    with client(path) as c:
+        page = c.get(ROWS).json()
+        keys = {r["title"]: k for r, k in zip(page["rows"], page["keys"], strict=True)}
+        assert c.request("DELETE", ROWS, json={"keys": [keys["int"], keys["real"]]}).json() == {
+            "deleted": 2
+        }
+        assert {r["title"] for r in c.get(ROWS).json()["rows"]} == {"text", "decimal"}
