@@ -67,6 +67,8 @@ _SQL_TYPES: tuple[tuple[type[object], str], ...] = (
 def sql_type_of(value: object) -> str | None:
     if isinstance(value, datetime.datetime):
         return "timestamp" if value.tzinfo is None else "timestamptz"
+    if isinstance(value, datetime.time) and value.tzinfo is not None:  # keeps its offset (H05)
+        return "timetz"
     if isinstance(value, int) and not -(2**63) <= value < 2**63:  # beyond bigint (G33)
         return "numeric"
     return next((name for kind, name in _SQL_TYPES if isinstance(value, kind)), None)
@@ -190,9 +192,9 @@ def bind(value: object, like: Iterable[object] = ()) -> Node:
     if isinstance(value, Placeholder):
         column = None if value.column is not None else _first_column(like)
         return value if column is None else _replace(value, column=column)
-    if isinstance(value, Node):
-        return value
     column = _first_column(like)
+    if isinstance(value, Node):
+        return typed_case(value, column)
     if column is not None:
         return Param(value, column)
     if isinstance(value, enum.Enum):
@@ -263,15 +265,33 @@ class CaseBase(ExprBase):
 
 
 def _case[C: CaseBase](
-    kind: type[C], conditions: tuple[Node, ...], raw: tuple[object, ...], default: bool
+    kind: type[C],
+    conditions: tuple[Node, ...],
+    raw: tuple[object, ...],
+    default: bool,
+    column: ColumnBase | None = None,
 ) -> C:
-    nodes = tuple(bind(v, raw) for v in raw)
+    like = raw if column is None else (*raw, column)
+    nodes = tuple(bind(v, like) for v in raw)
     whens = tuple(zip(conditions, nodes, strict=False))
     return kind(whens, nodes[-1] if default else None, raw)
 
 
 def _conditions(case: CaseBase) -> tuple[Node, ...]:
     return tuple(c for c, _ in case.whens)
+
+
+def typed_case(node: Node, column: ColumnBase | None) -> Node:
+    """``node``; a CASE not of ``column``'s type (enum members bound as text) next to an
+    enum ``column`` has its values encoded by that column and is cast to its type: role =
+    text failed (H06)."""
+    if not isinstance(node, CaseBase) or column is None or column.enum is None:
+        return node
+    own = column_of(node)
+    if own is not None and own.sql_type == column.sql_type:
+        return node
+    case = _case(type(node), _conditions(node), node.raw, node.default is not None, column)
+    return cast(case, _cast("Column[object]", column))
 
 
 @dataclass(frozen=True)

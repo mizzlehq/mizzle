@@ -80,7 +80,7 @@ def test_arithmetic_binds_like_the_column(qb: QueryBuilder) -> None:
     )
     assert selected(qb, 10 - Users.id) == ('($1 - "users"."id")', (10,))
     assert selected(qb, Users.id / Users.id) == ('("users"."id" / "users"."id")', ())
-    assert where(qb, gt(Users.id + 1, 5)) == ('("users"."id" + $1) > $2', (1, 5))
+    assert where(qb, gt(Users.id + 1, 5)) == ('("users"."id" + $1) > CAST($2 AS bigint)', (1, 5))
 
 
 def test_arithmetic_without_a_column_casts_values(qb: QueryBuilder) -> None:

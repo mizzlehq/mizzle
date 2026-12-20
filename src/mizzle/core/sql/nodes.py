@@ -607,8 +607,9 @@ class Identifier(Node):
 
 
 @dataclass(frozen=True)
-class Excluded(ExprBase):
-    """``excluded.<column>`` inside ON CONFLICT DO UPDATE."""
+class Excluded[T](Expr[T]):
+    """``excluded.<column>`` inside ON CONFLICT DO UPDATE; an Expr, so excluded(n) + 1
+    works (H12)."""
 
     column: ColumnBase
 

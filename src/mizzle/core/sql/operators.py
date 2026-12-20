@@ -11,8 +11,16 @@ from decimal import Decimal
 from typing import Literal, cast, overload
 
 from mizzle.core.errors import QueryError
-from mizzle.core.schema.column import ColumnBase
-from mizzle.core.sql.functions import array_type_of, bind, column_of, no_none, path_keys
+from mizzle.core.schema.column import Column
+from mizzle.core.sql.functions import (
+    array_type_of,
+    bind,
+    column_of,
+    no_none,
+    path_keys,
+    sql_type_of,
+    typed_case,
+)
 from mizzle.core.sql.nodes import (
     Aggregate,
     AnyAll,
@@ -53,7 +61,12 @@ def _wrap(value: object, like: ExprBase) -> Node:
     if isinstance(value, Placeholder) and column is not None and value.column is None:
         return replace(value, column=column)
     if isinstance(value, Node):
-        return value
+        return typed_case(value, column)
+    number = isinstance(value, int | float | Decimal) and not isinstance(value, bool)
+    if column is None and number and not isinstance(like, Raw):
+        # A number with no column is its own type: n + 1 = 2.5 typed 2.5 as the integer
+        # and sent 2 (H09). Next to raw SQL it is typed by the SQL, as before.
+        return Cast(Param(value), cast(str, sql_type_of(value)))
     return Param(value, column)
 
 
@@ -284,9 +297,9 @@ def nullable[T](expr: Expr[T]) -> Expr[T | None]:
     return TypedNullable[T | None](expr)
 
 
-def excluded(column: ColumnBase) -> Excluded:
+def excluded[T](column: Column[T]) -> Excluded[T]:
     """The row proposed for insertion, inside ``on_conflict_do_update(set_=...)``."""
-    return Excluded(column)
+    return Excluded[T](column)
 
 
 # -- null-safe comparison (EX2) -------------------------------------------------------

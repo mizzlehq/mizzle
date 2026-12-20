@@ -353,3 +353,12 @@ def custom_columns_take_their_python_type() -> None:
     assert_type(custom("cash", decode=money), CustomColumn[int | None])
     assert_type(custom("cash", py_type=Decimal, decode=money), CustomColumn[int | None])
     custom("cash", py_type=str, encode=cents)  # type: ignore[arg-type]  # pyright: ignore[reportArgumentType]
+
+
+def excluded_is_an_expression() -> None:
+    from mizzle import excluded
+    from mizzle.core.sql.nodes import Excluded
+
+    # H12: excluded(col) + 1 was a TypeError.
+    assert_type(excluded(Posts.author_id), Excluded[int])
+    assert_type(excluded(Posts.author_id) + 1, Expr[int])
