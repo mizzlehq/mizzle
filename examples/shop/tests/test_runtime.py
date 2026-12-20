@@ -461,7 +461,6 @@ async def test_restrict_is_a_foreign_key_violation(
     )
     with pytest.raises(ForeignKeyViolation) as caught:  # order_items RESTRICTs products
         await db.delete(Products).where(eq(Products.id, products[0].id))
-    assert (caught.value.sqlstate, caught.value.constraint) == (
-        "23001",
-        "order_items_product_id_fkey",
-    )
+    # restrict_violation (23001) from PostgreSQL 16; before that, foreign_key_violation.
+    assert caught.value.sqlstate in {"23001", "23503"}
+    assert caught.value.constraint == "order_items_product_id_fkey"
