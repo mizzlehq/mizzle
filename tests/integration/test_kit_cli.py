@@ -2233,6 +2233,21 @@ async def test_a_migration_that_clears_search_path_is_recorded(
     assert await fetchval(kit_url, "SELECT count(*) FROM users") == 1
 
 
+async def test_a_search_path_a_migration_sets_does_not_reach_the_next(
+    project: Path, kit_url: str
+) -> None:
+    # A migration's session-level search_path stayed set for the rest of the run, so the
+    # next migration's unqualified names were not found.
+    assert await cli("generate", "--custom", "--name", "dump") == 0
+    custom = next(project.glob("migrations/0001_dump/migration.sql"))
+    custom.write_text(
+        custom.read_text() + "SELECT pg_catalog.set_config('search_path', '', false);\n"
+    )
+    assert await cli("generate") == 0  # CREATE TABLE "users" ..., unqualified
+    assert await cli("migrate") == 0
+    assert await fetchval(kit_url, "SELECT count(*) FROM users") == 0
+
+
 async def test_a_failed_record_rolls_back_the_last_batch(
     project: Path, kit_url: str, pg_url: str
 ) -> None:

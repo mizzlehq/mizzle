@@ -42,6 +42,9 @@ async def apply_statements(
             await flush()
             await conn.execute(s.sql, [])
     await flush(after)
+    # A migration's session-level search_path (pg_dump's set_config('search_path', '',
+    # false)) must not reach the next one's unqualified names.
+    await conn.execute("RESET search_path", [])
 
 
 def resolve_target(migrations: list[Migration], target: str) -> int:
