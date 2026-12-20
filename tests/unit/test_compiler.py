@@ -45,6 +45,13 @@ def test_eq_none_is_rejected() -> None:
         eq(Users.bio, None)
 
 
+def test_none_in_a_list_is_rejected() -> None:
+    # F25: NOT IN with a NULL never matches, IN never matches the NULL.
+    for build in (in_, not_in):
+        with pytest.raises(QueryError, match="use is_null"):
+            build(Users.bio, ["zzz", None])
+
+
 def test_enum_param_is_encoded() -> None:
     assert compile_(eq(Users.role, Role.ADMIN)) == ('"users"."role" = $1', ("admin",))
 

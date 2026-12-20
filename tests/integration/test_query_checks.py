@@ -32,7 +32,7 @@ from mizzle.pg import (
     interval,
     numeric,
 )
-from tests.models import Users
+from tests.models import Posts, Users
 
 
 class Lvl(enum.IntEnum):
@@ -203,6 +203,28 @@ async def test_writes_through_an_alias_and_union_order_by_a_dict_key(db: Databas
     assert rows == [{"mail": "a@x"}, {"mail": "b@x"}]
     await db.delete(boss).where(eq(boss.email, "b@x"))
     assert await db.select(Users.email).from_(Users) == [("a@x",)]
+
+
+async def test_union_order_by_a_dict_key_over_a_subquery_or_nullable_column(
+    db: Database,
+) -> None:
+    # F26: C42 mapped only plain columns to their dict key: a subquery column or a
+    # nullable() column was ordered by its inner name ("title": column does not exist).
+    from mizzle import desc, nullable
+
+    await db.insert(Users).values({"email": "a@x"})
+    await db.insert(Posts).values({"author_id": 1, "title": "t"})
+    posts = db.select({"label": Posts.title}).from_(Posts)
+    inner = db.select({"title": Posts.title}).from_(Posts).subquery("s")
+    first = db.select({"label": inner.c("title", str)}).from_(inner)
+    rows = await first.union(db.select({"label": Users.email}).from_(Users)).order_by(
+        desc(inner.c("title", str))
+    )
+    assert rows == [{"label": "t"}, {"label": "a@x"}]
+    joined = db.select({"label": nullable(Posts.title)}).from_(Users)
+    joined = joined.left_join(Posts, eq(Posts.author_id, Users.id))
+    rows = await joined.union(posts).order_by(desc(Posts.title))
+    assert rows == [{"label": "t"}]
 
 
 class Camel(Table, name="qc_camel"):

@@ -17,7 +17,7 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from dataclasses import replace as _replace
 from decimal import Decimal
-from typing import Literal, overload
+from typing import Literal, get_args, overload
 from typing import cast as _cast
 
 from mizzle.core.errors import QueryError
@@ -106,7 +106,14 @@ def column_of(node: object) -> ColumnBase | None:
 
 
 _TEXT_TYPES = frozenset({"text", "varchar", "character varying", "char", "character", "citext"})
-_TEXT_FUNCS = frozenset({"lower", "upper", "btrim", "concat"})
+# Every helper that returns text: + on two of them was numeric + (F21).
+_TEXT_FUNCS = frozenset(
+    {
+        *("lower", "upper", "btrim", "concat", "substr", "left", "right", "replace", "md5"),
+        *("lpad", "rpad", "repeat", "reverse", "split_part", "regexp_replace", "to_char"),
+        "string_agg",
+    }
+)
 
 
 def is_text(node: object) -> bool:
@@ -118,6 +125,14 @@ def is_text(node: object) -> bool:
             return node.op == "||"
         case Cast():
             return node.type.split("(", 1)[0] in _TEXT_TYPES
+        case PostfixOp(op="->>" | "#>>"):
+            return True
+        case PostfixOp(op="COLLATE"):
+            return is_text(node.item)
+        case func():  # func[str](...): the declared type
+            kind: object = getattr(_cast(object, node), "__orig_class__", None)
+            declared = kind is not None and get_args(kind)[:1] in ((str,), (str | None,))
+            return declared or node.name in _TEXT_FUNCS
         case Func(keeps_type=False):
             return node.name in _TEXT_FUNCS
         case Func():
@@ -898,13 +913,15 @@ def log(base: Expr[int], value: int | Expr[int]) -> Expr[Decimal]: ...
 @overload
 def log(base: Expr[int | None], value: int | Expr[int]) -> Expr[Decimal | None]: ...
 @overload
-def log[N: (float, float | None, Decimal, Decimal | None)](
-    base: Expr[N], value: N | Expr[N]
-) -> Expr[N]: ...
+def log[N: (float, Decimal)](base: Expr[N], value: N | Expr[N]) -> Expr[Decimal]: ...
+@overload
+def log[N: (float, Decimal)](base: Expr[N | None], value: N | Expr[N]) -> Expr[Decimal | None]: ...
 def log(base: ExprBase, value: object) -> ExprBase:
     """Logarithm of ``value`` to ``base``. Two-argument ``log`` always returns ``numeric``,
     whatever the arguments' type."""
-    return TypedFunc[object]("log", (base, bind(value, (base,))))
+    # PostgreSQL has only log(numeric, numeric): a float did not cast implicitly (F27).
+    args = (Cast(base, "numeric"), Cast(bind(value, (base,)), "numeric"))
+    return TypedFunc[object]("log", args)
 
 
 def mod[N: (int, int | None, Decimal, Decimal | None)](

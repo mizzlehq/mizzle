@@ -56,6 +56,7 @@ from mizzle import (
     to_timestamp,
     unnest,
 )
+from mizzle.core.sql.nodes import Expr
 from tests.models import Posts, Role, Users
 
 
@@ -324,3 +325,123 @@ async def test_membership_of_a_comparison(db: Database) -> None:
         assert await tx.select(Flags.a).from_(Flags).where(in_(matches, [True, False])) == [
             (False,)
         ]
+
+
+async def test_operator_expressions_on_the_right_keep_their_meaning(db: Database) -> None:
+    # F20: a json field or AT TIME ZONE right of an operator had no parentheses, and
+    # PostgreSQL reads left to right: 'k=' || meta ->> 'k' was ('k=' || meta) ->> 'k'.
+    from mizzle import regex
+
+    await seed(db)
+    await db.update(Posts).set(meta={"k": "c.t", "tz": "Asia/Tokyo"}).where(eq(Posts.id, 1))
+    one = eq(Posts.id, 1)
+    assert await db.select("k=" + get_field_text(Posts.meta, "k")).from_(Posts).where(one) == [
+        ("k=c.t",)
+    ]
+    assert await db.select(Posts.id).from_(Posts).where(
+        regex(Posts.title, get_field_text(Posts.meta, "k"))
+    ) == [(1,)]
+    assert await db.select(contains(Posts.meta, get_field(Posts.meta, "a"))).from_(Posts).where(
+        eq(Posts.id, 2)
+    ) == [(False,)]
+    stamp = datetime.datetime(2024, 1, 1, tzinfo=datetime.UTC)
+    await db.update(Users).set(created_at=stamp).where(eq(Users.id, 1))
+    zone = cast("Expr[str]", get_field_text(Posts.meta, "tz"))
+    local = at_time_zone(Users.created_at, zone)
+    query = db.select(local).from_(Users).join(Posts, eq(Posts.author_id, Users.id)).where(one)
+    assert await query == [(datetime.datetime(2024, 1, 1, 9, 0),)]
+
+
+async def test_plus_concatenates_text_helpers(db: Database) -> None:
+    # F21: + on two text helpers the compiler did not know as text was numeric +.
+    import hashlib
+
+    from mizzle import func, md5, nullable
+
+    await seed(db)
+    await db.update(Posts).set(meta={"k": "v"}).where(eq(Posts.id, 1))
+    exprs = {
+        "l": left(Users.email, 1) + left(Users.email, 2),
+        "m": substring(Users.email, 1, 1) + md5(Users.email),
+        "f": func[str]("initcap", Users.email) + func[str]("initcap", Users.email),
+        "n": nullable(left(Users.email, 1)) + left(Users.email, 1),
+    }
+    row = (await db.select(exprs).from_(Users).where(eq(Users.id, 1)))[0]
+    assert row["l"] == "aan"
+    assert row["m"] == "a" + hashlib.md5(b"ann@x").hexdigest()
+    assert row["f"] == "Ann@XAnn@X"
+    assert row["n"] == "aa"
+    field = get_field_text(Posts.meta, "k")
+    assert await db.select(field + field).from_(Posts).where(eq(Posts.id, 1)) == [("vv",)]
+    assert await db.select(collate(field, "C") + field).from_(Posts).where(eq(Posts.id, 1)) == [
+        ("vv",)
+    ]
+
+
+async def test_negations_and_comparisons_under_is_null(db: Database) -> None:
+    # F22: NOT EXISTS (...) IS NOT NULL is NOT (EXISTS (...) IS NOT NULL).
+    # F24: a IS DISTINCT FROM b IS NULL was a syntax error.
+    from mizzle import is_not_null, is_null, not_exists
+
+    await seed(db)
+    none = db.select(Posts.id).from_(Posts).where(eq(Posts.author_id, 999))
+    row = (
+        await db.select(
+            {
+                "a": is_not_null(not_exists(none)),
+                "b": is_null(not_exists(none)),
+                "c": is_null(is_distinct_from(Users.bio, "a")),
+                "d": eq(not_exists(none), True),
+            }
+        )
+        .from_(Users)
+        .where(eq(Users.id, 1))
+    )[0]
+    assert row == {"a": True, "b": False, "c": False, "d": True}
+
+
+async def test_nullable_condition_group_keeps_its_parentheses(db: Database) -> None:
+    # F23: and_(nullable(or_(a, b)), c) lost the parentheses around a OR b.
+    from mizzle import and_, nullable, or_
+
+    await seed(db)
+    either = cast("Expr[bool]", nullable(or_(eq(Users.id, 1), eq(Users.id, 2))))
+    assert await db.select(Users.id).from_(Users).where(and_(either, eq(Users.id, 2))) == [(2,)]
+
+
+async def test_numbers_next_to_integer_columns(db: Database) -> None:
+    # F27: log() of a float. F28: an int beyond the column's integer type. F30: a
+    # fraction next to an integer column was truncated by the driver.
+    from mizzle import Table, gt, log, lt, placeholder, sql
+    from mizzle.pg import double_precision, integer, smallint
+
+    class Nums(Table, name="nums"):
+        n = integer()
+        s = smallint()
+        f = double_precision()
+
+    async with db.transaction() as tx:
+        await tx.execute(sql("CREATE TEMP TABLE nums (n int, s smallint, f float8) ON COMMIT DROP"))
+        await tx.insert(Nums).values([{"n": 1, "s": 8, "f": 8.0}, {"n": 2, "s": 8, "f": 8.0}])
+        logs = await tx.select(log(Nums.f, 64.0)).from_(Nums).where(eq(Nums.n, 1))
+        assert logs == [(Decimal("2.0000000000000000"),)]
+        assert await tx.select(Users.id).from_(Users).where(eq(Users.id, 3_000_000_000)) == []
+        assert await tx.select(Nums.n).from_(Nums).where(lt(Nums.n, 10**30)) == [(1,), (2,)]
+        row = (
+            await tx.select({"s": Nums.s + 100000, "n": Nums.n * 3_000_000_000})
+            .from_(Nums)
+            .where(eq(Nums.n, 1))
+        )[0]
+        assert row == {"s": 100008, "n": 3_000_000_000}
+        n = cast("Expr[object]", Nums.n)  # the types refuse these values already
+        assert await tx.select(Nums.n).from_(Nums).where(eq(n, 2.0)) == [(2,)]
+        for bad in (eq(n, 1.9), lt(n, Decimal("1.5")), gt(n, True)):
+            with pytest.raises(QueryError, match="integer"):
+                await tx.select(Nums.n).from_(Nums).where(bad)
+        prepared = tx.select(Nums.n).from_(Nums).where(eq(Nums.n, placeholder("v"))).prepare()
+        assert await prepared.execute(v=2) == [(2,)]
+        with pytest.raises(QueryError, match="integer"):
+            await prepared.execute(v=1.9)
+        insert = tx.insert(Nums).values(n=placeholder("v")).prepare()
+        with pytest.raises(QueryError, match="integer"):
+            await insert.execute(v=1.9)

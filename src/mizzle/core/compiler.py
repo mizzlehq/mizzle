@@ -108,7 +108,7 @@ class CompiledQuery:
         params = tuple(
             value
             if p is None
-            else (p.column.encode(values[p.name]) if p.column else values[p.name])
+            else (_encode(p.column, values[p.name]) if p.column else values[p.name])
             for value, p in zip(self.params, self.placeholders, strict=True)
         )
         return CompiledQuery(
@@ -124,6 +124,39 @@ class CompiledQuery:
 
 
 _JSON = ("json", "jsonb")
+# Integer column types and the bound of their values (F28, F30).
+_INT_LIMITS = {
+    "smallint": 2**15,
+    "smallserial": 2**15,
+    "integer": 2**31,
+    "serial": 2**31,
+    "bigint": 2**63,
+    "bigserial": 2**63,
+}
+
+
+def _encode(column: ColumnBase, value: object) -> object:
+    """``value`` encoded by ``column``. A fraction or a bool next to an integer column is
+    refused: the driver sent 1.9 as the integer 1, so eq(n, 1.9) matched n = 1 (F30)."""
+    if column.sql_type in _INT_LIMITS and (
+        isinstance(value, bool)
+        or (isinstance(value, float) and not value.is_integer())
+        or (isinstance(value, Decimal) and value != value.to_integral_value())
+    ):
+        raise QueryError(
+            f"{column.qualified_name} is an integer column; a {type(value).__name__} "
+            "next to it would be truncated. Pass an int, or cast() the column"
+        )
+    return column.encode(value)
+
+
+def _wider_int(column: ColumnBase, value: object) -> str | None:
+    """The type to send an int as when ``column``'s own integer type cannot hold it:
+    eq(Users.id, 3_000_000_000) failed to encode instead of matching nothing (F28)."""
+    limit = _INT_LIMITS.get(column.sql_type)
+    if limit is None or not isinstance(value, int) or -limit <= value < limit:
+        return None
+    return "bigint" if -(2**63) <= value < 2**63 else "numeric"
 
 
 def no_nul(text: str) -> str:
@@ -150,6 +183,11 @@ def interval_text(value: datetime.timedelta) -> str:
 def _plain_column(item: Node) -> bool:
     expr = item.expr if isinstance(item, OrderBy) else item
     return isinstance(expr, ColumnBase | CteColumn)
+
+
+def _output_key(column: ColumnBase | CteColumn) -> object:
+    """How a UNION's ORDER BY finds a selected column again (see ``_output_names``)."""
+    return id(column) if isinstance(column, ColumnBase) else (id(column.cte), column.name)
 
 
 type _Visitor = Callable[[Compiler, Node], str]
@@ -211,8 +249,9 @@ class Compiler:
         self._context = None
         self._scopes = []
         self._alias_count = 0
-        # id(column) -> its output name, while a UNION's ORDER BY renders (C42).
-        self._output_names: dict[int, str] = {}
+        # column -> its output name, while a UNION's ORDER BY renders (C42): by id() for a
+        # table column, by (id(cte), name) for a CTE or subquery column (F26).
+        self._output_names: dict[object, str] = {}
 
     def compile(self, node: Node) -> CompiledQuery:
         self._params, self._placeholders, self._raw, self._locking = [], [], False, False
@@ -324,8 +363,12 @@ class Compiler:
 
     def operand(self, node: Node) -> str:
         """An expression used inside a larger one; boolean groups get parentheses."""
+        while isinstance(node, Nullable):  # and_(nullable(or_(a, b)), c) lost them (F23)
+            node = node.expr
         text = self.visit(node)
-        return f"({text})" if isinstance(node, BoolOp | Not) else text
+        # NOT binds more loosely than IS: NOT EXISTS (...) IS NULL negated the IS (F22).
+        negated = isinstance(node, Exists) and node.negate
+        return f"({text})" if negated or isinstance(node, BoolOp | Not) else text
 
     def operand_of(self, node: Node, other: Node | None = None) -> str:
         """``node`` next to ``other`` in an operator. PostgreSQL types the parameters of
@@ -333,8 +376,12 @@ class Compiler:
         to text gets a parameter for each."""
         while isinstance(node, Nullable):
             node = node.expr
-        if isinstance(node, BinaryOp | Between | InList | Postfix):
+        if isinstance(node, BinaryOp | Between | InList | Postfix) or issubclass(
+            type(node), PostfixOp
+        ):
             # Comparisons do not associate, and IN binds more tightly than = (B32).
+            # PostgreSQL reads other operators left to right: 'a' || meta ->> 'k' was
+            # ('a' || meta) ->> 'k' (F20).
             return f"({self.visit(node)})"
         if not isinstance(node, Raw) or other is None:
             return self.operand(node)
@@ -364,7 +411,7 @@ class Compiler:
         if node.table is None:
             raise QueryError(f"column {node.attr!r} is not attached to a table")
         if not self.qualify_columns:
-            name = self._output_names.get(id(node))
+            name = self._output_names.get(_output_key(node))
             return self.column_name(node) if name is None else self.quote(name)
         for scope in reversed(self._scopes):
             if node.table in scope:
@@ -377,12 +424,19 @@ class Compiler:
         key = (id(node), self._context)
         bound = self._bound.get(key)
         if bound is None:
-            value = node.column.encode(node.value) if node.column is not None else node.value
-            if self.inline_literals and node.column is not None:
+            column = node.column
+            if column is None:
+                bound = self._bound[key] = (node, self.bind(node.value))
+            elif self.inline_literals:
                 # In the column's type: ARRAY['a'] was text[] next to varchar[] (Q4-1).
-                bound = self._bound[key] = (node, self.column_literal(node.column, value))
+                value = column.encode(node.value)
+                bound = self._bound[key] = (node, self.column_literal(column, value))
             else:
-                bound = self._bound[key] = (node, self.bind(value))
+                value = _encode(column, node.value)
+                marker = self.bind(value)
+                if (wider := _wider_int(column, value)) is not None:
+                    marker = f"CAST({marker} AS {wider})"
+                bound = self._bound[key] = (node, marker)
         return bound[1]
 
     def visit_Placeholder(self, node: Placeholder) -> str:
@@ -430,10 +484,11 @@ class Compiler:
         return f"NOT ({self.visit(node.item)})"
 
     def visit_Postfix(self, node: Postfix) -> str:
-        return f"{self.operand(node.item)} {node.op}"
+        return f"{self.operand_of(node.item)} {node.op}"  # a IS DISTINCT FROM b IS NULL (F24)
 
     def visit_PostfixOp(self, node: PostfixOp[object]) -> str:
-        return f"{self.operand(node.item)} {node.op} {self.visit(node.right)}"
+        item, right = self.operand_of(node.item), self.operand_of(node.right)
+        return f"{item} {node.op} {right}"
 
     def visit_AnyAll(self, node: AnyAll[object]) -> str:
         if node.values is not None:
@@ -610,7 +665,7 @@ class Compiler:
 
     def visit_CteColumn(self, node: CteColumn) -> str:
         if not self.qualify_columns:
-            return self.quote(node.name)
+            return self.quote(self._output_names.get(_output_key(node), node.name))
         return f"{self.quote(node.cte.alias or node.cte.name)}.{self.quote(node.name)}"
 
     def visit_CompoundBase(self, node: CompoundBase) -> str:
@@ -628,7 +683,12 @@ class Compiler:
             while isinstance(first, CompoundBase):
                 first = first.left
             names = first.projection if isinstance(first.projection, dict) else {}
-            outputs = {id(e): key for key, e in names.items() if isinstance(e, ColumnBase)}
+            outputs: dict[object, str] = {}
+            for key, e in names.items():
+                while isinstance(e, Nullable):  # nullable(column) is named by its key too (F26)
+                    e = e.expr
+                if isinstance(e, ColumnBase | CteColumn):
+                    outputs[_output_key(e)] = key
             qualify, self.qualify_columns = self.qualify_columns, False
             saved, self._output_names = self._output_names, outputs
             try:
