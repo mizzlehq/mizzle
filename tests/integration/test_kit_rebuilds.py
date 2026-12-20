@@ -931,3 +931,180 @@ async def test_a_renamed_not_valid_constraint_is_validated(kit_url: str) -> None
         "SELECT bool_and(convalidated) FROM pg_constraint WHERE conrelid = 'posts'::regclass",
     )
     assert row[0] is True
+
+
+@pytest.mark.parametrize(
+    ("before", "after", "renames"),
+    [
+        ("enum aa { x, y }\nenum bb { p }", "enum aa { x }\nenum bb { p, q }", None),
+        ("enum aa { a, b }", "enum aa { a, b2, c }", {"aa.b": "b2"}),
+    ],
+    ids=["replaced", "renamed-value"],
+)
+async def test_a_failed_migration_that_adds_an_enum_value_runs_again(
+    kit_url: str, before: str, after: str, renames: dict[str, str] | None
+) -> None:
+    # G17: ADD VALUE runs outside the transaction, so the enum steps before it committed on
+    # their own. When a later step failed, every run again failed on them ("type
+    # aa__mizzle_old already exists", RENAME VALUE of a value that is gone). New values are
+    # added first now, and the rest is one transaction.
+    from mizzle.kit.diff import StrictRenames, no_renames
+    from mizzle.kit.dsl import to_snapshot
+
+    table = "\ntable t {\n id serial @id\n a aa?\n code text? U\n}"
+    old = to_snapshot(before + table.replace(" U", ""))
+    new = to_snapshot(after + table.replace(" U", " @unique"))
+    await migrate(kit_url, empty_snapshot("postgresql"), old)
+    await execute(kit_url, "INSERT INTO t (code) VALUES ('k'), ('k')")
+    resolve = no_renames if renames is None else StrictRenames(renames)
+    statements = dialect.render(diff(old, new, resolve))
+    with pytest.raises(DatabaseError, match="could not create unique index"):
+        await apply(kit_url, statements)
+    await execute(kit_url, "DELETE FROM t WHERE id = 2")
+    await apply(kit_url, statements)
+    assert diff(await live(kit_url), new, compare_expressions=False) == []
+
+
+@pytest.mark.parametrize("validated", [True, False], ids=["validated", "made-not-valid"])
+async def test_a_foreign_key_whose_types_and_not_valid_change_together(
+    kit_url: str, validated: bool
+) -> None:
+    # G36: the F01 match compared not_valid too, so removing (or adding) it with the type
+    # change planned no drop and re-add: "foreign key constraint child_pid_fkey cannot be
+    # implemented". Re-added in its new state; no VALIDATE of the dropped one.
+    src = "table parent {\n id T @id\n}\ntable child {\n id serial @id\n pid T -> parent.id NV\n}"
+    old, new = ("@not_valid", "") if validated else ("", "@not_valid")
+    value = "'6f1c1d9e-1b1a-4f6e-9a77-1d1c1e1f1a1b'"
+    await migrated(
+        kit_url,
+        src.replace(" T", " text").replace("NV", old),
+        src.replace(" T", " uuid").replace("NV", new),
+        f"INSERT INTO parent VALUES ({value}); INSERT INTO child (pid) VALUES ({value})",
+    )
+    row = await fetch_one(
+        kit_url, "SELECT convalidated FROM pg_constraint WHERE conname = 'child_pid_fkey'"
+    )
+    assert row[0] is validated
+
+
+async def test_a_foreign_key_whose_both_sides_change_collation(kit_url: str) -> None:
+    # G39: only base-type changes counted as rebuilt for F01, so p.code and c.pc both made
+    # nondeterministic failed: "foreign key constraint c_pc_fkey cannot be implemented".
+    await execute(
+        kit_url,
+        "CREATE COLLATION ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false)",
+    )
+    src = "table p {\n id serial @id\n code text @unique C\n}\ntable c {\n id serial @id\n"
+    src += " pc text? -> p.code C\n}"
+    await migrated(
+        kit_url,
+        src.replace(" C", ""),
+        src.replace(" C", ' @collate("ci")'),
+        "INSERT INTO p (code) VALUES ('a'); INSERT INTO c (pc) VALUES ('a')",
+    )
+
+
+async def test_an_identity_restarted_above_its_new_maximum(kit_url: str) -> None:
+    # G37: pg_sequence_last_value() is NULL until nextval after setval(..., false) (or a
+    # RESTART), so the bound check read the START value, kept the sequence, and failed:
+    # "RESTART value (41) cannot be greater than MAXVALUE (30)". It restarts past the rows.
+    src = "table t {\n id integer @id @identity(by_default OPTS)\n}"
+    await migrated(
+        kit_url,
+        src.replace("OPTS", ""),
+        src.replace("OPTS", ", max_value: 30"),
+        "INSERT INTO t SELECT FROM generate_series(1, 25);"
+        "SELECT setval(pg_get_serial_sequence('t', 'id'), 41, false)",
+    )
+    assert (await fetch_one(kit_url, "INSERT INTO t DEFAULT VALUES RETURNING id"))[0] == 26
+
+
+async def test_an_identity_narrowed_with_its_bounds(kit_url: str) -> None:
+    # G40: ALTER TYPE integer ran before the bounds were set, and the sequence kept
+    # MAXVALUE 5000000000, out of range for integer (22023), even on an empty table.
+    src = "table t {\n id TYPE @id @identity(by_default OPTS)\n v text?\n}"
+    await migrated(
+        kit_url,
+        src.replace("TYPE", "bigint").replace("OPTS", ", max_value: 5000000000"),
+        src.replace("TYPE", "integer").replace("OPTS", ""),
+        "INSERT INTO t (v) VALUES ('x')",
+    )
+    row = await fetch_one(
+        kit_url,
+        "SELECT seqtypid::regtype::text, seqmax FROM pg_sequence"
+        " WHERE seqrelid = 't_id_seq'::regclass",
+    )
+    assert tuple(row) == ("integer", 2147483647)
+    assert (await fetch_one(kit_url, "INSERT INTO t DEFAULT VALUES RETURNING id"))[0] == 2
+
+
+_T1 = "table t1 {\n id serial @id\n x integer?\n IX\n}\n"
+_T2 = "table t2 {\n id serial @id\n y integer?\n IY\n}\n"
+
+
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [
+        (
+            _T1.replace("IX", '@@index(x) @name("ix_old")')
+            + _T2.replace("IY", '@@index(y) @name("ix_new")'),
+            _T1.replace("IX", '@@index(x) @name("ix_new")') + _T2.replace("IY", ""),
+        ),
+        (
+            _T1.replace("IX", '@@index(x) @name("ix_a")')
+            + _T2.replace("IY", '@@index(y) @name("ix_b")'),
+            _T1.replace("IX", '@@index(x) @name("ix_b")'),
+        ),
+        (
+            _T1.replace("IX", "") + _T2.replace("IY", '@@index(y) @name("ix_y")'),
+            _T1.replace("IX", "")
+            + 'view mv @materialized {\n x integer\n @@index(x) @name("ix_y")\n}'
+            + " as (SELECT 1 AS x)",
+        ),
+        (
+            _T1.replace("IX", "") + "table old_x {\n id serial @id\n}",
+            _T1.replace("IX", '@@index(x) @name("old_x")'),
+        ),
+        (
+            _T2.replace("IY", '@@index(y) @name("foo")'),
+            "table foo {\n id serial @id\n}",
+        ),
+    ],
+    ids=[
+        "index-renamed-onto-dropped-index",
+        "index-renamed-onto-dropped-tables-index",
+        "dropped-tables-index-name-to-matview-index",
+        "dropped-table-name-to-index",
+        "dropped-tables-index-name-to-table",
+    ],
+)
+async def test_a_relation_name_freed_by_a_drop_is_taken(
+    kit_url: str, before: str, after: str
+) -> None:
+    # G38: tables, views, indexes and materialized views share one name space per schema.
+    # A name was taken (by a rename, a table, an index) before the drop that frees it ran:
+    # 'relation "ix_new" already exists'.
+    await migrated(
+        kit_url, before, after, "INSERT INTO t1 (x) VALUES (1)" if "t1" in before else ""
+    )
+
+
+async def test_a_role_owning_its_schema_migrates_without_create_on_the_database(
+    kit_url: str, pg_url: str
+) -> None:
+    # G18 (F12 follow-up): CREATE SCHEMA IF NOT EXISTS checks CREATE on the database even
+    # when the schema exists, so a role owning a schema a DBA made could not migrate.
+    from mizzle.kit.dsl import to_snapshot
+
+    user = f"kit_own_{uuid.uuid4().hex[:8]}"
+    await execute(kit_url, f"CREATE ROLE {user} LOGIN PASSWORD 'pw'")
+    try:
+        await execute(kit_url, f"CREATE SCHEMA app AUTHORIZATION {user}")
+        base, _, database = kit_url.rpartition("/")
+        url = f"postgresql://{user}:pw@{base.rpartition('@')[2]}/{database}"
+        new = to_snapshot("table app.posts {\n id serial @id\n}")
+        await apply(url, dialect.render(diff(empty_snapshot("postgresql"), new)))
+        assert (await fetch_one(kit_url, "SELECT to_regclass('app.posts')::text"))[0]
+    finally:
+        await execute(kit_url, f"DROP OWNED BY {user}")
+        await execute(pg_url, f"DROP ROLE {user}")
