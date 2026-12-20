@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import copy
 import dataclasses
+import heapq
 import re
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Literal, Protocol
 
@@ -645,17 +646,19 @@ def _diff_table(
             plan.alter_columns.append(
                 AlterColumnIdentity(schema, name, cname, old_identity, None, column["type"])
             )
-        # A narrower type fails while the sequence's bounds are out of its range: they are
-        # set first, on the old type (G40). A wider one may need its range: set after.
+        # A narrower type fails while the sequence's bounds or value are out of its range:
+        # they are set first, on the old type (G40), even with the same options (H15). A
+        # wider one may need its range: set after.
         identity_first = (
             old_identity is not None
             and new_identity is not None
-            and old_identity != new_identity
             and _INTEGER_SIZE.get(column["type"], 0) < _INTEGER_SIZE.get(before["type"], 0)
         )
         if identity_first:
             plan.alter_columns.append(
-                AlterColumnIdentity(schema, name, cname, old_identity, new_identity, column["type"])
+                AlterColumnIdentity(
+                    schema, name, cname, old_identity, new_identity, column["type"], before["type"]
+                )
             )
         if before["type"] != column["type"]:
             if old_default is not None:  # it may not cast to the new type; set it again after
@@ -933,13 +936,16 @@ def diff(
 def _order_reused_names(old: Snapshot, old_tables: Mapping[str, TableSnap], plan: _Plan) -> None:
     """Tables, views, indexes and materialized views share one name space per schema (F05,
     G38). A table whose drop frees a name the migration takes is dropped early, before the
-    creates, and an index or key renamed onto a freed name is renamed after the drops."""
+    creates; when the name is one of its indexes or keys, only that goes early (H13, H14).
+    An index or key renamed onto a freed name is renamed after the drops, and so is a
+    constraint renamed onto a dropped constraint's name (H16)."""
 
     def own(table: TableSnap) -> set[tuple[str, str]]:
         return {(table["schema"], n) for n in {table["name"], *_relation_names(table)}}
 
     taken: set[tuple[str, str]] = set()
     freed: set[tuple[str, str]] = set()
+    dropped: set[tuple[str, str, str]] = set()  # checks and foreign keys, per table
     for step in plan.steps():
         match step:
             case CreateTable(table=table):
@@ -957,25 +963,159 @@ def _order_reused_names(old: Snapshot, old_tables: Mapping[str, TableSnap], plan
                 freed |= {(schema, n) for n in {name, *indexes}}
             case DropIndex(schema=schema, name=name):
                 freed.add((schema, name))
-            case DropConstraint(schema=schema, name=name, kind="primary_key" | "unique"):
-                freed.add((schema, name))
+            case DropConstraint(schema=schema, table=table_name, name=name, kind=dropped_kind):
+                was = old_tables[key(schema, table_name)]
+                # Not a foreign key renamed, then dropped by its new name to be added again.
+                if name in {*was["checks"], *was["foreign_keys"]}:
+                    dropped.add((schema, table_name, name))
+                if dropped_kind in ("primary_key", "unique"):
+                    freed.add((schema, name))
             case _:
                 pass
     late = [
         s
         for s in plan.renames
-        if isinstance(s, RenameIndex | RenameConstraint) and (s.schema, s.new) in freed
+        if isinstance(s, RenameIndex | RenameConstraint)
+        and (
+            (s.schema, s.new) in freed
+            or (isinstance(s, RenameConstraint) and (s.schema, s.table, s.new) in dropped)
+        )
     ]
-    taken |= {(s.schema, s.new) for s in late}
-    plan.renames = [s for s in plan.renames if s not in late]
-    plan.late_renames = [*late]
-    early = [
+    # A rename onto a name a late rename vacates is late too (H17).
+    while more := [
         s
-        for s in plan.drop_tables
-        if isinstance(s, DropTable) and own(old_tables[key(s.schema, s.name)]) & taken
-    ]
-    plan.drop_tables = [s for s in plan.drop_tables if s not in early]
-    plan.drop_early += early
+        for s in plan.renames
+        if isinstance(s, RenameIndex | RenameConstraint)
+        and s not in late
+        and (s.schema, s.new) in {(t.schema, t.old) for t in late}
+    ]:
+        late += more
+    taken |= {(s.schema, s.new) for s in late}
+    plan.renames = _order_renames([s for s in plan.renames if s not in late])
+    plan.late_renames = _order_renames(late)
+    for drops in (plan.drop_tables, plan.drop_replaced):
+        for step in list(drops):
+            if not isinstance(step, DropTable):
+                continue
+            table = old_tables[key(step.schema, step.name)]
+            # A replaced table's own name goes to the view that is created after its drop.
+            if drops is plan.drop_tables and (step.schema, step.name) in taken:
+                drops.remove(step)
+                plan.drop_early.append(step)
+                continue
+            # The table can still be in use until its drop (a default naming its sequence).
+            for n in sorted(_relation_names(table)):
+                if (step.schema, n) not in taken:
+                    continue
+                if n in table["indexes"]:
+                    plan.drop_early.append(DropIndex(step.schema, n))
+                else:
+                    kind: ConstraintKind = "unique" if n in table["uniques"] else "primary_key"
+                    plan.drop_early.append(DropConstraint(step.schema, step.name, n, kind))
+
+
+type _Name = tuple[str, ...]
+type _Names = tuple[set[_Name], set[_Name], set[_Name]]
+
+
+def _names(step: Step) -> _Names | None:
+    """What a rename needs to exist (a table under its new name), the names it vacates and
+    the names it takes; ``None`` for a step that keeps its place among the others."""
+    match step:
+        case RenameTable(schema=schema, old=old, new=new):
+            return (
+                {("table", schema, old)},
+                {("rel", schema, old)},
+                {
+                    ("rel", schema, new),
+                    ("table", schema, new),
+                },
+            )
+        case SetTableSchema(schema=schema, name=name, new_schema=new_schema):
+            return (
+                {("table", schema, name)},
+                {("rel", schema, name)},
+                {
+                    ("rel", new_schema, name),
+                    ("table", new_schema, name),
+                    ("schema", new_schema),  # its indexes are there now
+                },
+            )
+        case RenameColumn(schema=schema, table=table):
+            return {("table", schema, table)}, set(), set()
+        case RenameConstraint(schema=schema, table=table, old=old, new=new):
+            # A key's index is renamed with it; a check or foreign key has none, and only
+            # its order among the renames is fixed by counting it.
+            return (
+                {("table", schema, table)},
+                {("con", schema, table, old), ("rel", schema, old)},
+                {("con", schema, table, new), ("rel", schema, new)},
+            )
+        case RenameIndex(schema=schema, old=old, new=new):
+            return {("schema", schema)}, {("rel", schema, old)}, {("rel", schema, new)}
+        case _:
+            return None
+
+
+def _order_renames(steps: Sequence[Step]) -> list[Step]:
+    """Each rename after the ones that vacate its new name (H17), and after the ones that
+    give the table it names its name; otherwise as listed. A cycle (two indexes swapping
+    names) goes through a temporary name."""
+    pending: list[tuple[Step, _Names | None]] = [(s, _names(s)) for s in steps]
+    out: list[Step] = []
+    taken = {
+        key(s.schema, n)
+        for s in steps
+        if isinstance(s, RenameIndex | RenameConstraint)
+        for n in (s.old, s.new)
+    }
+
+    def before(i: int, a: _Names | None, j: int, b: _Names | None) -> bool:
+        if a is None or b is None:
+            return i < j
+        if i < j and a[2] & b[0]:
+            return True
+        # The name b takes is the one a vacates, unless b made what a renames (a move,
+        # then a rename in the new schema).
+        return bool(a[1] & b[2]) and not (j < i and b[2] & a[0])
+
+    while pending:
+        after = [
+            [j for j, (_, b) in enumerate(pending) if j != i and before(i, a, j, b)]
+            for i, (_, a) in enumerate(pending)
+        ]
+        waiting = [0] * len(pending)
+        for js in after:
+            for j in js:
+                waiting[j] += 1
+        ready = [j for j, n in enumerate(waiting) if n == 0]
+        heapq.heapify(ready)
+        done: set[int] = set()
+        while ready:
+            i = heapq.heappop(ready)
+            out.append(pending[i][0])
+            done.add(i)
+            for j in after[i]:
+                waiting[j] -= 1
+                if waiting[j] == 0:
+                    heapq.heappush(ready, j)
+        pending = [p for j, p in enumerate(pending) if j not in done]
+        for j, (step, _) in enumerate(pending):
+            if not isinstance(step, RenameIndex | RenameConstraint):
+                continue
+            aside = _temporary_enum_name(step.schema, step.old, taken)
+            first = dataclasses.replace(step, new=aside)
+            names = _names(first)
+            if not any(before(i, a, j, names) for i, (_, a) in enumerate(pending) if i != j):
+                taken.add(key(step.schema, aside))
+                out.append(first)
+                rest = dataclasses.replace(step, old=aside)
+                pending[j] = (rest, _names(rest))
+                break
+        else:
+            if pending:
+                raise MigrationError(f"cannot order {[s.describe() for s, _ in pending]}")
+    return out
 
 
 # -- views, policies ----------------------------------------------------------------

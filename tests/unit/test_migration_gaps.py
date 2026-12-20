@@ -163,7 +163,7 @@ def test_identity_options() -> None:
 
 def test_table_dropped_before_one_reusing_its_index_names() -> None:
     """Found by fuzzing: a rename without the resolver (--no-renames) creates the new table
-    with the old one's index name, so the old table must be gone first."""
+    with the old one's index name, so the old index must be gone first."""
 
     def table(name: str) -> type[Table]:
         def config(cls: type[Table]) -> list[Constraint]:
@@ -173,10 +173,12 @@ def test_table_dropped_before_one_reusing_its_index_names() -> None:
         return type("T", (Table,), attrs, name=name)
 
     old, new = build_snapshot([table("a")], dialect), build_snapshot([table("b")], dialect)
+    # Only the index goes before the creates: the table may still be in use (H13).
     assert [s.describe() for s in diff(old, new)] == [
-        "drop table a",
+        "drop index t_ix",
         "create table b",
         "create index t_ix",
+        "drop table a",
     ]
 
 

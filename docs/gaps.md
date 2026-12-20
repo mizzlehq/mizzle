@@ -110,11 +110,13 @@ manages and runs every migration again.
 ## A name that moves in one migration
 
 A table, view, index or enum may take the name of one dropped in the same migration
-(tables, views, indexes and materialized views share one name space per schema), and an
-index may be renamed onto it. Two cases still fail when the migration runs: renaming or
-moving a table onto the name of a table or index dropped in that migration, and dropping a
-view that a policy uses so a table can take its name. Split such a change into two
-migrations: drop first, then rename or create.
+(tables, views, indexes and materialized views share one name space per schema), an index
+or constraint may be renamed onto it, and renames may take names other renames vacate,
+swaps included. Three cases still fail when the migration runs: renaming or moving a table
+onto the name of a table or index dropped in that migration, dropping a view that a policy
+uses so a table can take its name, and giving a dropped table's own name to an index while
+the migration still changes something that uses that table (a default calling its
+sequence). Split such a change into two migrations: drop first, then rename or create.
 
 ## Values of custom() columns
 
