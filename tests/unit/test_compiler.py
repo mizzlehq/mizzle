@@ -1,9 +1,11 @@
 from typing import Any
+from typing import cast as cast_
 
 import pytest
 
 from mizzle.core.compiler import CompiledQuery
 from mizzle.core.errors import QueryError
+from mizzle.core.query.builder import QueryBuilder
 from mizzle.core.sql.nodes import Node
 from mizzle.core.sql.operators import (
     and_,
@@ -166,3 +168,66 @@ def test_a_placeholder_int_too_big_for_its_column_is_a_clear_error() -> None:
     with pytest.raises(QueryError, match=r"Users\.id.*too big"):
         query.bind({"id": 3_000_000_000})
     assert query.bind({"id": 7}).params == (7,)
+
+
+def test_a_value_next_to_excluded_is_encoded_by_its_column() -> None:
+    # G26: excluded(col) gave no column to encode the value next to it: a custom()
+    # encoder never ran and the driver got the raw int.
+    from mizzle.core.schema.table import Table
+    from mizzle.core.sql.nodes import Expr
+    from mizzle.core.sql.operators import ne
+    from mizzle.pg import custom, integer
+
+    class Coded(Table, name="coded"):
+        id = integer().primary_key()
+        c = custom("text", py_type=int, encode=lambda v: str(v), decode=lambda s: int(s))
+
+    c = cast_("Expr[object]", cast_(object, excluded(Coded.c)))
+    assert compile_(ne(c, 5)) == ('excluded."c" <> $1', ("5",))
+
+
+def test_none_in_a_bound_in_list_is_refused() -> None:
+    # G28: in_/not_in with a placeholder bound to a list holding None silently matched
+    # nothing (n <> ALL ('{2,NULL}') is never true); a literal list already raised (F25).
+    for build in (in_, not_in):
+        query = PostgresCompiler().compile(build(Users.id, placeholder("ids")))
+        with pytest.raises(QueryError, match="use is_null"):
+            query.bind({"ids": [2, None]})
+        assert query.bind({"ids": [2]}).params == ([2],)
+
+
+def test_union_order_by_a_column_that_is_not_selected_is_refused(qb: QueryBuilder) -> None:
+    # G31: a column missing from the first select fell back to its bare name, which
+    # silently named another output column: ORDER BY "bio" sorted by the email.
+    first = qb.select({"id": Users.id, "bio": Users.email}).from_(Users)
+    query = first.union(qb.select({"id": Users.id, "bio": Users.email}).from_(Users))
+    with pytest.raises(QueryError, match=r"Users\.bio"):
+        query.order_by(desc(Users.bio)).to_sql()
+    assert query.order_by(desc(Users.email)).to_sql()[0].endswith('ORDER BY "bio" DESC')
+    plain = qb.select(Users.id).from_(Users).union(qb.select(Posts.id).from_(Posts))
+    with pytest.raises(QueryError, match=r"Users\.email"):
+        plain.order_by(Users.email).to_sql()
+
+
+def test_raw_operands_are_parenthesized() -> None:
+    # G32: flag <> $1 AND $2 read as (flag <> $1) AND $2; the parentheses B01 added
+    # inside and_/or_ are needed next to every operator. An IN list item keeps its text.
+    raw = sql("{} OR {}", 1, 2)
+    assert compile_(eq(Users.id, raw)) == ('"users"."id" = ($1 OR $2)', (1, 2))
+    assert compile_(is_null(raw)) == ("($1 OR $2) IS NULL", (1, 2))
+    # One operand already (a parameter, a call, a group, ANY (...)) keeps its text.
+    for text in ("{}", "now({})", "({} OR true)", "ANY ({})"):
+        assert compile_(eq(Users.id, sql(text, 1)))[0] == '"users"."id" = ' + text.format("$1")
+    assert compile_(in_(Users.id, cast_("list[int]", [sql("1"), 2]))) == (
+        '"users"."id" IN (1, $1)',
+        (2,),
+    )
+
+
+def test_any_on_the_left_is_moved_to_the_right() -> None:
+    # G34: eq(any_([1, 2]), n) compiled to ANY ($1) = n, a syntax error.
+    from mizzle import any_
+
+    assert compile_(lt(any_([1, 2]), Users.id)) == ('"users"."id" > ANY ($1)', ([1, 2],))
+    with pytest.raises(QueryError, match="ANY"):
+        compile_(ilike(any_(["a"]), Users.email))

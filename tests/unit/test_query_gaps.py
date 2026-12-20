@@ -221,9 +221,12 @@ def test_order_by_expression_after_union(qb: QueryBuilder) -> None:
         .select(k)
         .from_(cte)
         .except_(qb.select(u.id).from_(u))
-        .order_by(desc(k + 1), u.id)
+        .order_by(desc(k + 1), k)
     )
-    assert q2.to_sql()[0].endswith('AS "_combined" ORDER BY ("k" + $1) DESC, "id"')
+    assert q2.to_sql()[0].endswith('AS "_combined" ORDER BY ("k" + $1) DESC, "k"')
+    # u.id is selected only by the second query: the output column is "k", not "id" (G31).
+    with pytest.raises(QueryError, match="not selected"):
+        q2.order_by(u.id).to_sql()
     # A subquery in that ORDER BY still names its own tables: an outer column must not
     # silently bind to the subquery's table.
     inner = qb.select(Posts.id).from_(Posts).where(eq(Posts.author_id, Users.id))

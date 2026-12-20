@@ -438,6 +438,8 @@ readers_only = await db.select(Users.id).from_(Users).except_(writers_q)
 
 Both queries must have the same row type. The result takes `order_by`, `limit` and
 `offset`, and can become a CTE or subquery (`.cte(name)`, `.subquery(name)`).
+`order_by` refers to the columns the first query selects; a column it does not select
+is a `QueryError`.
 
 ## Aliases
 

@@ -12,7 +12,7 @@ from typing import Literal, cast, overload
 
 from mizzle.core.errors import QueryError
 from mizzle.core.schema.column import ColumnBase
-from mizzle.core.sql.functions import bind, column_of, path_keys, sql_type_of
+from mizzle.core.sql.functions import array_type_of, bind, column_of, no_none, path_keys
 from mizzle.core.sql.nodes import (
     Aggregate,
     AnyAll,
@@ -140,7 +140,7 @@ def _in(left: ExprBase, values: Iterable[object] | Node, negate: bool) -> Expr[b
     if isinstance(values, Placeholder):
         # IN ($1) would compare with the whole list as one value: bind it as an array,
         # typed by the left side like any_() (Q5).
-        quantified = AnyAll[object]("ALL" if negate else "ANY", values)
+        quantified = AnyAll[object]("ALL" if negate else "ANY", replace(values, in_list=True))
         return BinaryOp(left, "<>" if negate else "=", quantified)
     if isinstance(values, Node):  # subquery
         return InList(left, values, negate)
@@ -149,11 +149,7 @@ def _in(left: ExprBase, values: Iterable[object] | Node, negate: bool) -> Expr[b
             "in_()/not_in() take a sequence of values, not a string; wrap it in a list"
         )
     items = tuple(values)
-    if any(v is None for v in items):  # NOT IN with a NULL is never true (F25)
-        raise QueryError(
-            "None in an in_()/not_in() list never matches NULL in SQL; "
-            "use is_null() (or_(in_(...), is_null(...)))"
-        )
+    no_none(items)
     return InList(left, tuple(_wrap(v, left) for v in items), negate)
 
 
@@ -349,7 +345,8 @@ def all_[T](values: object) -> Expr[T]:
 # -- container operators (EX3, EX4) ---------------------------------------------------
 
 
-def _container(value: object, like: object = None) -> Node:
+def _container(value: object, like: object = None, *, empty: bool = False) -> Node:
+    """``empty``: whether an empty container is a useful operand (G35)."""
     column = column_of(like) if like is not None else None
     on_json = column is not None and column.sql_type in ("jsonb", "json")
     on_array = column is not None and column.item is not None
@@ -362,7 +359,7 @@ def _container(value: object, like: object = None) -> Node:
         return Cast(Param(cast("dict[str, object]", value)), "jsonb")
     if isinstance(value, (list, tuple, set, frozenset)):
         items: list[object] = list(cast("Iterable[object]", value))
-        if not items:
+        if not items and not empty:
             raise QueryError("an empty container is never a useful operand")
         if on_json:
             return Cast(Param(items), "jsonb")
@@ -370,8 +367,9 @@ def _container(value: object, like: object = None) -> Node:
             # No cast: the server types the parameter from the array column, and an
             # enum array's type name may need quotes or a schema (C38).
             return Param(items, column)
-        kind = next((t for v in items if (t := sql_type_of(v)) is not None), "text")
-        return Cast(Param(items), kind + "[]")
+        return Cast(Param(items), array_type_of(items))
+    if on_json:  # doc @> '"x"': a scalar is a JSON document too (G29)
+        return Cast(Param(value), "jsonb")
     return bind(value)
 
 
@@ -381,8 +379,9 @@ def contains(left: ExprBase, right: object) -> Expr[bool]:
 
 
 def contained_by(left: ExprBase, right: object) -> Expr[bool]:
-    """``left <@ right``: left is contained by right."""
-    return BinaryOp(left, "<@", _container(right, left))
+    """``left <@ right``: left is contained by right. ``[]`` finds the empty arrays;
+    ``contains()`` and ``overlaps()`` refuse it (always true, always false)."""
+    return BinaryOp(left, "<@", _container(right, left, empty=True))
 
 
 def overlaps(left: ExprBase, right: object) -> Expr[bool]:

@@ -28,6 +28,7 @@ from mizzle.core.sql.nodes import (
     Cast,
     Condition,
     CteColumn,
+    Excluded,
     Expr,
     ExprBase,
     Fragment,
@@ -66,7 +67,31 @@ _SQL_TYPES: tuple[tuple[type[object], str], ...] = (
 def sql_type_of(value: object) -> str | None:
     if isinstance(value, datetime.datetime):
         return "timestamp" if value.tzinfo is None else "timestamptz"
+    if isinstance(value, int) and not -(2**63) <= value < 2**63:  # beyond bigint (G33)
+        return "numeric"
     return next((name for kind, name in _SQL_TYPES if isinstance(value, kind)), None)
+
+
+def no_none(values: object) -> None:
+    """Refuse None in an in_()/not_in() list: NOT IN with a NULL is never true (F25)."""
+    items = _cast("Sequence[object]", values) if isinstance(values, list | tuple) else ()
+    if any(v is None for v in items):
+        raise QueryError(
+            "None in an in_()/not_in() list never matches NULL in SQL; "
+            "use is_null() (or_(in_(...), is_null(...)))"
+        )
+
+
+_NUMBERS = ("bigint", "double precision", "numeric")  # narrowest first
+
+
+def array_type_of(values: Iterable[object]) -> str:
+    """The SQL array type for ``values`` with no column to type them: numbers take the
+    widest of their types, so 5.4 in [1, 5.4] is not sent as the bigint 5 (G30)."""
+    kinds = [t for v in values if (t := sql_type_of(v)) is not None]
+    if kinds and all(k in _NUMBERS for k in kinds):
+        return max(kinds, key=_NUMBERS.index) + "[]"
+    return (kinds[0] if kinds else "text") + "[]"
 
 
 def column_of(node: object) -> ColumnBase | None:
@@ -77,6 +102,8 @@ def column_of(node: object) -> ColumnBase | None:
             return node
         case Nullable():
             return column_of(node.expr)
+        case Excluded():  # a value next to excluded(col) is encoded by col (G26)
+            return node.column
         case Cast():
             return node.column
         case Aggregate(keeps_type=True, returns_array=True):

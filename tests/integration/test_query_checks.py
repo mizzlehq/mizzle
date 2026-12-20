@@ -4,13 +4,16 @@ import enum
 import itertools
 import types
 from collections.abc import AsyncGenerator, Callable
+from decimal import Decimal
+from typing import Any, cast
 
 import pytest
 
 from mizzle import Database, and_, eq, jsonb_build_object, many, not_, one, or_, placeholder, sql
 from mizzle.core.schema.column import ColumnBase
 from mizzle.core.schema.table import Table
-from mizzle.core.schema.types import integer, text
+from mizzle.core.schema.types import boolean, integer, text
+from mizzle.core.sql.nodes import Expr
 from mizzle.dialects.postgres.driver import PostgresDriver
 from mizzle.dialects.postgres.types import (
     array,
@@ -491,3 +494,155 @@ async def test_cte_decodes_implicit_function_names(db: Database) -> None:
     sub = db.select(first_value(Users.role).over()).from_(Users).subquery("s")
     [(first,)] = await db.select(sub.c("first_value", Role)).from_(sub)
     assert first is Role.USER
+
+
+async def test_upsert_where_encodes_values_by_the_excluded_column(things: Database) -> None:
+    # G26: a value next to excluded(col) was not encoded by the column: an IntEnum failed
+    # with a DataError, and 1.5 next to an integer column was sent as 1, so the upsert
+    # updated a row it had to leave alone.
+    from mizzle import QueryError, excluded, gte, ne
+
+    async with things as db:
+        await db.insert(Things).values({"id": 1, "level": Lvl.LOW, "tag": "t"})
+        level = cast("Expr[object]", cast(object, excluded(Things.level)))
+        whole = cast("Expr[object]", cast(object, excluded(Things.id)))
+        for where, updated in ((ne(level, Lvl.HIGH), 0), (ne(level, Lvl.LOW), 1)):
+            query = db.insert(Things).values({"id": 1, "level": Lvl.HIGH, "tag": "t"})
+            upsert = query.on_conflict_do_update(
+                target=Things.tag, set_={"color": "new"}, where=where
+            )
+            assert await upsert == updated
+        query = db.insert(Things).values({"id": 1, "tag": "t"})
+        with pytest.raises(QueryError, match="integer"):
+            await query.on_conflict_do_update(
+                target=Things.tag, set_={"color": "new"}, where=gte(whole, 1.5)
+            )
+
+
+class Vals(Table, name="qc_vals"):
+    id = serial().primary_key()
+    n = integer()
+    nums = array(integer())
+    f = double_precision()
+    flag = boolean()
+    doc = jsonb[Any]()
+    tags = array(text())
+
+
+@pytest.fixture
+async def vals(driver: PostgresDriver, pg_url: str) -> AsyncGenerator[Database]:
+    async with driver.acquire() as conn:
+        await conn.execute(
+            "DROP TABLE IF EXISTS qc_vals; CREATE TABLE qc_vals (id serial PRIMARY KEY, "
+            "n integer, nums integer[], f float8, flag boolean, doc jsonb, tags text[]); "
+            "INSERT INTO qc_vals (n, nums, f, flag, doc, tags) VALUES "
+            """(1, '{1,2}', 1.5, true, '["x", 5, true]', '{a}'), """
+            """(2, '{3}', 2.5, false, '{"k": 1}', '{}'), """
+            "(NULL, NULL, NULL, NULL, NULL, NULL)",
+            [],
+        )
+    async with await Database.connect(pg_url, schema=[Vals], pool_size=2) as database:
+        yield database
+    async with driver.acquire() as conn:  # other tests introspect the whole schema
+        await conn.execute("DROP TABLE qc_vals", [])
+
+
+async def _ids(db: Database, where: object) -> list[int]:
+    rows = await db.select(Vals.id).from_(Vals).where(cast("Expr[bool]", where)).order_by(Vals.id)
+    return [i for (i,) in rows]
+
+
+async def test_integer_checks_cover_arrays_and_value_lists(vals: Database) -> None:
+    # G27: the fraction/bool check (F30) and the range check (F28) looked only at scalar
+    # integer columns: in an any_() list, an in_() placeholder or an integer[] value, 1.9
+    # was sent as 1 and matched, and 3_000_000_000 failed with a DataError.
+    from mizzle import QueryError, any_, contains, in_, overlaps, placeholder
+
+    n = cast("Expr[object]", Vals.n)
+    nums = cast("Expr[object]", Vals.nums)
+    for bad in (
+        eq(n, any_([1.9])),
+        contains(nums, [1.9]),
+        contains(nums, [True]),
+        overlaps(nums, [2.5]),
+        eq(nums, [1.9, 2.2]),
+        eq(nums, [[1.5]]),
+    ):
+        with pytest.raises(QueryError, match="integer"):
+            await _ids(vals, bad)
+    prepared = vals.select(Vals.id).from_(Vals).where(in_(Vals.n, placeholder("ids"))).prepare()
+    with pytest.raises(QueryError, match="integer"):
+        await prepared.execute(ids=[1.9])
+    with pytest.raises(QueryError, match="too big"):
+        await prepared.execute(ids=[1, 3_000_000_000])
+    assert await prepared.execute(ids=[2]) == [(2,)]
+    # A literal list is cast to a wider type, as a scalar is (F28).
+    assert await _ids(vals, eq(Vals.n, any_([1, 3_000_000_000]))) == [1]
+    assert await _ids(vals, eq(Vals.n, any_([1, 10**30]))) == [1]
+    # An integer[] operand cannot be compared with a bigint[] one: refused clearly.
+    with pytest.raises(QueryError, match="too big"):
+        await _ids(vals, contains(Vals.nums, [3_000_000_000]))
+    assert await _ids(vals, contains(Vals.nums, [2])) == [1]
+
+
+async def test_json_containment_takes_a_scalar(vals: Database) -> None:
+    # G29: a scalar next to a jsonb column was bound as text/bigint/boolean:
+    # "operator does not exist: jsonb @> text". PostgreSQL accepts doc @> '"x"'.
+    from mizzle import contained_by, contains
+
+    assert await _ids(vals, contains(Vals.doc, "x")) == [1]
+    assert await _ids(vals, contains(Vals.doc, 5)) == [1]
+    assert await _ids(vals, contains(Vals.doc, True)) == [1]
+    assert await _ids(vals, contains(Vals.doc, "k")) == []
+    assert await _ids(vals, contained_by(Vals.doc, 5)) == []
+
+
+async def test_any_of_mixed_numbers_takes_the_widest_type(vals: Database) -> None:
+    # G30: with no column to type it, the array took the first value's type: 5.4 in
+    # any_([1, 5.4]) was sent as bigint 5, and f * 2 = 5.0 matched.
+    from mizzle import any_
+
+    assert await _ids(vals, eq(Vals.f * 2, any_([1, 5.4]))) == []
+    assert await _ids(vals, eq(Vals.f * 2, any_([1, 5.0]))) == [2]
+    assert await _ids(vals, eq(cast("Expr[object]", Vals.f * 2), any_([3, Decimal("5.0")]))) == [
+        1,
+        2,
+    ]
+
+
+async def test_raw_operands_keep_their_meaning(vals: Database) -> None:
+    # G32: raw SQL got parentheses only inside and_/or_ (B01): flag <> $1 AND $2 was
+    # (flag <> $1) AND $2, and flag OR flag IS NULL was flag OR (flag IS NULL).
+    from mizzle import is_null, ne
+
+    assert await _ids(vals, ne(Vals.flag, sql("{} AND {}", True, False))) == [1]
+    assert await _ids(vals, is_null(sql("{} OR {}", Vals.flag, Vals.flag))) == [3]
+    assert await _ids(vals, eq(Vals.n, sql("{}::int + 1", 1))) == [2]
+
+
+async def test_big_ints_without_a_column_are_numeric(vals: Database) -> None:
+    # G33: an int beyond 64 bits was always cast to bigint: a DataError.
+    from mizzle import concat, jsonb_build_object
+
+    query = vals.select(jsonb_build_object("n", 10**20), concat("x", 10**20)).from_(Vals)
+    assert await query.where(eq(Vals.id, 1)) == [({"n": 10**20}, f"x{10**20}")]
+
+
+async def test_any_on_the_left_of_a_comparison(vals: Database) -> None:
+    # G34: eq(any_([1, 2]), T.n) compiled to ANY ($1) = "t"."n": a syntax error.
+    from mizzle import any_, gt, lt
+
+    assert await _ids(vals, eq(any_([1, 2]), Vals.n)) == [1, 2]
+    assert await _ids(vals, lt(any_([1]), Vals.n)) == [2]  # 1 < n
+    assert await _ids(vals, gt(any_([2]), Vals.n)) == [1]  # 2 > n
+
+
+async def test_contained_by_an_empty_array(vals: Database) -> None:
+    # G35: contained_by(col, []) was refused, but it finds the rows whose array is empty.
+    # contains(col, []) and overlaps(col, []) stay refused: always true / always false.
+    from mizzle import QueryError, contained_by, contains, overlaps
+
+    assert await _ids(vals, contained_by(Vals.tags, [])) == [2]
+    for useless in (contains, overlaps):
+        with pytest.raises(QueryError, match="empty"):
+            useless(Vals.tags, [])
