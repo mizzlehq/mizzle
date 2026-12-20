@@ -33,6 +33,10 @@ mizzle pull --out app.mizzle            # write one from an existing database
 Point `schema` in your config at the Python module, as usual. Run `mizzle schema` again
 after each change to the `.mizzle` file, then `mizzle generate`.
 
+`//` starts a comment that runs to the end of the line. Text inside `( )` is SQL (or a
+list such as `@@id(a, b)`, which may span lines): there `--` starts a SQL comment, which
+is left out of the SQL, and `//` is not a comment.
+
 ## Columns
 
 One column per line: a name, a type, then attributes.

@@ -591,7 +591,7 @@ def test_identity_rejects_invalid_or_repeated_options(options: str) -> None:
     [
         ("view v {\n id integer -> missing.id\n} as (SELECT 1 AS id)", 2),
         ("view v { id integer } as (\n  )", 1),
-        ("view v { id integer } as (\n  // TODO\n)", 1),
+        ("view v { id integer } as (\n  -- TODO\n)", 1),  # only a comment
         ("enum status { , }", 1),
         ('enum status { waiting,\n "waiting", done }', 2),
     ],
@@ -691,3 +691,122 @@ def test_dotted_enum_names(tmp_path: Path) -> None:
     assert cols["b"]["type"] == "shop.status[]"
     assert python_snapshot(tmp_path, source)["tables"] == snap["tables"]
     round_trip(snap)
+
+
+@pytest.mark.parametrize(
+    ("source", "where", "sql"),
+    [
+        ("table t {\n  a int @default(\n    0 -- zero\n  )\n}", "default", "0"),
+        ("table t {\n  a int\n  @@check(\n    a > 0 -- ) or (\n  )\n}", "check", "a > 0"),
+        ("table t {\n  a int @generated(1 -- one\n    + 2)\n}", "generated", "1\n    + 2"),
+        ("table t @storage(fillfactor: 70 -- full enough\n) {\n  a int\n}", "options", "70"),
+    ],
+)
+def test_sql_comments_inside_parens_are_left_out(source: str, where: str, sql: str) -> None:
+    # F34: a -- comment on the last line commented out the ")" the DDL adds, and a ")"
+    # inside the comment closed the ( ).
+    snap = to_snapshot(source)
+    t = snap["tables"]["public.t"]
+    a = t["columns"]["a"]
+    found = {
+        "default": a["default"],
+        "check": next(iter(t["checks"].values()), {"expression": ""})["expression"],
+        "generated": a.get("generated", {"expression": ""})["expression"],
+        "options": t.get("options", {}).get("fillfactor"),
+    }
+    assert found[where] == sql
+    formatted = format_mizzle(source)
+    assert format_mizzle(formatted) == formatted
+    assert {**to_snapshot(formatted), "id": ""} == {**snap, "id": ""}
+
+
+def test_a_comment_only_sql_text_is_empty() -> None:
+    with pytest.raises(SchemaError, match=r"x\.mizzle:2: @default\(\) is empty"):
+        to_python("table t {\n  a int @default(-- none\n  )\n}", "x.mizzle")
+
+
+def test_slashes_inside_parens_are_sql() -> None:
+    # F35: inside ( ) // was a comment for finding the ")" but still sent to PostgreSQL.
+    snap = to_snapshot("table t {\n  a int @default(4 // 2)\n  b int\n}")
+    assert snap["tables"]["public.t"]["columns"]["a"]["default"] == "4 // 2"
+    assert list(snap["tables"]["public.t"]["columns"]) == ["a", "b"]
+    snap = to_snapshot("table t {\n  a int\n  @@check(\n    a > 0 // 2\n  )\n}")
+    assert snap["tables"]["public.t"]["checks"]["t_check"]["expression"] == "a > 0 // 2"
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "table t @storage(\n  fillfactor: 70) {\n  id   int\n  name text\n}\n",
+        "table t { id int @default(\n  0) }\n",
+    ],
+)
+def test_format_counts_braces_after_sql_lines(source: str) -> None:
+    # F36: a { or } after the ")" on a line kept as written was not counted.
+    text = source + "\ntable u {\n  id          int\n  longer_name text\n}\n"
+    assert format_mizzle(text) == text
+
+
+@pytest.mark.parametrize(
+    ("source", "line"),
+    [
+        ("role a\nrole b\n\ntable t {\n  id int\n  @@policy(p) @to(a b) @using(true)\n}", 6),
+        ("table t {\n  id int\n  @@index(id) @with(fillfactor: 70,\n    x y)\n}", 4),
+        ("table t {\n  id int\n  @@index(id) @with(fillfactor: 70\n    x: 1)\n}", 4),
+        ("table t {\n\n  id int @identity(always by_default)\n}", 3),
+        ("table t {\n\n  id int @unique(deferrable initially_deferred)\n}", 3),
+    ],
+)
+def test_errors_in_option_lists_report_the_file_line(source: str, line: int) -> None:
+    # F37: these counted lines from 1 inside the ( ).
+    with pytest.raises(SchemaError, match=rf"^x\.mizzle:{line}: "):
+        to_python(source, "x.mizzle")
+
+
+def test_lists_inside_parens_span_lines() -> None:
+    # F38
+    source = (
+        "role r1\nrole r2\ntable t {\n  a int @identity(start: 100,\n    increment: 5)\n"
+        "  b int\n  @@id(a,\n       b)\n  @@index(a,\n    b)\n"
+        "  @@policy(p) @to(r1,\n    r2) @using(true)\n}"
+    )
+    t = to_snapshot(source)["tables"]["public.t"]
+    assert t["primary_key"] is not None and t["primary_key"]["columns"] == ["a", "b"]
+    assert [i["columns"] for i in t["indexes"].values()] == [["a", "b"]]
+    assert t.get("policies", {})["p"]["roles"] == ["r1", "r2"]
+    identity = t["columns"]["a"].get("identity")
+    assert identity is not None and (identity["start"], identity["increment"]) == (100, 5)
+
+
+@pytest.mark.parametrize(
+    ("source", "message"),
+    [
+        (
+            "role r\n\ntable order_items {\n  a int\n  b int @generated(a * 2) @default(1)\n}",
+            "x.mizzle:5: order_items.b is a generated column",
+        ),
+        ("table order_items {\n  a int\n  b text @identity\n}", "x.mizzle:3: order_items.b"),
+        (
+            'table t {\n  a int\n  @@check(a > 0)\n  @@check(a < 9) @name("t_check")\n}',
+            "x.mizzle:1: t: two checks",
+        ),
+        (
+            "table t {\n  a int\n  @@index(a) @ops(default, text_pattern_ops)\n}",
+            "x.mizzle:3: index 't_a_idx'",
+        ),
+    ],
+)
+def test_builder_errors_report_the_file_line(source: str, message: str) -> None:
+    # F39: these had no file:line and named the Python class.
+    with pytest.raises(SchemaError) as exc:
+        to_python(source, "x.mizzle")
+    assert str(exc.value).startswith(message)
+
+
+def test_end_of_file_and_byte_order_mark() -> None:
+    # F40
+    with pytest.raises(SchemaError, match=r"expected '\{', found end of file"):
+        to_snapshot("table t")
+    text = "\ufefftable t {\n  id int\n}\n"
+    assert to_snapshot(text)["tables"] == to_snapshot(text[1:])["tables"]
+    assert format_mizzle(text) == text[1:]

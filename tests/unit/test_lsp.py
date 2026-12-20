@@ -270,3 +270,29 @@ def test_dotted_completion_and_definition() -> None:
     for target, expected in [("`shop.users`", 0), ("shop.users", 1)]:
         found = _definition(text + line + target + ".id }", 2, len(line) + len(target) + 1)
         assert found and cast(dict[str, int], found["start"])["line"] == expected
+
+
+def test_builder_errors_are_shown_on_their_line() -> None:
+    # F37, F39: errors from option lists and from the schema builders were shown on line 0.
+    from mizzle.kit.lsp import _diagnostics
+
+    for text, line in [
+        ("table order_items {\n  a int\n  b int @generated(a * 2) @default(1)\n}\n", 2),
+        ("role a\nrole b\ntable t {\n  id int\n  @@policy(p) @to(a b) @using(true)\n}\n", 4),
+    ]:
+        params = cast(
+            dict[str, list[dict[str, dict[str, dict[str, int]]]]], _diagnostics(URI, text)["params"]
+        )
+        [diagnostic] = params["diagnostics"]
+        assert diagnostic["range"]["start"]["line"] == line
+
+
+def test_a_sql_comment_does_not_close_parens_in_the_outline() -> None:
+    # F34: a "(" inside a -- comment kept the ( ) open, so column b was not found.
+    from mizzle.kit.lsp import _definition
+
+    text = "table t {\n  a int @default(\n    0 -- (\n  )\n  b int\n  @@index(b)\n}\n"
+    assert _definition(text, 5, 10) == {
+        "start": {"line": 4, "character": 2},
+        "end": {"line": 4, "character": 3},
+    }

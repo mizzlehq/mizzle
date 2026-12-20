@@ -167,12 +167,13 @@ type _Span = tuple[int, int, int]  # line, start, end (code points)
 type _Tok = tuple[str, str, int, int]  # kind, text, start, end
 
 
-def _tokens(line: str) -> list[_Tok]:
-    from mizzle.kit.dsl import _TOKEN  # pyright: ignore[reportPrivateUsage]
+def _tokens(line: str, parens: int = 0) -> list[_Tok]:
+    """The tokens of a line that starts inside ``parens`` ( ), where -- is a comment."""
+    from mizzle.kit.dsl import _scan  # pyright: ignore[reportPrivateUsage]
 
     return [
         (kind, m.group(), m.start(), m.end())
-        for m in _TOKEN.finditer(line)
+        for m in _scan(line, parens)
         if (kind := cast(str, m.lastgroup)) not in ("ws", "comment")
     ]
 
@@ -218,7 +219,7 @@ def _outline(lines: list[str]) -> _Outline:
     table: _Key = ()
     statement = ""
     for n, line in enumerate(lines):
-        toks = _tokens(line)
+        toks = _tokens(line, parens)
         starts_in_sql = parens > 0
         if not starts_in_sql and braces == 0 and toks and toks[0][1] in _KEYWORDS:
             statement = toks[0][1]
