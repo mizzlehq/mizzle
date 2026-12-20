@@ -316,3 +316,41 @@ def test_dollar_quotes_and_block_comments_in_the_outline() -> None:
             "start": {"line": 3, "character": 2},
             "end": {"line": 3, "character": 3},
         }, sql
+
+
+def test_a_bad_frame_does_not_stop_the_server() -> None:
+    # H24: one malformed message (bad Content-Length, JSON, UTF-8, header) ended the server.
+    def raw(body: bytes) -> bytes:
+        return f"Content-Length: {len(body)}\r\n\r\n".encode() + body
+
+    shutdown = frame({"id": 9, "method": "shutdown"})
+    for bad, code in [
+        (b"Content-Length: abc\r\n\r\n", -32700),
+        (raw(b"{not json"), -32700),
+        (raw(b'{"id": 1, "method": "x\xff"}'), -32700),
+        (raw(b"[1, 2]"), -32600),
+        (raw(b"null"), -32600),
+        ("X-Foo: é\r\n".encode(), None),
+    ]:
+        out = io.BytesIO()
+        assert serve(io.BytesIO(bad + shutdown + frame({"method": "exit"})), out) == 0
+        got = replies(out.getvalue())
+        if code is None:  # a header the server does not know is skipped
+            assert got == [{"jsonrpc": "2.0", "id": 9, "result": None}]
+            continue
+        error, reply = got
+        assert error["id"] is None and cast(dict[str, object], error["error"])["code"] == code
+        assert reply == {"jsonrpc": "2.0", "id": 9, "result": None}
+
+
+def test_a_crlf_file_is_formatted_with_one_line_ending() -> None:
+    # H29: lines inside ( ) kept their \r, so the file had mixed line endings.
+    from mizzle.kit.lsp import _format
+
+    text = "table t {\r\n  a int\r\n  @@check(a > 0\r\n    AND a < 9)\r\n  b   text\r\n}\r\n"
+    [edit] = cast(list[dict[str, object]], _format(URI, text))
+    assert edit["newText"] == "table t {\n  a int\n  @@check(a > 0\n    AND a < 9)\n  b text\n}\n"
+    assert edit["range"] == {
+        "start": {"line": 0, "character": 0},
+        "end": {"line": 6, "character": 0},
+    }

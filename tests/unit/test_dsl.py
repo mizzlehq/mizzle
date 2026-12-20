@@ -919,3 +919,70 @@ def test_non_ascii_names_inside_parens() -> None:
     # G11: PostgreSQL takes them unquoted.
     t = to_snapshot("table t {\n  `prix_é` int\n  @@check(prix_é > 0)\n}")["tables"]["public.t"]
     assert t["checks"]["t_check"]["expression"] == "prix_é > 0"
+
+
+@pytest.mark.parametrize(
+    ("source", "message"),
+    [
+        # H25: both tables became class Users (or MyT), so the first one got the error.
+        (
+            "table auth.users {\n  id uuid @id\n}\n\ntable users {\n  id text @id @identity\n}",
+            "x.mizzle:6: users.id: identity needs",
+        ),
+        (
+            "table my_t {\n  a int\n}\ntable `my t` {\n  a text @identity\n}",
+            "x.mizzle:5: `my t`.a: identity needs",
+        ),
+        # H26: newlines inside a $$ string or /* */ comment were not counted.
+        ("table t {\n  a text @default($$x\ny$$)\n  b int\n  c int @wat\n}", "x.mizzle:5: "),
+        ("table t {\n  a text @default(/* x\ny */ 'a')\n  c int -> nope.id\n}", "x.mizzle:4: "),
+        # H27: no line, or the wrong one.
+        (
+            "table t {\n  a int\n}\n\nview v {\n  a int\n  @@index(a)\n} as (SELECT 1 AS a)",
+            "x.mizzle:7: only a materialized view takes @@index",
+        ),
+        (
+            'table my {\n  a int\n}\ntable `my t` {\n  a int\n  @@check(a > 0) @name("c")\n'
+            '  @@check(a < 9) @name("c")\n}',
+            "x.mizzle:4: `my t`: two checks",
+        ),
+        (
+            'table `x.y` {\n  a int\n  @@check(a > 0) @name("c")\n  @@check(a < 9) @name("c")\n}',
+            "x.mizzle:1: `x.y`: two checks",
+        ),
+        (f"table t {{\n  id int\n\n  @@policy(p) @to({LONG})\n}}", f"x.mizzle:4: name '{LONG}'"),
+        # H28: a missing comma made one value of two options.
+        (
+            "table t @storage(fillfactor: 70 autovacuum_enabled: false) {\n  a int\n}",
+            "x.mizzle:1: missing ',' before 'autovacuum_enabled'",
+        ),
+        (
+            "table t {\n  a int @identity(\n    start: 5 increment: 2)\n}",
+            "x.mizzle:3: missing ',' before 'increment'",
+        ),
+        # H30: "\d" read as d.
+        ('table t {\n  a int @comment("a\\db")\n}', "x.mizzle:2: unknown escape '\\d'"),
+        # H31: the second @@rls replaced the first.
+        ("table t {\n  a int\n  @@rls\n  @@rls(force)\n}", "x.mizzle:4: @@rls is given twice"),
+    ],
+)
+def test_review_three_errors_report_the_file_line(source: str, message: str) -> None:
+    with pytest.raises(SchemaError) as exc:
+        to_python(source, "x.mizzle")
+    assert str(exc.value).startswith(message)
+
+
+def test_a_comment_with_a_newline_or_backslash_round_trips() -> None:
+    # H30: "a\nb" read as anb, and pull could not write a comment over two lines.
+    source = 'table t @comment("x\\ny") {\n  a integer @comment("a\\nb\\t\\\\c\\"")\n}\n'
+    snap = to_snapshot(source)
+    assert snap["tables"]["public.t"].get("comment") == "x\ny"
+    assert snap["tables"]["public.t"]["columns"]["a"].get("comment") == 'a\nb\t\\c"'
+    assert to_mizzle(snap) == source
+    assert {**to_snapshot(to_mizzle(snap)), "id": ""} == {**snap, "id": ""}
+
+
+def test_format_writes_one_line_ending() -> None:
+    # H29
+    source = "table t {\r\n  a int\r\n  @@check(a > 0\r\n    AND a < 9)\r\n  b   text // x\r\n}\r\n"
+    assert format_mizzle(source) == source.replace("\r\n", "\n").replace("b   text", "b text")
