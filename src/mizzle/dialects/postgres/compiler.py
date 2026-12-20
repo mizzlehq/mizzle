@@ -5,7 +5,7 @@ import enum
 import ipaddress
 import json
 import math
-from collections.abc import Iterable, Sequence
+from collections.abc import Sequence
 from decimal import Decimal
 from typing import TYPE_CHECKING, cast, override
 
@@ -14,14 +14,12 @@ from asyncpg import BitString, Line, Point
 from mizzle.core.compiler import CompiledQuery, Compiler, interval_text
 from mizzle.core.errors import QueryError
 from mizzle.core.sql.alias import real_table
-from mizzle.core.sql.nodes import ExprBase, Node
+from mizzle.core.sql.nodes import Node
 from mizzle.dialects.postgres.types import CustomColumn, JsonText
 
 if TYPE_CHECKING:
-    from mizzle.core.query.insert import OnConflict
     from mizzle.core.query.merge import Merge, MergeWhen
     from mizzle.core.query.relational import LoadPlan, RelationalStatement
-    from mizzle.core.query.returning import Returning
     from mizzle.core.schema.column import ColumnBase
     from mizzle.core.schema.relations import Link
     from mizzle.core.schema.table import Table
@@ -242,19 +240,6 @@ class PostgresCompiler(Compiler):
             )
         return compiled
 
-    @override
-    def returning_clause(self, node: Returning[object], /) -> str:
-        projection = node.projection
-        if projection is None:
-            exprs: Iterable[ExprBase] = node.table.__table__.columns.values()
-            return "RETURNING " + ", ".join(self.visit(expr) for expr in exprs)
-        if isinstance(projection, dict):
-            # A named projection: alias each expression, or a CTE over it cannot name
-            # the output (``m.c("c", ...)`` -> column m.c does not exist).
-            items = [f"{self.visit(e)} AS {self.quote(k)}" for k, e in projection.items()]
-            return "RETURNING " + ", ".join(items)
-        return "RETURNING " + ", ".join(self.visit(expr) for expr in projection)
-
     def visit_Merge(self, node: Merge[Table]) -> str:
         self._note_write()
         if node.source_ is None:
@@ -296,21 +281,6 @@ class PostgresCompiler(Compiler):
         else:
             body = "DO NOTHING"
         return f"{head} THEN {body}"
-
-    @override
-    def on_conflict_clause(self, table: type[Table], conflict: OnConflict, /) -> str:
-        if conflict.constraint is not None:
-            target = f"ON CONSTRAINT {self.quote(conflict.constraint)} "
-        elif conflict.target:
-            target = "(" + ", ".join(self.column_name(c) for c in conflict.target) + ") "
-        else:
-            target = ""
-        if conflict.action == "nothing":
-            return f"ON CONFLICT {target}DO NOTHING"
-        text = f"ON CONFLICT {target}DO UPDATE SET {self.set_list(table, conflict.set_)}"
-        if conflict.where is not None:
-            text += f" WHERE {self.visit(conflict.where)}"
-        return text
 
     # -- relational queries -----------------------------------------------------------
     # Related rows are nested as JSON arrays: json_build_array(col1, col2, ..., child1...).

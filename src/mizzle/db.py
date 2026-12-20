@@ -57,13 +57,13 @@ from mizzle.dialects.base import (
     Connection,
     CopyFormat,
     CopyOutput,
-    Dialect,
     Driver,
     IsolationLevel,
     Notification,
     PoolStats,
     Reconnected,
     ResetMode,
+    RuntimeDialect,
 )
 from mizzle.dialects.postgres import PostgresDialect
 from mizzle.dialects.postgres.types import CustomColumn
@@ -224,7 +224,7 @@ class Session(QueryBuilder):
     With read replicas, lock-free selects and relational queries outside a transaction go
     to a replica (in turn); everything else goes to the primary."""
 
-    _dialect: Dialect
+    _dialect: RuntimeDialect
     _driver: Driver | None
     _replicas: tuple[Driver, ...]
     _next_replica: itertools.count[int]
@@ -251,7 +251,7 @@ class Session(QueryBuilder):
     def __init__(
         self,
         *,
-        dialect: Dialect,
+        dialect: RuntimeDialect,
         driver: Driver | None,
         casing: Casing | None = None,
         logger: QueryLogger | None = None,
@@ -394,8 +394,13 @@ class Session(QueryBuilder):
             # Plain selects only: analyze runs the statement, and a data-modifying CTE writes.
             raise QueryError("explain(analyze=True) runs the statement; only selects are allowed")
         options = "ANALYZE, " if analyze else ""
+        prefix = f"EXPLAIN ({options}FORMAT TEXT)"
+        if self._dialect.name == "sqlite":
+            if analyze:
+                raise QueryError("SQLite does not support EXPLAIN ANALYZE")
+            prefix = "EXPLAIN QUERY PLAN"
         explained = CompiledQuery(
-            f"EXPLAIN ({options}FORMAT TEXT) {compiled.sql}",
+            f"{prefix} {compiled.sql}",
             compiled.params,
             compiled.placeholders,
             compiled.raw,
@@ -409,6 +414,8 @@ class Session(QueryBuilder):
     async def refresh(self, view: type[View], *, concurrently: bool = False) -> None:
         """``REFRESH MATERIALIZED VIEW``. ``concurrently=True`` keeps the view readable
         meanwhile; it needs a unique index on the view."""
+        if self._dialect.name == "sqlite":
+            raise QueryError("SQLite does not support materialized views")
         if not view.__materialized__:
             raise QueryError(f"{view.__name__} is not a materialized view")
         info = view.__table__
@@ -422,6 +429,8 @@ class Session(QueryBuilder):
         """``NOTIFY channel``: a ``str`` payload is sent as it is, anything else as JSON. In
         a transaction it is delivered when the transaction commits, and not at all if it
         rolls back."""
+        if self._dialect.name == "sqlite":
+            raise QueryError("SQLite does not support NOTIFY")
         _check_channel(channel)
         if isinstance(payload, str):
             if len(payload.encode()) >= _MAX_PAYLOAD:
@@ -460,7 +469,7 @@ class Session(QueryBuilder):
         # drains an iterator gave [] the second time (B16).
         first_values = as_mapping(first, table)
         rest = (as_mapping(row, table) for row in it)
-        if any(_text_only(info.columns[a]) for a in info.columns):
+        if self._dialect.name == "sqlite" or any(_text_only(c) for c in info.columns.values()):
             # columns= is checked first, and holds for every row, as with COPY (B13, B14).
             # A default_fn column may be left out: insert_many() runs it, as COPY does (B15).
             made = {a for a, c in info.columns.items() if c.default_factory is not None}
@@ -618,6 +627,7 @@ class Session(QueryBuilder):
                 batch_size,
                 reserved,
                 allow_identity,
+                sqlite=self._dialect.name == "sqlite",
                 params_of=lambda node: len(tx.compile(node).params),
             )
             for batch in batches:
@@ -842,7 +852,7 @@ class Session(QueryBuilder):
         await _run_commit_hooks(deferred)
 
     @property
-    def dialect(self) -> Dialect:
+    def dialect(self) -> RuntimeDialect:
         return self._dialect
 
     @property
@@ -1118,6 +1128,7 @@ def _insert_batches(
     reserved: int = 0,
     allow_identity: bool = False,
     *,
+    sqlite: bool = False,
     params_of: Callable[[Node], int],
 ) -> Iterator[tuple[dict[str, object], ...]]:
     """Checked rows in batches that fit one INSERT's bind parameters (less ``reserved``
@@ -1125,11 +1136,15 @@ def _insert_batches(
     parameters: sql("{}::int", i) takes one (B09)."""
     batch: list[dict[str, object]] = []
     params = 0
-    limit = MAX_PARAMS - reserved
+    # SQLite defaults to 32766 variables per statement.
+    limit = (min(MAX_PARAMS, 32766) if sqlite else MAX_PARAMS) - reserved
     for row in rows:
         values = prepare_row(table, as_mapping(row, table), allow_identity=allow_identity)
         size = sum(params_of(v) if isinstance(v, Node) else 1 for v in values.values())
-        if batch and (params + size > limit or len(batch) == batch_size):
+        # SQLite has no DEFAULT inside a VALUES list. Start a new statement
+        # when omitted fields change, keeping input and RETURNING order.
+        split = sqlite and bool(batch) and (not values or values.keys() != batch[0].keys())
+        if batch and (split or params + size > limit or len(batch) == batch_size):
             yield tuple(batch)
             batch, params = [], 0
         batch.append(values)
@@ -1230,14 +1245,18 @@ def _payload(text: str) -> str:
     return text
 
 
-def dialect_for_url(url: str) -> Dialect:
+def dialect_for_url(url: str) -> RuntimeDialect:
     scheme, sep, _ = url.partition("://")
     if sep and scheme.lower() in ("postgresql", "postgres"):  # case-insensitive (RFC 3986)
         return PostgresDialect()
+    if sep and scheme.lower() == "sqlite":
+        from mizzle.dialects.sqlite import SQLiteDialect
+
+        return SQLiteDialect()
     # Never echo the URL: anything after the scheme may hold a password (R7-1).
     shown = f" {scheme!r}" if sep and scheme.isalnum() and len(scheme) <= 20 else ""
     raise MizzleError(
-        f"unsupported database URL{shown}: use postgresql://user:password@host:port/database"
+        f"unsupported database URL{shown}: use postgresql://user:password@host:port/database or sqlite:///path"
     )
 
 
@@ -1253,7 +1272,7 @@ class Database(Session):
     def __init__(
         self,
         *,
-        dialect: Dialect | None = None,
+        dialect: RuntimeDialect | None = None,
         schema: Sequence[type[Table]] = (),
         casing: Casing | None = None,
         logger: QueryLogger | None = None,
@@ -1301,7 +1320,13 @@ class Database(Session):
         connect_timeout: float = 10.0,
         acquire_timeout: float | None = 30.0,
     ) -> Self:
-        """Open a pool to ``url`` and one to each read replica URL (same pool settings).
+        """Connect to a PostgreSQL or SQLite database.
+
+        SQLite uses one persistent connection. Pool sizes and max_idle have no effect.
+        Use ``sqlite:///:memory:`` or ``sqlite:///file.db``. For SQLite, connect_timeout
+        sets the lock wait in seconds. PRAGMAs persist until the database is closed.
+
+        PostgreSQL opens a pool to ``url`` and one to each read replica URL.
 
         ``max_idle`` closes connections unused for that many seconds. ``query_timeout``
         cancels statements that run longer (seconds; None: no limit).
@@ -1344,6 +1369,8 @@ class Database(Session):
             if not ok:
                 raise QueryError(f"Database.connect() needs {rule}")
         dialect = dialect_for_url(url)
+        if dialect.name == "sqlite" and replicas:
+            raise QueryError("SQLite does not support read replicas")
         for replica in replicas:
             if dialect_for_url(replica).name != dialect.name:
                 raise MizzleError("replica URLs must use the same database as the primary")

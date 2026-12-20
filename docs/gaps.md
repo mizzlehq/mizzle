@@ -3,11 +3,13 @@
 What mizzle does not do, and what to do instead. mizzle manages tables and what hangs on
 them, and leaves the rest to SQL you write.
 
-## Only PostgreSQL, only async
+## Databases and async support
 
 mizzle talks to PostgreSQL 15 to 19 through asyncpg (14 still works, but CI no longer
-tests it: its support ended in November 2026). There is no MySQL or SQLite dialect,
-and no synchronous API. From synchronous code, run the query in an event loop:
+tests it: its support ended in November 2026). The [SQLite preview](guide/sqlite.md) supports Python
+models, initial table creation and async queries. Migrations, the schema language and
+Studio require PostgreSQL. MySQL and synchronous queries are unsupported. From
+synchronous code, run the query in an event loop.
 
 ```python
 import asyncio

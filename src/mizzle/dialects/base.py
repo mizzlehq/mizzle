@@ -17,7 +17,7 @@ from collections.abc import (
 )
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
-from typing import BinaryIO, Literal, Protocol
+from typing import BinaryIO, Literal, Protocol, runtime_checkable
 
 from mizzle.core.compiler import Compiler
 from mizzle.core.naming import Casing
@@ -169,7 +169,9 @@ class Driver(Protocol):
         ...
 
 
-class Dialect(Protocol):
+class RuntimeDialect(Protocol):
+    """Query execution and Python schema definitions, independent of the migration kit."""
+
     name: str
     default_schema: str
 
@@ -194,6 +196,15 @@ class Dialect(Protocol):
     # -- schema snapshots (normalized so a schema and its database compare equal) -----
     def column_type(self, column: ColumnBase) -> str: ...
     def column_default(self, column: ColumnBase, casing: Casing | None) -> str | None: ...
+    def expression(self, node: Node, casing: Casing | None) -> str: ...
+    def truncate_name(self, name: str) -> str: ...
+    def view_definition(self, query: Node, casing: Casing | None) -> str: ...
+
+
+@runtime_checkable
+class Dialect(RuntimeDialect, Protocol):
+    """A runtime that also supports introspection and managed migrations."""
+
     def normalize_default(self, text: str | None, column_type: str | None = None) -> str | None:
         """A SQL default expression as it compares in snapshots (casts normalized; with
         ``column_type``, only a cast to that type is dropped)."""
@@ -206,10 +217,6 @@ class Dialect(Protocol):
     def same_type(self, a: str, b: str) -> bool:
         """Whether two normalized spellings name one type (an older snapshot's, K8-2)."""
         ...
-
-    def expression(self, node: Node, casing: Casing | None) -> str: ...
-    def truncate_name(self, name: str) -> str: ...
-    def view_definition(self, query: Node, casing: Casing | None) -> str: ...
 
     async def introspect(
         self,

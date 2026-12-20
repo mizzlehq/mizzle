@@ -44,13 +44,13 @@ from mizzle.core.snapshot import (
     sequence_defaults,
 )
 from mizzle.db import Session
-from mizzle.dialects.base import Dialect
+from mizzle.dialects.base import RuntimeDialect
 from mizzle.kit.config import SchemaObject
 
 
 def build_snapshot(
     tables: Sequence[type[Table]],
-    dialect: Dialect,
+    dialect: RuntimeDialect,
     casing: Casing | None = None,
     *,
     prev_id: str | None = None,
@@ -261,7 +261,7 @@ def build_snapshot(
     return snapshot
 
 
-def _check_name_lengths(snapshot: Snapshot, dialect: Dialect) -> None:
+def _check_name_lengths(snapshot: Snapshot, dialect: RuntimeDialect) -> None:
     """The database would shorten a longer name, so the schema never matched it (F09).
     Generated names are shortened already (``_truncate``): this catches given ones."""
     names = [*snapshot["schemas"], *snapshot.get("roles", {}), *snapshot.get("existing_roles", [])]
@@ -296,7 +296,7 @@ def _imply_deferrable(snapshot: Snapshot) -> None:
                 fk["deferrable"] = True
 
 
-def _index(constraint: Index, dialect: Dialect, casing: Casing | None) -> IndexSnap:
+def _index(constraint: Index, dialect: RuntimeDialect, casing: Casing | None) -> IndexSnap:
     where = constraint.predicate
     keys = constraint.columns
     plain = [k for k in keys if isinstance(k, ColumnBase)]
@@ -323,7 +323,7 @@ def _index(constraint: Index, dialect: Dialect, casing: Casing | None) -> IndexS
     return index
 
 
-def _policy(policy: Policy, dialect: Dialect, casing: Casing | None) -> PolicySnap:
+def _policy(policy: Policy, dialect: RuntimeDialect, casing: Casing | None) -> PolicySnap:
     using, with_check = policy.using, policy.with_check
     return PolicySnap(
         name=policy.name,
@@ -355,7 +355,7 @@ def _identity(identity: Identity, sql_type: str) -> IdentitySnap:
     return snap
 
 
-def _truncate(name: str, dialect: Dialect) -> str:
+def _truncate(name: str, dialect: RuntimeDialect) -> str:
     """A generated name the database can keep. A longer one is shortened in the middle,
     with a hash of the whole name: the "_key" / "_fkey" / ... suffix stays (a unique and a
     foreign key on the same columns differ) and two long names never end up the same."""
@@ -368,7 +368,7 @@ def _truncate(name: str, dialect: Dialect) -> str:
 
 
 def _add_view(
-    snapshot: Snapshot, view: type[View], dialect: Dialect, casing: Casing | None
+    snapshot: Snapshot, view: type[View], dialect: RuntimeDialect, casing: Casing | None
 ) -> None:
     info = view.__table__
     schema = info.schema or dialect.default_schema

@@ -1,0 +1,341 @@
+"""One SQLite connection per Database, owned by a dedicated worker thread."""
+
+from __future__ import annotations
+
+import asyncio
+import math
+import sqlite3
+import threading
+import time
+from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import asynccontextmanager, closing, suppress
+from typing import Never, cast, final
+from urllib.parse import unquote
+
+from mizzle.core.errors import (
+    CheckViolation,
+    ConnectionError,
+    DatabaseError,
+    ForeignKeyViolation,
+    NotNullViolation,
+    QueryError,
+    QueryTimeout,
+    UniqueViolation,
+)
+from mizzle.core.query.base import Row
+from mizzle.dialects.base import Connection, IsolationLevel, PoolStats
+
+_ERRORS: dict[int, type[DatabaseError]] = {
+    sqlite3.SQLITE_CONSTRAINT_UNIQUE: UniqueViolation,
+    sqlite3.SQLITE_CONSTRAINT_PRIMARYKEY: UniqueViolation,
+    sqlite3.SQLITE_CONSTRAINT_FOREIGNKEY: ForeignKeyViolation,
+    sqlite3.SQLITE_CONSTRAINT_NOTNULL: NotNullViolation,
+    sqlite3.SQLITE_CONSTRAINT_CHECK: CheckViolation,
+}
+
+
+def database_path(url: str) -> str:
+    # Three slashes for a relative path, four for an absolute path.
+    suffix = url.partition("://")[2]
+    if suffix == ":memory:":
+        return suffix
+    if not suffix.startswith("/") or "?" in suffix or "#" in suffix:
+        raise QueryError("use sqlite:///:memory:, sqlite:///relative.db or sqlite:////absolute.db")
+    try:
+        path = unquote(suffix[1:], errors="strict")
+    except UnicodeError:
+        raise QueryError("invalid SQLite database path") from None
+    if not path or "\x00" in path:
+        raise QueryError("invalid SQLite database path")
+    return path
+
+
+@final
+class SQLiteConnection:
+    def __init__(
+        self, db: sqlite3.Connection, worker: ThreadPoolExecutor, timeout: float | None
+    ) -> None:
+        self._db = db
+        self._worker = worker
+        self._timeout = timeout
+        self._depth = 0
+
+    async def _run[T](self, sql: str, action: Callable[[], T], timeout: float | None = None) -> T:
+        # Interrupt the running statement before giving this connection to another task.
+        # The progress callback also handles cancellation before the worker starts.
+        cancelled = threading.Event()
+        seconds = self._timeout if timeout is None else timeout
+
+        def run() -> T:
+            if cancelled.is_set():
+                raise QueryTimeout("SQLite statement cancelled", sql=sql)
+            if self._depth and not self._db.in_transaction:
+                raise DatabaseError(
+                    "SQLite rolled back this transaction, exit the transaction block"
+                )
+            # interrupt() alone cannot wake SQLite's busy handler during a lock wait.
+            previous_busy_ms: int | None = None
+            self._db.set_progress_handler(lambda: int(cancelled.is_set()), 1000)
+            try:
+                if seconds is not None and math.isfinite(seconds):
+                    with closing(self._db.execute("PRAGMA busy_timeout")) as cur:
+                        busy_ms = cast(int, cur.fetchone()[0])
+                    if busy_ms > seconds * 1000:
+                        previous_busy_ms = busy_ms
+                        self._db.execute(
+                            f"PRAGMA busy_timeout = {max(0, int(seconds * 1000))}"
+                        ).close()
+                return action()
+            except sqlite3.Error as exc:
+                code = getattr(exc, "sqlite_errorcode", 0)
+                if previous_busy_ms is not None and code == sqlite3.SQLITE_BUSY:
+                    raise QueryTimeout("SQLite lock wait timed out", sql=sql) from None
+                kind = _ERRORS.get(code, DatabaseError)
+                # Errors (including user-defined trigger messages) may contain bound data.
+                name = getattr(exc, "sqlite_errorname", "SQLite error")
+                raise kind(f"SQLite statement failed ({name})", sql=sql, original=exc) from None
+            except (OverflowError, UnicodeError) as exc:
+                raise DatabaseError("invalid SQLite value", sql=sql, original=exc) from None
+            finally:
+                self._db.set_progress_handler(None, 0)
+                if previous_busy_ms is not None:
+                    self._db.execute(f"PRAGMA busy_timeout = {previous_busy_ms}").close()
+
+        future = asyncio.get_running_loop().run_in_executor(self._worker, run)
+        try:
+            async with asyncio.timeout(seconds):
+                return await asyncio.shield(future)
+        except (asyncio.CancelledError, TimeoutError) as exc:
+            cancelled.set()
+            self._db.interrupt()
+            with suppress(DatabaseError):
+                await asyncio.shield(future)
+            if isinstance(exc, TimeoutError):
+                raise QueryTimeout("SQLite statement timed out", sql=sql) from None
+            raise
+
+    async def fetch(
+        self,
+        sql: str,
+        params: Sequence[object],
+        timeout: float | None = None,
+        *,
+        session_safe: bool = False,
+    ) -> list[Row]:
+        del session_safe  # SQLite keeps one connection for the lifetime of the database.
+
+        def read() -> list[Row]:
+            with closing(self._db.execute(sql, params)) as cursor:
+                return cast(list[Row], cursor.fetchall())
+
+        return await self._run(sql, read, timeout)
+
+    async def fetch_dicts(
+        self, sql: str, params: Sequence[object], timeout: float | None = None
+    ) -> list[dict[str, object]]:
+        def read() -> list[dict[str, object]]:
+            with closing(self._db.execute(sql, params)) as cursor:
+                if cursor.description is None:
+                    return []
+                keys = [col[0] for col in cursor.description]
+                return [
+                    dict(zip(keys, row, strict=True)) for row in cast(list[Row], cursor.fetchall())
+                ]
+
+        return await self._run(sql, read, timeout)
+
+    async def execute(
+        self,
+        sql: str,
+        params: Sequence[object],
+        timeout: float | None = None,
+        *,
+        session_safe: bool = False,
+    ) -> int:
+        del session_safe  # SQLite keeps one connection for the lifetime of the database.
+
+        def write() -> int:
+            with closing(self._db.execute(sql, params)) as cursor:
+                if cursor.rowcount >= 0:
+                    return cursor.rowcount
+                # Python reports -1 for DML prefixed with a WITH clause.
+                if cursor.description is None and sql.startswith("WITH "):
+                    with closing(self._db.execute("SELECT changes()")) as changes:
+                        return cast(int, changes.fetchone()[0])
+                return 0
+
+        return await self._run(sql, write, timeout)
+
+    async def executemany(
+        self, sql: str, params: Sequence[Sequence[object]], timeout: float | None = None
+    ) -> int:
+        def batch() -> int:
+            with closing(self._db.executemany(sql, params)):
+                return len(params)
+
+        async with self.transaction():
+            return await self._run(sql, batch, timeout)
+
+    async def cursor(
+        self,
+        sql: str,
+        params: Sequence[object],
+        batch_size: int,
+        timeout: float | None = None,
+        *,
+        session_safe: bool = False,
+    ) -> AsyncGenerator[list[Row]]:
+        del session_safe  # SQLite keeps one connection for the lifetime of the database.
+
+        cur = await self._run(sql, lambda: self._db.execute(sql, params), timeout)
+        try:
+            while batch := await self._run(
+                sql, lambda: cast(list[Row], cur.fetchmany(batch_size)), timeout
+            ):
+                yield batch
+        finally:
+            await self._run(sql, cur.close)
+
+    @asynccontextmanager
+    async def transaction(
+        self, isolation: IsolationLevel | None = None, readonly: bool = False
+    ) -> AsyncGenerator[None]:
+        if isolation not in (None, "serializable"):
+            raise QueryError("SQLite supports serializable transactions")
+        nested = self._depth > 0
+        name = f"mizzle_{self._depth}"
+        enable_readonly = readonly and (await self.fetch("PRAGMA query_only", []))[0][0] == 0
+        try:
+            if enable_readonly:
+                await self.execute("PRAGMA query_only = ON", [])
+            await self.execute(f"SAVEPOINT {name}" if nested else "BEGIN", [])
+            self._depth += 1
+            try:
+                yield
+                await self.execute(f"RELEASE {name}" if nested else "COMMIT", [])
+            except BaseException:
+                if self._db.in_transaction:
+                    if nested:
+                        await self.execute(f"ROLLBACK TO {name}", [])
+                        await self.execute(f"RELEASE {name}", [])
+                    else:
+                        await self.execute("ROLLBACK", [])
+                raise
+            finally:
+                self._depth -= 1
+        finally:
+            if enable_readonly:
+                await self.execute("PRAGMA query_only = OFF", [])
+
+    async def reset(self) -> None:
+        if self._db.in_transaction:
+            await self._run("ROLLBACK", self._db.rollback)
+
+    async def close(self) -> None:
+        await asyncio.get_running_loop().run_in_executor(self._worker, self._db.close)
+
+    async def copy_records(self, *_args: object, **_kwargs: object) -> Never:
+        raise QueryError("SQLite does not support COPY, use insert_many()")
+
+    async def copy_out(self, *_args: object, **_kwargs: object) -> Never:
+        raise QueryError("SQLite does not support COPY TO")
+
+
+@final
+class SQLiteDriver:
+    def __init__(
+        self, conn: SQLiteConnection, worker: ThreadPoolExecutor, acquire_timeout: float | None
+    ) -> None:
+        self._conn = conn
+        self._worker = worker
+        self._acquire_timeout = acquire_timeout
+        self._lock = asyncio.Lock()
+        self._closed = False
+        self._wait_ms = 0.0
+
+    @classmethod
+    async def connect(
+        cls,
+        url: str,
+        *,
+        cache: int,
+        query_timeout: float | None,
+        acquire_timeout: float | None,
+        connect_timeout: float,
+        on_connect: Callable[[Connection], Awaitable[None]] | None,
+    ) -> SQLiteDriver:
+        path = database_path(url)
+        worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="mizzle-sqlite")
+
+        def open_db() -> sqlite3.Connection:
+            try:
+                return sqlite3.connect(
+                    path, isolation_level=None, cached_statements=cache, timeout=connect_timeout
+                )
+            except sqlite3.Error as exc:
+                raise ConnectionError("could not open SQLite database", original=exc) from None
+
+        try:
+            opening = asyncio.get_running_loop().run_in_executor(worker, open_db)
+            try:
+                db = await asyncio.shield(opening)
+            except asyncio.CancelledError:
+                with suppress(ConnectionError):
+                    db = await opening
+                    await asyncio.get_running_loop().run_in_executor(worker, db.close)
+                raise
+            conn = SQLiteConnection(db, worker, query_timeout)
+            try:
+                await conn.execute("PRAGMA foreign_keys = ON", [])
+                if on_connect is not None:
+                    await on_connect(conn)
+            except BaseException:
+                await conn.close()
+                raise
+            return cls(conn, worker, acquire_timeout)
+        except BaseException:
+            worker.shutdown(wait=False)
+            raise
+
+    @asynccontextmanager
+    async def acquire(self) -> AsyncGenerator[Connection]:
+        start = time.monotonic()
+        try:
+            async with asyncio.timeout(self._acquire_timeout):
+                await self._lock.acquire()
+        except TimeoutError:
+            error = ConnectionError("timed out waiting for the SQLite connection")
+            error.lost = False
+            raise error from None
+        try:
+            if self._closed:
+                raise ConnectionError("SQLite connection is closed")
+            self._wait_ms = (time.monotonic() - start) * 1000
+            try:
+                yield self._conn
+            finally:
+                await self._conn.reset()
+        finally:
+            self._lock.release()
+
+    def stats(self) -> PoolStats:
+        size = int(not self._closed)
+        used = int(self._lock.locked() and not self._closed)
+        return PoolStats(size, size - used, used, 1, 1, self._wait_ms)
+
+    async def close(self) -> None:
+        async with self._lock:
+            if not self._closed:
+                self._closed = True
+                try:
+                    await self._conn.close()
+                finally:
+                    self._worker.shutdown(wait=False)
+
+    async def expire_connections(self) -> None:
+        # There is no network session to refresh. Reopening would lose :memory:.
+        return None
+
+    def listen(self, *_args: object, **_kwargs: object) -> Never:
+        raise QueryError("SQLite does not support LISTEN")
