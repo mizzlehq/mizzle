@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- Added: `generate` warns about changes that lock a table that exists already
+  (index builds, table rewrites, full-table checks), with a safer way for each.
+- Added: removing `not_valid=True` from a check or foreign key now writes
+  `VALIDATE CONSTRAINT`. Before, it dropped the constraint and added it again.
+- Added: a [stability policy](https://mizzle.readthedocs.io/en/latest/stability/):
+  what is public, versioning, deprecations, and what 1.0 needs.
+- mizzle is now marked Beta.
+
 ## 0.4.2
 
 - Fixed: SQL defaults keep their exact meaning: casts, quotes, leading zeros,

@@ -8,7 +8,7 @@ import pytest
 
 from mizzle import Constraint, Table, policy, rls, role, sql
 from mizzle.core.errors import MigrationError, SchemaError
-from mizzle.core.snapshot import Snapshot, empty_snapshot
+from mizzle.core.snapshot import ForeignKeySnap, IndexSnap, Snapshot, empty_snapshot
 from mizzle.core.steps import (
     AddEnumValue,
     AlterColumnType,
@@ -718,3 +718,117 @@ def test_typegen_preserves_array_dimensions_and_element_nullability() -> None:
             "scalar": Role,
             "numbers": list[int | None],
         }
+
+
+def test_lock_warnings_name_steps_that_block_an_existing_table() -> None:
+    # A migration that rewrites or scans a big table holds a lock that blocks the app
+    # for as long as it runs. generate warns about each such step on a table that exists.
+    # Which steps rewrite was checked on PostgreSQL 18 (relfilenode before and after).
+    from mizzle.core.steps import (
+        AddCheck,
+        AddColumn,
+        AddForeignKey,
+        AddPrimaryKey,
+        AlterColumnCollation,
+        AlterColumnGenerated,
+        AlterColumnIdentity,
+        AlterColumnNullability,
+        SetTableLogged,
+    )
+    from mizzle.kit.cli import lock_warnings
+
+    fk: ForeignKeySnap = {
+        "name": "posts_user_fk",
+        "columns": ["user_id"],
+        "ref_schema": "public",
+        "ref_table": "users",
+        "ref_columns": ["id"],
+        "on_delete": None,
+        "on_update": None,
+    }
+    index: IndexSnap = {
+        "name": "posts_title_idx",
+        "columns": ["title"],
+        "unique": False,
+        "where": None,
+    }
+    users = snap()["tables"]["public.users"]
+    column = next(iter(users["columns"].values()))
+    steps = [
+        CreateTable(users),
+        CreateIndex("public", "users", {**index, "name": "users_name_idx"}),  # new table: quiet
+        CreateIndex("public", "posts", index),
+        AlterColumnType("public", "posts", "title", "integer", "bigint"),  # rewrites
+        AlterColumnType("public", "posts", "body", "character varying(10)", "text"),  # no
+        AlterColumnType("public", "posts", "body", "text", "character varying"),  # no
+        AlterColumnType("public", "posts", "n", "numeric(5,2)", "numeric(8,2)"),  # no
+        AlterColumnType("public", "posts", "tags", "character varying(9)[]", "text[]"),
+        AlterColumnNullability("public", "posts", "title", not_null=True),
+        AlterColumnNullability("public", "posts", "title", not_null=False),  # no
+        AddCheck("public", "posts", {"name": "c", "expression": "n > 0"}),
+        AddCheck("public", "posts", {"name": "c2", "expression": "n > 0", "not_valid": True}),
+        AddForeignKey("public", "posts", fk),
+        AddPrimaryKey("public", "posts", {"name": "posts_pkey", "columns": ["id"]}),
+        SetTableLogged("public", "posts", unlogged=True),
+        AddColumn("public", "posts", {**column, "default": "now()"}),  # stable: no
+        AddColumn("public", "posts", {**column, "default": "gen_random_uuid()"}),
+        AlterColumnCollation("public", "posts", "title", "text", "C"),
+        AlterColumnIdentity(
+            "public", "posts", "id", None, {"always": True, "start": 1, "increment": 1}
+        ),
+        AlterColumnGenerated("public", "posts", "g", {"expression": "1", "stored": True}, None),
+        AlterColumnGenerated(
+            "public",
+            "posts",
+            "g",
+            {"expression": "1", "stored": True},
+            {"expression": "2", "stored": True},
+        ),
+    ]
+    warnings = lock_warnings(steps)
+    assert [w.split(":")[0] for w in warnings] == [
+        "create index posts_title_idx",
+        "change type of posts.title from integer to bigint",
+        "change type of posts.tags from character varying(9)[] to text[]",
+        "set not null on posts.title",
+        "add check c",
+        "add foreign key posts_user_fk",
+        "add primary key on posts",
+        "set posts unlogged",
+        f"add column posts.{column['name']}",
+        "change collation of posts.title to C",
+        "add identity on posts.id",
+        "change generated expression on posts.g",
+    ]
+    by_name = {w.split(":")[0]: w for w in warnings}
+    assert "CONCURRENTLY" in warnings[0]
+    assert "blocks writes" in by_name["add foreign key posts_user_fk"]  # SHARE ROW EXCLUSIVE
+    assert "reads and writes" in by_name["add check c"]  # ACCESS EXCLUSIVE
+    assert "reads and writes" in by_name["add primary key on posts"]
+    assert "not_valid" in by_name["add check c"]
+
+
+def test_dropping_not_valid_validates_the_constraint() -> None:
+    # Removing not_valid=True once the rows are clean validates the constraint in place
+    # (no lock on reads or writes). It used to drop it and add it again, checking every
+    # row under an ACCESS EXCLUSIVE lock. Adding not_valid=True to a valid one is no change:
+    # PostgreSQL cannot un-validate, and push must not drop what the database validated.
+    from mizzle.core.steps import ValidateConstraint
+
+    old, new = snap(), snap()
+    posts_old, posts_new = old["tables"]["public.posts"], new["tables"]["public.posts"]
+    [fk_name] = posts_old["foreign_keys"]
+    posts_old["checks"]["posts_ck"] = {
+        "name": "posts_ck",
+        "expression": "id > 0",
+        "not_valid": True,
+    }
+    posts_new["checks"]["posts_ck"] = {"name": "posts_ck", "expression": "id > 0"}
+    posts_old["foreign_keys"][fk_name]["not_valid"] = True
+    assert diff(old, new) == [
+        ValidateConstraint("public", "posts", "posts_ck"),
+        ValidateConstraint("public", "posts", fk_name),
+    ]
+    assert diff(new, old) == []
+    [statement] = PostgresDialect().render([ValidateConstraint("public", "posts", "posts_ck")])
+    assert statement.sql == 'ALTER TABLE "posts" VALIDATE CONSTRAINT "posts_ck"'

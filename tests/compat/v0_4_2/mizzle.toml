@@ -1,0 +1,6 @@
+# examples/shop as mizzle 0.4.2 wrote it. Never edit or regenerate these files: a newer
+# mizzle must read them as they are (docs/stability.md).
+schema = "shop_v0_4_2.schema"
+out = "migrations"
+url_env = "DATABASE_URL"
+schema_filter = ["public", "shop_audit", "auth"]

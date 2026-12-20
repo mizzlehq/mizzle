@@ -2005,3 +2005,29 @@ async def test_mizzle_pull_regenerates_and_replays_without_changes(
     await execute(kit_url, "DROP SCHEMA public CASCADE; CREATE SCHEMA public")
     assert await cli("migrate") == 0
     assert await cli("doctor") == 0
+
+
+async def test_removing_not_valid_validates_in_place(
+    project: Path, kit_url: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A foreign key added NOT VALID skips the scan; removing not_valid=True later must
+    # validate it in place, not drop it and add it again.
+    on_delete = 'on_delete="cascade"'
+    rewrite_schema(project, V1.replace(on_delete, f"{on_delete}, not_valid=True"), monkeypatch)
+    assert await cli("generate") == 0
+    assert await cli("migrate") == 0
+    rewrite_schema(project, V1, monkeypatch)
+    assert await cli("generate") == 0
+    [latest] = sorted(project.glob("migrations/0002_*/migration.sql"))
+    sql = latest.read_text()
+    assert "VALIDATE CONSTRAINT" in sql and "DROP CONSTRAINT" not in sql, sql
+    assert await cli("migrate") == 0
+    conn = await asyncpg.connect(kit_url)
+    try:
+        assert await conn.fetchval(
+            "SELECT bool_and(convalidated) FROM pg_constraint WHERE contype = 'f'"
+        )
+    finally:
+        await conn.close()
+    assert await cli("generate") == 0  # nothing left to do
+    assert not list(project.glob("migrations/0003_*"))

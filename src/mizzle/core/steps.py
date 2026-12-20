@@ -58,12 +58,46 @@ def widens(old: str, new: str) -> bool:
     return scale_a == scale_b and int(b.group(2)) >= int(a.group(2))
 
 
+def _keeps_storage(old: str, new: str) -> bool:
+    """Whether ALTER COLUMN TYPE keeps the stored values as they are, so PostgreSQL does not
+    rewrite the table: a longer (or unbounded) varchar or text, or numeric with more digits.
+    An array always rewrites (varchar(9)[] to text[] does, on PostgreSQL 18)."""
+    if old in ("text", "character varying") and new in ("text", "character varying"):
+        return True
+
+    def family(t: str) -> str | None:
+        if t == "text" or t.startswith("character varying"):
+            return "text"
+        return "numeric" if t.startswith("numeric") else None
+
+    return family(old) is not None and family(old) == family(new) and widens(old, new)
+
+
+# A default PostgreSQL computes for each row: ADD COLUMN then writes every row.
+_VOLATILE = re.compile(
+    r"\b(gen_random_uuid|uuid_generate_v\w*|uuidv[47]|random|nextval|clock_timestamp|timeofday)"
+    r"\s*\(",
+    re.IGNORECASE,
+)
+_REWRITE = "rewrites the table while it blocks reads and writes"
+_SCAN_ALL = "checks every row while it blocks reads and writes"
+_SCAN_WRITES = "checks every row while it blocks writes"
+_VALIDATE_LATER = "add it with not_valid=True, and remove not_valid=True in a later migration"
+_INDEX_ALL = "builds an index while it blocks reads and writes"
+
+
 @dataclass(frozen=True)
 class Step:
     @property
     def data_loss(self) -> bool:
         """Whether the step can lose data (the CLI asks for --allow-data-loss)."""
         return False
+
+    @property
+    def lock_hint(self) -> str | None:
+        """Why the step holds a lock for as long as the table is big (``generate`` warns
+        when the table exists already), or None."""
+        return None
 
     def describe(self) -> str:
         return type(self).__name__
@@ -201,6 +235,15 @@ class AddColumn(Step):
     table: str
     column: ColumnSnap
 
+    @property
+    @override
+    def lock_hint(self) -> str | None:
+        c = self.column
+        if "identity" in c or c.get("generated", {}).get("stored"):
+            return _REWRITE
+        default = c["default"]
+        return _REWRITE if default is not None and _VOLATILE.search(default) else None
+
     @override
     def describe(self) -> str:
         return f"add column {self.table}.{self.column['name']}"
@@ -260,6 +303,11 @@ class AlterColumnType(Step):
         bigint...) keeps every value."""
         return not self.enum_replaced and not widens(self.old_type, self.new_type)
 
+    @property
+    @override
+    def lock_hint(self) -> str | None:
+        return None if _keeps_storage(self.old_type, self.new_type) else _REWRITE
+
     @override
     def describe(self) -> str:
         if self.enum_replaced:
@@ -277,6 +325,11 @@ class AlterColumnCollation(Step):
     column: str
     sql_type: str
     collation: str | None  # None: the collation the type uses by default
+
+    @property
+    @override
+    def lock_hint(self) -> str | None:
+        return "rebuilds the column's indexes while it blocks reads and writes"
 
     @override
     def describe(self) -> str:
@@ -320,6 +373,11 @@ class SetTableLogged(Step):
     table: str
     unlogged: bool
 
+    @property
+    @override
+    def lock_hint(self) -> str | None:
+        return _REWRITE
+
     @override
     def describe(self) -> str:
         return f"set {self.table} {'unlogged' if self.unlogged else 'logged'}"
@@ -352,6 +410,13 @@ class AlterColumnNullability(Step):
     column: str
     not_null: bool
 
+    @property
+    @override
+    def lock_hint(self) -> str | None:
+        if not self.not_null:
+            return None
+        return f"{_SCAN_ALL}, unless a valid CHECK ({self.column} IS NOT NULL) exists"
+
     @override
     def describe(self) -> str:
         return f"{'set' if self.not_null else 'drop'} not null on {self.table}.{self.column}"
@@ -380,6 +445,11 @@ class AlterColumnIdentity(Step):
     new: IdentitySnap | None
     sql_type: str = "integer"  # the column's (for the sequence's default bounds)
 
+    @property
+    @override
+    def lock_hint(self) -> str | None:
+        return _SCAN_ALL if self.old is None and self.new is not None else None
+
     @override
     def describe(self) -> str:
         what = "add" if self.old is None else "drop" if self.new is None else "change"
@@ -398,6 +468,11 @@ class AlterColumnGenerated(Step):
     # The whole new column: servers without SET EXPRESSION (before PostgreSQL 17) add it again.
     definition: ColumnSnap | None = None
 
+    @property
+    @override
+    def lock_hint(self) -> str | None:
+        return _REWRITE if self.new is not None else None
+
     @override
     def describe(self) -> str:
         what = "add" if self.old is None else "drop" if self.new is None else "change"
@@ -410,6 +485,11 @@ class AddPrimaryKey(Step):
     table: str
     primary_key: PrimaryKeySnap
 
+    @property
+    @override
+    def lock_hint(self) -> str | None:
+        return _INDEX_ALL
+
     @override
     def describe(self) -> str:
         return f"add primary key on {self.table}"
@@ -420,6 +500,11 @@ class AddUnique(Step):
     schema: str
     table: str
     unique: UniqueSnap
+
+    @property
+    @override
+    def lock_hint(self) -> str | None:
+        return _INDEX_ALL
 
     @override
     def describe(self) -> str:
@@ -432,6 +517,11 @@ class AddCheck(Step):
     table: str
     check: CheckSnap
 
+    @property
+    @override
+    def lock_hint(self) -> str | None:
+        return None if self.check.get("not_valid") else f"{_SCAN_ALL}; {_VALIDATE_LATER}"
+
     @override
     def describe(self) -> str:
         return f"add check {self.check['name']}"
@@ -442,6 +532,13 @@ class AddForeignKey(Step):
     schema: str
     table: str
     foreign_key: ForeignKeySnap
+
+    @property
+    @override
+    def lock_hint(self) -> str | None:
+        if self.foreign_key.get("not_valid"):
+            return None
+        return f"{_SCAN_WRITES}; {_VALIDATE_LATER}"
 
     @override
     def describe(self) -> str:
@@ -461,6 +558,20 @@ class DropConstraint(Step):
 
 
 @dataclass(frozen=True)
+class ValidateConstraint(Step):
+    """``VALIDATE CONSTRAINT``: check the rows of a NOT VALID check or foreign key without
+    blocking reads or writes."""
+
+    schema: str
+    table: str
+    name: str
+
+    @override
+    def describe(self) -> str:
+        return f"validate constraint {self.name}"
+
+
+@dataclass(frozen=True)
 class RenameConstraint(Step):
     schema: str
     table: str
@@ -477,6 +588,14 @@ class CreateIndex(Step):
     schema: str
     table: str
     index: IndexSnap
+
+    @property
+    @override
+    def lock_hint(self) -> str | None:
+        return (
+            "blocks writes while it builds; "
+            "CREATE INDEX CONCURRENTLY in a custom migration does not"
+        )
 
     @override
     def describe(self) -> str:

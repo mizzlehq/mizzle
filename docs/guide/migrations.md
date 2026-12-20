@@ -101,6 +101,29 @@ rerun with --allow-data-loss if this is intended
 On a terminal it asks instead. Widening a type (`varchar(40)` to `varchar(64)` or `text`,
 `integer` to `bigint`) does not ask.
 
+## Big tables
+
+Some changes lock a table for as long as they take, and on a big table that can be
+minutes: the app waits. `generate` warns about each one on a table that exists already
+(a new table is empty, so it is quiet):
+
+```text
+warning: on a big table these changes block the app while they run:
+  - create index posts_title_idx: blocks writes while it builds; CREATE INDEX CONCURRENTLY in a custom migration does not
+  - change type of posts.views from integer to bigint: rewrites the table while it blocks reads and writes
+```
+
+The migration is still written. On a small table, ignore the warning. On a big one:
+
+- An index: delete the `CREATE INDEX` from the generated migration and build it in a
+  [custom migration](#custom-migrations) with `CREATE INDEX CONCURRENTLY`.
+- A check or foreign key: give it `not_valid=True` and migrate, so existing rows are not
+  checked. Later, remove `not_valid=True`: `generate` then writes `VALIDATE CONSTRAINT`,
+  which checks the rows without blocking reads or writes.
+- `NOT NULL`: first add a check `col IS NOT NULL` and validate it as above. In a later
+  migration, `SET NOT NULL` uses the valid check and skips the scan.
+- A type change that rewrites the table: add a new column, fill it in batches, and swap.
+
 ## Custom migrations
 
 For SQL mizzle does not write, such as data backfills:

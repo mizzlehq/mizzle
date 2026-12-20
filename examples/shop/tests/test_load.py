@@ -3,7 +3,8 @@ migrating at startup) over real HTTP.
 
     test_load       50 concurrent clients, ~3000 mixed requests
     test_restart    the same while the primary restarts (SHOP_RESTART_CMD)
-    test_soak       SHOP_SOAK_SECONDS of mixed load; worker memory and connections stay flat
+    test_soak       SHOP_SOAK_SECONDS of mixed load while app connections are killed at
+                    random; worker memory and connections stay flat
 
 After each run the data must add up: stock never negative, every order total is the sum of
 its lines, units sold plus units in stock equal the starting stock, no connection leaked.
@@ -426,6 +427,33 @@ async def test_soak(server: Server) -> None:
             samples.append((time.monotonic(), rss, n))
             await asyncio.sleep(10)
 
+    killed = 0
+
+    behind_bouncer = bool(os.environ.get("SHOP_BOUNCER_URL"))
+
+    async def chaos() -> None:
+        # A connection the server drops (failover, idle timeout, an admin) must be replaced.
+        # Behind PgBouncer the server connections are its own, not the app's.
+        nonlocal killed
+        if behind_bouncer:
+            return
+        rng = random.Random(5)
+        while time.monotonic() < deadline:
+            await asyncio.sleep(rng.uniform(2, 8))
+            conn = await admin_connect(server.url)
+            try:
+                killed += (
+                    await conn.fetchval(
+                        "SELECT count(*) FILTER (WHERE pg_terminate_backend(pid)) FROM (SELECT pid"
+                        " FROM pg_stat_activity WHERE application_name = $1"
+                        " ORDER BY random() LIMIT 1) p",
+                        DB_NAME,
+                    )
+                    or 0
+                )
+            finally:
+                await conn.close()
+
     started = time.monotonic()
     tally, *_ = await asyncio.gather(
         run_load(
@@ -437,11 +465,17 @@ async def test_soak(server: Server) -> None:
             seed_value=4,
         ),
         sample(),
+        chaos(),
     )
-    print(report(tally, time.monotonic() - started))
+    print(report(tally, time.monotonic() - started), f"killed={killed}")
     for t, rss, n in samples:
         print(f"t={t - started:6.0f}s rss={rss / 1024:7.1f} MiB connections={n}")
-    assert tally.errors == [], tally.errors[:10]
+    # A request whose connection was killed mid-transaction fails with 503 (lost
+    # connection); nothing else may fail, and the data must still add up.
+    assert behind_bouncer or killed > 0
+    unexpected = [e for e in tally.errors if e.split()[1] != "503"]  # "transport: ..." too
+    assert unexpected == [], unexpected[:10]
+    assert len(tally.errors) <= killed, (len(tally.errors), killed)
     await check_invariants(server, shop, None)
     await assert_no_leaks(server)
     # Memory: after warm-up (first quarter), RSS grows less than 15% + 20 MiB.

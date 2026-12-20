@@ -19,7 +19,7 @@ from urllib.parse import urlparse
 
 from mizzle.core.errors import DatabaseError, DataLossBlocked, MigrationError, MizzleError
 from mizzle.core.snapshot import Snapshot, empty_snapshot
-from mizzle.core.steps import Step
+from mizzle.core.steps import CreateTable, Step
 from mizzle.dialects.base import Dialect, Driver
 from mizzle.kit.codegen import render_schema_module, render_types_module
 from mizzle.kit.config import Config, load_config
@@ -185,6 +185,17 @@ def _guard_data_loss(steps: Sequence[Step], allow: bool) -> None:
     raise DataLossBlocked(f"{message}\nrerun with --allow-data-loss if this is intended")
 
 
+def lock_warnings(steps: Sequence[Step]) -> list[str]:
+    """The steps that lock a table that exists already for as long as it is big."""
+    created = {(s.table["schema"], s.table["name"]) for s in steps if isinstance(s, CreateTable)}
+    return [
+        f"{s.describe()}: {hint}"
+        for s in steps
+        if (hint := s.lock_hint) is not None
+        and (getattr(s, "schema", None), getattr(s, "table", None)) not in created
+    ]
+
+
 async def _with_driver[R](config: Config, fn: Callable[[Driver, Dialect], Awaitable[R]]) -> R:
     dialect = config.dialect()
     url = config.url()
@@ -279,6 +290,12 @@ def cmd_generate(config: Config, args: Args) -> int:
     # prompt asks you to confirm it (C29).
     statements = dialect.render(steps)
     _guard_data_loss(steps, args.allow_data_loss)
+    if warnings := lock_warnings(steps):
+        listing = "\n".join(f"  - {w}" for w in warnings)
+        print(
+            f"warning: on a big table these changes block the app while they run:\n{listing}",
+            file=sys.stderr,
+        )
     header = "".join(comment(s.describe()) + "\n" for s in steps)
     name = args.name or steps[0].describe()
     migration = directory.write(name, statements, current, header)

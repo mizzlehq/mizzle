@@ -72,6 +72,7 @@ from mizzle.core.steps import (
     SetTableSchema,
     Statement,
     Step,
+    ValidateConstraint,
 )
 from mizzle.dialects.postgres.compiler import PostgresCompiler, temporal_text
 
@@ -951,6 +952,8 @@ def render_step(step: Step) -> Statement:
             return alter(schema, table, f"ADD {_foreign_key(fk)}")
         case DropConstraint(schema=schema, table=table, name=name):
             return alter(schema, table, f"DROP CONSTRAINT {quote(name)}")
+        case ValidateConstraint(schema=schema, table=table, name=name):
+            return alter(schema, table, f"VALIDATE CONSTRAINT {quote(name)}")
         case RenameConstraint(schema=schema, table=table, old=old, new=new):
             return alter(schema, table, f"RENAME CONSTRAINT {quote(old)} TO {quote(new)}")
         case CreateIndex(schema=schema, table=table, index=index):

@@ -89,6 +89,7 @@ nav:
   - CLI: cli.md
   - Production: production.md
   - Known gaps: gaps.md
+  - Stability: stability.md
   - API reference:
       - mizzle: reference/mizzle.md
       - mizzle.pg: reference/pg.md

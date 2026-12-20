@@ -13,6 +13,7 @@ from mizzle.core.errors import MigrationError
 from mizzle.core.snapshot import (
     CheckSnap,
     ColumnSnap,
+    ForeignKeySnap,
     IndexSnap,
     Snapshot,
     TableSnap,
@@ -66,6 +67,7 @@ from mizzle.core.steps import (
     SetTableLogged,
     SetTableSchema,
     Step,
+    ValidateConstraint,
 )
 from mizzle.dialects.postgres.ddl import MAX_IDENTIFIER, enum_type
 from mizzle.kit.sqltext import expression_tokens
@@ -229,6 +231,10 @@ class _Plan:
 
 def _without_name(item: Mapping[str, object]) -> dict[str, object]:
     return {k: v for k, v in item.items() if k != "name"}
+
+
+def _without_not_valid(item: Mapping[str, object]) -> dict[str, object]:
+    return {k: v for k, v in item.items() if k != "not_valid"}
 
 
 def _diff_enums(
@@ -702,9 +708,12 @@ def _diff_table(
     def same(a: Mapping[str, object], b: Mapping[str, object]) -> bool:
         return _without_name(a) == _without_name(b)
 
+    # not_valid is no reason to add a constraint again: dropping it validates the
+    # constraint in place (below), and PostgreSQL cannot un-validate one.
+    def same_fk(a: ForeignKeySnap, b: ForeignKeySnap) -> bool:
+        return same(_without_not_valid(a), _without_not_valid(b))
+
     def same_check(a: CheckSnap, b: CheckSnap) -> bool:
-        if a.get("not_valid") != b.get("not_valid"):
-            return False
         return not expressions or a["expression"] == b["expression"]
 
     old_pk = {old["primary_key"]["name"]: old["primary_key"]} if old["primary_key"] else {}
@@ -736,11 +745,24 @@ def _diff_table(
     _diff_named(
         old["foreign_keys"],
         new["foreign_keys"],
-        same,
+        same_fk,
         drop("foreign_key"),
         lambda fk: plan.add_fks.append(AddForeignKey(schema, name, fk)),
         rename,
     )
+
+    def validated(
+        cname: str, was: CheckSnap | ForeignKeySnap, now: CheckSnap | ForeignKeySnap
+    ) -> None:
+        if was.get("not_valid") and not now.get("not_valid"):
+            plan.add_fks.append(ValidateConstraint(schema, name, cname))
+
+    for cname, check in old["checks"].items():
+        if (new_check := new["checks"].get(cname)) is not None and same_check(check, new_check):
+            validated(cname, check, new_check)
+    for cname, fk in old["foreign_keys"].items():
+        if (new_fk := new["foreign_keys"].get(cname)) is not None and same_fk(fk, new_fk):
+            validated(cname, fk, new_fk)
 
     def same_index(a: IndexSnap, b: IndexSnap) -> bool:
         if a["columns"] != b["columns"] or a["unique"] != b["unique"]:
