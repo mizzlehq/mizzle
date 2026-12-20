@@ -118,7 +118,13 @@ class PostgresDialect:
 
     async def ensure_migrations_table(self, conn: Connection, schema: str) -> None:
         table = ddl.qualified(schema, MIGRATIONS_TABLE)
-        await conn.execute(f"CREATE SCHEMA IF NOT EXISTS {ddl.quote(schema)}", [])
+        # CREATE SCHEMA checks CREATE on the database even when the schema exists, so a
+        # role with CREATE on public alone could not migrate (F12).
+        exists = await conn.fetch(
+            f"SELECT 1 FROM pg_catalog.pg_namespace WHERE nspname {ddl.EQ} $1", [schema]
+        )
+        if not exists:
+            await conn.execute(f"CREATE SCHEMA IF NOT EXISTS {ddl.quote(schema)}", [])
         await conn.execute(
             f"CREATE TABLE IF NOT EXISTS {table} ("
             "id serial PRIMARY KEY, name pg_catalog.text NOT NULL UNIQUE, "

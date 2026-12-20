@@ -471,7 +471,9 @@ them. View queries and policy conditions come back as `sql(...)`, the way Postgr
 prints them. Review the file before you commit it.
 
 `schema_filter = ["public", "auth"]` in `mizzle.toml` sets which schemas `pull` and `push`
-read.
+read. A foreign key to a table in a schema they do not read (`public.profiles` to
+`auth.users`) is left alone like the objects in
+[Not managed by mizzle](#not-managed-by-mizzle): never dropped, and named in a warning.
 
 ### Following a schema another app owns
 

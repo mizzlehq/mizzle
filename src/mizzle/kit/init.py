@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import keyword
 from pathlib import Path
 from typing import cast
@@ -41,13 +42,14 @@ def _module_name(schema_file: Path, root: Path) -> str:
 
 
 def _toml_settings(module: str, out: str, url_env: str) -> str:
+    # json.dumps writes a valid TOML basic string: a backslash or quote is escaped (F17).
     return (
         "# Module(s) with your Table classes.\n"
-        f'schema = "{module}"\n'
+        f"schema = {json.dumps(module)}\n"
         "# Migrations folder. Commit it.\n"
-        f'out = "{out}"\n'
+        f"out = {json.dumps(out)}\n"
         "# Environment variable holding the database URL (never put the URL in this file).\n"
-        f'url_env = "{url_env}"\n'
+        f"url_env = {json.dumps(url_env)}\n"
     )
 
 

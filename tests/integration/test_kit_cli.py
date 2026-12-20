@@ -2031,3 +2031,122 @@ async def test_removing_not_valid_validates_in_place(
         await conn.close()
     assert await cli("generate") == 0  # nothing left to do
     assert not list(project.glob("migrations/0003_*"))
+
+
+def fresh_project(project: Path, monkeypatch: pytest.MonkeyPatch, extra: str = "") -> Path:
+    """A second project on the same database, with no schema module yet."""
+    fresh = project / "fresh"
+    fresh.mkdir()
+    module = f"fresh_{uuid.uuid4().hex[:8]}"
+    (fresh / "mizzle.toml").write_text(f'schema = "{module}"\nout = "migrations"\n{extra}')
+    monkeypatch.chdir(fresh)
+    return fresh / f"{module}.py"
+
+
+async def test_pull_skips_a_foreign_key_into_a_schema_it_does_not_read(
+    project: Path, kit_url: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # F10: the FK was read but pull wrote no code for it, so generate (and push) dropped it.
+    await execute(
+        kit_url,
+        "CREATE SCHEMA app; CREATE TABLE public.owner (id int PRIMARY KEY); "
+        "CREATE TABLE app.t (id int PRIMARY KEY, o int REFERENCES public.owner, "
+        "o2 int CONSTRAINT named_fk REFERENCES public.owner)",
+    )
+    fresh_project(project, monkeypatch, 'schema_filter = ["app"]\n')
+    assert await cli("pull") == 0
+    err = capsys.readouterr().err
+    assert "warning: pull skips foreign key named_fk on app.t" in err, err
+    assert "warning: pull skips foreign key t_o_fkey on app.t" in err, err
+    assert await cli("generate") == 0
+    assert "No schema changes." in capsys.readouterr().out
+    assert await cli("push", "--force") == 0
+    count = (
+        "SELECT count(*) FROM pg_constraint WHERE conrelid = 'app.t'::regclass AND contype = 'f'"
+    )
+    assert await fetchval(kit_url, count) == 2
+
+
+async def test_migrate_as_a_role_without_create_on_the_database(
+    project: Path, kit_url: str, pg_url: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # F12: CREATE SCHEMA IF NOT EXISTS "public" checks CREATE on the database first.
+    user = f"kit_app_{uuid.uuid4().hex[:8]}"
+    await execute(kit_url, f"CREATE ROLE {user} LOGIN PASSWORD 'pw'")
+    try:
+        await execute(kit_url, f"GRANT CREATE, USAGE ON SCHEMA public TO {user}")
+        assert await cli("generate") == 0
+        base, _, database = kit_url.rpartition("/")
+        host = base.rpartition("@")[2]
+        monkeypatch.setenv("DATABASE_URL", f"postgresql://{user}:pw@{host}/{database}")
+        assert await cli("migrate") == 0
+        assert "email" in await columns(kit_url, "users")
+    finally:
+        await execute(kit_url, f"DROP OWNED BY {user}")
+        await execute(pg_url, f"DROP ROLE {user}")
+
+
+async def test_pull_with_snake_case_casing_names_camel_case_columns(
+    project: Path, kit_url: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # F13: "lastName" was written without name=, and casing mapped it to last_name.
+    await execute(
+        kit_url,
+        'CREATE TABLE t (id int PRIMARY KEY, "lastName" text, first_name text); '
+        'CREATE VIEW v AS SELECT id, "lastName" FROM t',
+    )
+    module = fresh_project(project, monkeypatch, 'casing = "snake_case"\n')
+    assert await cli("pull") == 0
+    text = module.read_text()
+    assert "lastName = text(name='lastName')" in text, text
+    assert "first_name = text()" in text, text
+    assert await cli("generate") == 0
+    assert "No schema changes." in capsys.readouterr().out
+
+
+async def test_pull_of_not_enforced_constraints(
+    project: Path,
+    kit_url: str,
+    other_url: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # F14: a NOT ENFORCED check was pulled with " NOT ENFORCED" in its expression (the
+    # baseline failed), an unenforced FK as an enforced NOT VALID one, silently.
+    if int(str(await fetchval(kit_url, "SHOW server_version_num"))) < 180000:
+        pytest.skip("NOT ENFORCED is PostgreSQL 18+")
+    await execute(
+        kit_url,
+        "CREATE TABLE o (id int PRIMARY KEY); CREATE TABLE t (id int PRIMARY KEY, "
+        "amt int CONSTRAINT amt_pos CHECK (amt > 0) NOT ENFORCED, "
+        "o int CONSTRAINT o_fk REFERENCES o NOT ENFORCED)",
+    )
+    module = fresh_project(project, monkeypatch)
+    with caplog.at_level("WARNING", logger="mizzle"):
+        assert await cli("pull") == 0
+    messages = [r.getMessage() for r in caplog.records]
+    assert any("check amt_pos" in m and "NOT ENFORCED" in m for m in messages), messages
+    assert any("foreign key o_fk" in m and "NOT ENFORCED" in m for m in messages), messages
+    text = module.read_text()
+    assert "NOT ENFORCED" not in text and "not_valid" not in text, text
+    assert await cli("generate") == 0
+    assert "No schema changes." in capsys.readouterr().out
+    monkeypatch.setenv("DATABASE_URL", other_url)
+    assert await cli("migrate") == 0  # the baseline runs on an empty database
+
+
+async def test_reset_names_the_host_from_the_query_or_pghost(
+    project: Path, kit_url: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # F15: the prompt named "localhost" while ?host= or PGHOST pointed elsewhere.
+    assert await cli("generate") == 0
+    monkeypatch.setenv("DATABASE_URL", "postgresql://u:pw@/appdb?host=db.internal&port=6543")
+    capsys.readouterr()
+    assert await cli("reset", "--force") == 1
+    assert "db.internal:6543/appdb" in capsys.readouterr().err
+    monkeypatch.setenv("DATABASE_URL", "postgresql://u:pw@/appdb")
+    monkeypatch.setenv("PGHOST", "db.pghost")
+    monkeypatch.setenv("PGPORT", "6544")
+    assert await cli("reset", "--force") == 1
+    assert "db.pghost:6544/appdb" in capsys.readouterr().err

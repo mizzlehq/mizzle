@@ -140,7 +140,7 @@ SELECT con.conrelid AS table_oid, con.conname AS name, con.contype::pg_catalog.t
        con.confupdtype::pg_catalog.text AS on_update,
        pg_catalog.pg_get_constraintdef(con.oid) AS definition,
        con.condeferrable AS deferrable, con.condeferred AS initially_deferred,
-       con.convalidated AS validated,
+       con.convalidated AS validated, con.conenforced AS enforced,
        EXISTS (SELECT 1 FROM pg_catalog.pg_index i WHERE i.indexrelid {EQ} con.conindid
                AND i.indnullsnotdistinct) AS nulls_not_distinct
 FROM pg_catalog.pg_constraint con
@@ -148,10 +148,11 @@ LEFT JOIN pg_catalog.pg_class fc ON fc.oid {EQ} con.confrelid
 LEFT JOIN pg_catalog.pg_namespace fn ON fn.oid {EQ} fc.relnamespace
 -- Exclusion constraints (contype 'x') are not managed: not read. Nor are the per-partition
 -- copies of an FK that references a partitioned table (K6-2), nor an FK to a table that
--- is not managed (K7-2).
+-- is not managed (K7-2), nor one to a table in a schema not read (F10).
 WHERE con.conrelid {EQ} ANY($1::pg_catalog.oid[]) AND con.contype {_chars("p", "u", "f", "c")}
   AND con.conparentid {EQ} 0
-  AND NOT (con.contype {EQ} 'f' AND {_unmanaged_relation("con.confrelid")})
+  AND NOT (con.contype {EQ} 'f' AND ({_unmanaged_relation("con.confrelid")}
+                                     OR fn.nspname {NE} ALL($2::pg_catalog.text[])))
 ORDER BY con.conrelid, con.conname
 """
 
@@ -253,11 +254,15 @@ JOIN pg_catalog.pg_namespace n ON n.oid {EQ} c.relnamespace
 WHERE con.contype {EQ} 'x' AND {_IN_SCHEMAS}
 UNION ALL
 SELECT pg_catalog.concat('foreign key ', pg_catalog.quote_ident(con.conname), ' on ',
-       con.conrelid{_REL}, ' (it references ', con.confrelid{_REL}, ')')
+       con.conrelid{_REL}, ' (it references ', con.confrelid{_REL},
+       CASE WHEN fn.nspname {NE} ALL($1::pg_catalog.text[]) THEN ', outside schema_filter' END,
+       ')')
 FROM pg_catalog.pg_constraint con JOIN pg_catalog.pg_class c ON c.oid {EQ} con.conrelid
 JOIN pg_catalog.pg_namespace n ON n.oid {EQ} c.relnamespace
+JOIN pg_catalog.pg_class fc ON fc.oid {EQ} con.confrelid
+JOIN pg_catalog.pg_namespace fn ON fn.oid {EQ} fc.relnamespace
 WHERE con.contype {EQ} 'f' AND con.conparentid {EQ} 0 AND {_IN_SCHEMAS}
-  AND {_unmanaged_relation("con.confrelid")}
+  AND ({_unmanaged_relation("con.confrelid")} OR fn.nspname {NE} ALL($1::pg_catalog.text[]))
 UNION ALL
 SELECT pg_catalog.concat('sequence ', c.oid{_REL})
 FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid {EQ} c.relnamespace
@@ -288,7 +293,8 @@ ORDER BY 1
 async def skipped_objects(conn: Connection, schemas: Sequence[str]) -> list[str]:
     """Objects mizzle does not manage, so introspection does not read them: functions,
     procedures, triggers, domains, composite types, extensions, exclusion constraints,
-    partitions, table inheritance, standalone sequences and grants (K8)."""
+    partitions, table inheritance, standalone sequences, grants (K8) and foreign keys to
+    tables that are not read (K7-2, F10)."""
     rows = await conn.fetch_dicts(_SKIPPED, [list(schemas), MIGRATIONS_TABLE])
     return [str(row["what"]) for row in rows]
 
@@ -466,8 +472,10 @@ def _not_modelled(what: str, option: str) -> None:
 
 def _check_expression(definition: str) -> str:
     # pg_get_constraintdef: "CHECK ((title <> ''::text))" -> "(title <> ''::text)"
-    # NO INHERIT is not modelled: kept in the text it made the next migrate fail (C26).
-    expr = definition.removeprefix("CHECK ").removesuffix(" NOT VALID").removesuffix(" NO INHERIT")
+    # NO INHERIT and NOT ENFORCED are not modelled: kept in the text they made the next
+    # migrate fail (C26, F14).
+    expr = definition.removeprefix("CHECK ").removesuffix(" NOT ENFORCED")
+    expr = expr.removesuffix(" NOT VALID").removesuffix(" NO INHERIT")
     return expr[1:-1] if expr.startswith("(") and expr.endswith(")") else expr
 
 
@@ -477,11 +485,15 @@ async def _server_version_num(conn: Connection) -> int:
 
 
 # pg_index.indnullsnotdistinct exists from PostgreSQL 15; on 14 every index reads as
-# distinct, so the column is replaced with a literal false.
+# distinct, so the column is replaced with a literal false. pg_constraint.conenforced
+# exists from 18; before it every constraint is enforced.
 def _constraints_query(version: int) -> str:
-    if version >= 150000:
-        return _CONSTRAINTS
-    return _CONSTRAINTS.replace("AND i.indnullsnotdistinct", "AND false")
+    query = _CONSTRAINTS
+    if version < 180000:
+        query = query.replace("con.conenforced AS enforced", "true AS enforced")
+    if version < 150000:
+        query = query.replace("AND i.indnullsnotdistinct", "AND false")
+    return query
 
 
 def _indexes_query(version: int) -> str:
@@ -562,7 +574,7 @@ async def _introspect(conn: Connection, schemas: Sequence[str], roles: Sequence[
         column = _column(row)
         by_oid[_int(row["table_oid"])]["columns"][column["name"]] = column
 
-    for row in await conn.fetch_dicts(_constraints_query(version), [oids]):
+    for row in await conn.fetch_dicts(_constraints_query(version), [oids, schema_list]):
         table = by_oid[_int(row["table_oid"])]
         name, columns = str(row["name"]), _strs(row["columns"])
         match row["kind"]:
@@ -586,9 +598,11 @@ async def _introspect(conn: Connection, schemas: Sequence[str], roles: Sequence[
                 definition = str(row["definition"])
                 if " NO INHERIT" in definition:
                     _not_modelled(f"check {name}", "NO INHERIT")
+                if not row["enforced"]:  # (F14)
+                    _not_modelled(f"check {name}", "NOT ENFORCED")
                 expression = _check_expression(definition)
                 check = CheckSnap(name=name, expression=expression)
-                if not row["validated"]:
+                if not row["validated"] and row["enforced"]:  # NOT ENFORCED reads unvalidated
                     check["not_valid"] = True
                 table["checks"][name] = check
             case "f":
@@ -605,7 +619,9 @@ async def _introspect(conn: Connection, schemas: Sequence[str], roles: Sequence[
                     fk["deferrable"] = True
                 if row["initially_deferred"]:
                     fk["initially_deferred"] = True
-                if not row["validated"]:
+                if not row["enforced"]:  # (F14)
+                    _not_modelled(f"foreign key {name}", "NOT ENFORCED")
+                elif not row["validated"]:  # NOT ENFORCED reads unvalidated
                     fk["not_valid"] = True
                 if " MATCH FULL" in str(row["definition"]):
                     _not_modelled(f"foreign key {name}", "MATCH FULL")
