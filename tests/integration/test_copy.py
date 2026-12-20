@@ -367,6 +367,17 @@ async def test_copy_to_inlines_only_real_placeholders(db: Database) -> None:
     assert buffer.getvalue() == b"x,$1,it's $1,2\n"
 
 
+async def test_copy_to_leaves_dollar_n_inside_identifiers(db: Database) -> None:
+    # F33: PostgreSQL allows "$" in an unquoted identifier; x$1 was replaced by the value.
+    query = sql(
+        'SELECT {}::text AS a, x$1 AS v, é$1 AS w FROM (SELECT 42 AS "x$1", 7 AS "é$1") s', "ff"
+    )
+    assert await db.execute(query) == [{"a": "ff", "v": 42, "w": 7}]
+    buffer = io.BytesIO()
+    assert await db.copy_to(query, buffer) == 1
+    assert buffer.getvalue() == b"ff,42,7\n"
+
+
 @pytest.mark.parametrize(
     "text",
     [

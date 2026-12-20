@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import collections
+import datetime as dt
 import itertools
 import json
 import logging
@@ -105,6 +106,11 @@ def map_error(exc: BaseException, sql: str, server: int | None = None) -> Mizzle
             return DatabaseError(exc.message, sql=sql, original=exc)
         case TimeoutError():  # client-side timeout; asyncpg cancels the statement
             return QueryTimeout("query timed out", sql=sql, original=exc)
+        case pg.PostgresConnectionError() | pg.ConnectionDoesNotExistError() if any(
+            reason in str(exc) for reason in _TIMEOUT_ENDED_SESSION
+        ):
+            # Not a lost connection: a retry is ended the same way, and the pool is fine (F32).
+            return QueryTimeout(str(exc), sql=sql, original=exc)
         case pg.PostgresConnectionError() | pg.ConnectionDoesNotExistError() | OSError():
             return DbConnectionError(f"{type(exc).__name__}: {exc}", sql=sql, original=exc)
         case asyncpg.InterfaceError() | pg.InternalClientError() if _connection_broken(exc):
@@ -139,6 +145,13 @@ def map_error(exc: BaseException, sql: str, server: int | None = None) -> Mizzle
         case _:
             return None
 
+
+# transaction_timeout (PostgreSQL 17) and idle_in_transaction_session_timeout end the
+# session. idle_session_timeout is not here: it ends an idle session, so a retry works.
+_TIMEOUT_ENDED_SESSION = (
+    "terminating connection due to transaction timeout",
+    "terminating connection due to idle-in-transaction timeout",
+)
 
 _MERGE = r"^\s*(?:WITH\b.*?\b)?MERGE\s+INTO\b"
 _BY_SOURCE = r"\bNOT\s+MATCHED\s+BY\s+SOURCE\b"
@@ -246,9 +259,11 @@ def _exact_float_literal(value: object, type_name: str) -> str | None:
 # How copy_to() finds the "$n" to write values into: only in SQL whose quoting this reads
 # exactly as PostgreSQL does. Without backslashes, '...' (also E'', U&''), "..." end only at
 # a single quote; comments, dollar quotes and unclosed quotes are refused, since a scanner
-# that read them differently would put a value where the server sees SQL.
+# that read them differently would put a value where the server sees SQL. Unquoted
+# identifiers are skipped first: "$" may follow their first character, as in x$1 (F33).
 _PARAM_OR_QUOTED = re.compile(
-    r"""\$(\d+)\b|'(?:[^']|'')*'|"(?:[^"]|"")*"|(?P<refused>--|/\*|\$|'|")"""
+    r"""[A-Za-z_\x80-\U0010ffff][\w$\x80-\U0010ffff]*"""
+    r"""|\$(\d+)\b|'(?:[^']|'')*'|"(?:[^"]|"")*"|(?P<refused>--|/\*|\$|'|")"""
 )
 
 
@@ -648,12 +663,39 @@ def _json_encode(value: object) -> bytes:
     return encode_json(value).encode()
 
 
+def _timetz_encode(value: dt.time) -> tuple[int, int]:
+    offset = value.utcoffset()
+    if offset is None:
+        raise TypeError("a timetz value needs a time zone")
+    micros = ((value.hour * 60 + value.minute) * 60 + value.second) * 1_000_000
+    # PostgreSQL counts the offset west of UTC: the sign is the opposite of Python's.
+    return micros + value.microsecond, -int(offset.total_seconds())
+
+
+def _timetz_decode(data: tuple[int, int]) -> dt.time:
+    """asyncpg's own decoder keeps the offset in whole minutes: +05:53:28 (LMT) came back
+    as +05:53 (F31)."""
+    micros, west = data
+    seconds, micro = divmod(micros, 1_000_000)
+    minutes, second = divmod(seconds, 60)
+    hour, minute = divmod(minutes, 60)
+    zone = dt.timezone(dt.timedelta(seconds=-west))
+    return dt.time(hour, minute, second, micro, tzinfo=zone)
+
+
 async def _init_connection(conn: asyncpg.Connection) -> None:
     await conn.set_type_codec(
         "json", encoder=_json_encode, decoder=_json_loads, schema="pg_catalog", format="binary"
     )
     await conn.set_type_codec(
         "jsonb", encoder=_jsonb_encode, decoder=_jsonb_decode, schema="pg_catalog", format="binary"
+    )
+    await conn.set_type_codec(
+        "timetz",
+        encoder=_timetz_encode,
+        decoder=_timetz_decode,
+        schema="pg_catalog",
+        format="tuple",
     )
 
 
