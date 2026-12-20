@@ -156,6 +156,13 @@ Some values read as a close Python value, so writing it back changes what is sto
   365-day years: `1 mon` reads as 30 days, and writing that back stores `30 days`. To
   keep the months, select the column `::text`. Studio shows intervals as text.
 
+## A placeholder next to arithmetic
+
+A `placeholder()` compared with an expression that has no column of its own
+(`T.n + 1`, `count()`) takes the expression's type from PostgreSQL. A fraction bound to it
+next to integer arithmetic is cut to a whole number. Compare with the column itself, or
+cast the placeholder: `cast(placeholder("x"), numeric())`.
+
 ## Savepoints belong to one task
 
 Inside a savepoint (`tx.transaction()`), only the task that opened it may run statements:
