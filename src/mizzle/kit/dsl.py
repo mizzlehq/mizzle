@@ -242,10 +242,20 @@ def _carried(text: str) -> list[int]:
     return carried
 
 
-def _unquote(text: str) -> str:
+_ESCAPES = {"\\": "\\", '"': '"', "n": "\n", "r": "\r", "t": "\t"}
+
+
+def _unquote(text: str, path: str = "", line: int = 0) -> str:
+    """The value of `name` or "text"; in "text" a backslash escapes \\, ", n, r or t."""
     if text.startswith("`"):
         return text[1:-1].replace("``", "`")
-    return re.sub(r"\\(.)", r"\1", text[1:-1])
+
+    def escape(m: re.Match[str]) -> str:
+        if m.group(1) not in _ESCAPES:  # "a\db" read as adb (H30)
+            raise SchemaError(f"{path}:{line}: unknown escape '\\{m.group(1)}' in {text}")
+        return _ESCAPES[m.group(1)]
+
+    return re.sub(r"\\(.)", escape, text[1:-1])
 
 
 def _found(tok: _Tok) -> str:
@@ -271,7 +281,7 @@ class _Parser:
                 depth += 1 if m.group() == "(" else -1
             if kind not in ("ws", "comment"):
                 self.toks.append(_Tok(kind, m.group(), line, m.start(), m.end()))
-            line += kind == "nl"
+            line += m.group().count("\n")  # a $$ string or /* */ may span lines (H26)
             at = m.end()
         self.toks.append(_Tok("eof", "", line, len(text), len(text)))
 
@@ -385,7 +395,7 @@ class _Parser:
             if tok.kind == "name":
                 value = tok.text
             elif tok.kind in ("str", "quoted") and tok.text[0] in '"`':
-                value = _unquote(tok.text)
+                value = _unquote(tok.text, self.path, tok.line)
             elif tok.kind == "nl" or (tok.text == "," and values):
                 continue
             else:
@@ -515,7 +525,7 @@ def _items(raw: str | None, path: str, line: int) -> list[tuple[str, str | None]
             return items
         tok = parser.next()
         if tok.kind in ("str", "quoted") and tok.text[0] in '"`':
-            key = _unquote(tok.text)
+            key = _unquote(tok.text, path, tok.line)
         elif tok.kind in ("name", "num"):
             key = tok.text
         else:
@@ -525,7 +535,10 @@ def _items(raw: str | None, path: str, line: int) -> list[tuple[str, str | None]
             parser.skip_lines()  # (G06)
             start = end = parser.peek().start
             while parser.peek().kind not in ("eof", "nl") and parser.peek().text != ",":
-                end = parser.next().end
+                tok = parser.next()
+                if tok.start > start and parser.peek().text == ":":  # (H28)
+                    raise parser.error(tok.line, f"missing ',' before {tok.text!r}")
+                end = tok.end
             value = raw[start:end]
         items.append((key, value))
         parser.skip_lines()
@@ -537,7 +550,7 @@ def _string(raw: str | None, path: str, line: int, what: str) -> str:
     """A name or text: "quoted", `quoted`, or one plain word."""
     raw = (raw or "").strip()
     if re.fullmatch(rf"{_TEXT}|`(?:[^`\n]|``)*`", raw):
-        return _unquote(raw)
+        return _unquote(raw, path, line)
     if re.fullmatch(r"\w+", raw):
         return raw
     raise SchemaError(f'{path}:{line}: {what} takes a name or "text", found ({raw})')
@@ -605,17 +618,18 @@ class _Builder:
             named = [at for n, _, at in self.parsed.roles if message.startswith(f"role {n!r} ")]
         if named:
             return self.error(named[-1], message)  # a role: the second one
-        word = message.partition(" ")[0]  # OrderItems.b, t:, index
-        table, dot, attr = word.removesuffix(":").partition(".")
+        # OrderItems.b ..., OrderItems: ... or order_items: ...; a whole name, which may
+        # hold a space or a dot (H27).
         found: list[tuple[str, SchemaError]] = []
         for key, spec in self.specs.items():
-            if table not in (self.classes[key].__name__, spec.name):
-                continue
-            if not dot and word.endswith(":"):
-                found.append((key, self.error(spec.line, key + message[len(table) :])))
+            cls = self.classes[key].__name__
+            for table in (cls, spec.name):
+                if message.startswith(f"{table}:"):
+                    found.append((key, self.error(spec.line, key + message[len(table) :])))
             for c in spec.columns:
-                if dot and attr == self.attr_of[key][c.name]:
-                    rest = message[len(word) :]
+                column = f"{cls}.{self.attr_of[key][c.name]}"
+                if message.startswith(column) and message[len(column) :][:1] in (" ", ":"):
+                    rest = message[len(column) :]
                     found.append((key, self.error(c.line, f"{key}.{_name(c.name)}{rest}")))
         if found:  # two tables in two schemas: the one being built
             return next((e for key, e in found if key == self.building), found[0][1])
@@ -636,6 +650,8 @@ class _Builder:
                     yield _string(d.attrs["name"], self.path, d.line, "@name"), d.line
                 if d.kind == "policy":
                     yield _string(d.keys, self.path, d.line, "@@policy"), d.line
+                    to = _items(d.attrs.get("to"), self.path, d.at.get("to", d.line))
+                    yield from ((r, d.line) for r, _ in to)  # (H27)
 
     def check_attrs(self, attrs: _Attrs, allowed: set[str], line: int, where: str) -> None:
         if unknown := [a for a in attrs if a not in allowed]:
@@ -670,11 +686,17 @@ class _Builder:
                 taken.add(attr)
                 attrs[c.name] = attr
             self.attr_of[key] = attrs
+        classes: set[str] = set()  # one class per name, so an error names one table (H25)
         for key, spec in self.specs.items():
-            self.classes[key] = self.table(key, spec)
+            base = "".join(w.capitalize() for w in re.split(r"\W+|_", spec.name)) or "T"
+            cls_name, n = base, 2
+            while cls_name in classes:
+                cls_name, n = f"{base}{n}", n + 1
+            classes.add(cls_name)
+            self.classes[key] = self.table(key, spec, cls_name)
         return list(self.classes.values()), self.objects
 
-    def table(self, key: str, spec: _Table) -> type[Table]:
+    def table(self, key: str, spec: _Table, cls_name: str) -> type[Table]:
         where = f"{spec.kind} {key!r}"
         allowed = _TABLE_ATTRS if spec.kind == "table" else _VIEW_ATTRS
         self.check_attrs(spec.attrs, allowed, spec.line, where)
@@ -692,6 +714,8 @@ class _Builder:
                 )
             except SchemaError as exc:
                 raise self.located(exc, c.line) from exc
+        if len(rls := [d for d in spec.directives if d.kind == "rls"]) > 1:  # (H31)
+            raise self.error(rls[1].line, "@@rls is given twice")
         makers = [self.directive(key, spec, d) for d in spec.directives]
         unnamed_checks = 0
         for d, maker in zip(spec.directives, makers, strict=True):
@@ -743,7 +767,6 @@ class _Builder:
 
             body["query"] = classmethod(view_query)
             base = View
-        cls_name = "".join(w.capitalize() for w in re.split(r"\W+|_", spec.name)) or "T"
         return types.new_class(cls_name, (base,), kwargs, lambda ns: ns.update(body))
 
     def storage(self, raw: str | None, line: int) -> dict[str, str | int | bool]:
@@ -760,6 +783,8 @@ class _Builder:
         allowed = _DIRECTIVES[d.kind] if spec.kind == "table" else _VIEW_DIRECTIVES
         if d.kind not in allowed and spec.kind == "view":
             raise self.error(d.line, f"a view takes @@index only, not @@{d.kind}")
+        if spec.kind == "view" and "materialized" not in spec.attrs:  # (H27)
+            raise self.error(d.line, "only a materialized view takes @@index")
         self.check_attrs(d.attrs, _DIRECTIVES[d.kind], d.line, f"@@{d.kind}")
         if d.target is not None and d.kind != "foreign_key":
             raise self.error(d.line, f"@@{d.kind} takes no -> reference")
@@ -929,7 +954,7 @@ class _Builder:
                 raise self.error(c.line, f"{raw!r} is not a value of enum {c.type!r}")
             return cls(raw)
         if re.fullmatch(_TEXT, raw):  # not "a" || "b" (G10)
-            return sql(_sql_string(_unquote(raw)))
+            return sql(_sql_string(_unquote(raw, self.path, c.line)))
         return sql(raw)  # now(), 0, true, gen_random_uuid(), 'a'::text, ...
 
     def action(self, line: int, raw: str | None, what: str) -> ReferentialAction | None:
@@ -995,7 +1020,7 @@ def _value(text: str, path: str, line: int) -> str | int | bool:
         return _integer(text, path, line)
     if text in ("true", "false"):
         return text == "true"
-    return _unquote(text) if text[:1] in '"`' and len(text) > 1 else text
+    return _unquote(text, path, line) if text[:1] in '"`' and len(text) > 1 else text
 
 
 @final
@@ -1157,8 +1182,11 @@ def _safe_text(value: str) -> bool:
     return value.isprintable()
 
 
+_WRITTEN = str.maketrans({v: f"\\{k}" for k, v in _ESCAPES.items()})
+
+
 def _text(value: str) -> str:
-    return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
+    return '"' + value.translate(_WRITTEN) + '"'
 
 
 def _name(value: str) -> str:
@@ -1196,8 +1224,9 @@ class _Writer:
             raise SchemaError(f"the .mizzle language cannot write these yet: {listed}")
         return "\n".join(self.out)
 
-    def ok(self, *names: str) -> bool:
-        bad = [n for n in names if not _safe_text(n)]
+    def ok(self, *names: str, text: bool = False) -> bool:
+        """Whether each reads back; "text" also holds a newline or tab, escaped (H30)."""
+        bad = [n for n in names if not _safe_text(n.translate(_WRITTEN) if text else n)]
         self.missing += [f"name {n!r}" for n in bad]
         return not bad
 
@@ -1261,7 +1290,7 @@ class _Writer:
         name, where = t["name"], f"{t['schema']}.{t['name']}"
         head = [f"table {_key_text(t['schema'], name)}"]
         if comment := t.get("comment"):
-            head.append(f"@comment({_text(comment)})") if self.ok(comment) else None
+            head.append(f"@comment({_text(comment)})") if self.ok(comment, text=True) else None
         if t.get("unlogged"):
             head.append("@unlogged")
         if options := t.get("options"):
@@ -1365,7 +1394,7 @@ class _Writer:
         if collation := c.get("collation"):
             attrs.append(f"@collate({_text(collation)})") if self.ok(collation) else None
         if comment := c.get("comment"):
-            attrs.append(f"@comment({_text(comment)})") if self.ok(comment) else None
+            attrs.append(f"@comment({_text(comment)})") if self.ok(comment, text=True) else None
         if c["name"] in refs:
             attrs.append(refs[c["name"]])
         return _name(c["name"]), sql_type, " ".join(attrs)
@@ -1511,7 +1540,8 @@ def format_mizzle(text: str, path: str = "schema.mizzle") -> str:
     the columns of a table lined up, at most one blank line in a row. Text inside ( ) is
     SQL and stays as written. A file that does not load is an error; the result is checked
     to describe the same schema."""
-    text = text.removeprefix("\ufeff")  # (F40)
+    # One line ending: lines inside ( ) kept their \r (H29). A lone \r is a space.
+    text = text.removeprefix("\ufeff").replace("\r\n", "\n")  # (F40)
     before = to_snapshot(text, path)
     out: list[tuple[str, bool]] = []  # (line, kept as written)
     group: list[tuple[int, str, list[str]]] = []  # a run of column lines: (index, indent, parts)

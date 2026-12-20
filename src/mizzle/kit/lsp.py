@@ -35,7 +35,16 @@ def serve(inp: BinaryIO, out: BinaryIO) -> int:
         out.write(f"Content-Length: {len(body)}\r\n\r\n".encode() + body)
         out.flush()
 
-    while (message := _read(inp)) is not None:
+    while (body := _read(inp)) is not None:
+        try:  # one bad frame is answered, not the end of the server (H24)
+            message = cast(object, json.loads(body))
+        except ValueError as exc:  # not JSON, or not UTF-8
+            send({"id": None, "error": {"code": -32700, "message": f"parse error: {exc}"}})
+            continue
+        if not isinstance(message, dict):
+            send({"id": None, "error": {"code": -32600, "message": "not a JSON object"}})
+            continue
+        message = cast(Json, message)
         method = message.get("method")
         params = cast(Json, message.get("params") or {})
         msg_id = message.get("id")
@@ -97,7 +106,9 @@ def _handle(method: object, params: Json, docs: dict[str, str], send: _Send) -> 
     return None
 
 
-def _read(inp: BinaryIO) -> Json | None:
+def _read(inp: BinaryIO) -> bytes | None:
+    """The body of the next message, None at the end of the input. A frame without a
+    readable Content-Length has an empty body, which the caller answers as not JSON."""
     length = 0
     while True:
         line = inp.readline()
@@ -105,10 +116,10 @@ def _read(inp: BinaryIO) -> Json | None:
             return None
         if line in (b"\r\n", b"\n"):
             break
-        name, _, value = line.decode("ascii").partition(":")
+        name, _, value = line.decode("ascii", "replace").partition(":")
         if name.strip().lower() == "content-length":
-            length = int(value)
-    return cast(Json, json.loads(inp.read(length)))
+            length = int(value) if value.strip().isdigit() else 0
+    return inp.read(length)
 
 
 def _name(uri: str) -> str:
@@ -151,7 +162,7 @@ def _format(uri: str, text: str | None) -> list[Json] | None:
         return None  # the error is already shown; leave the file as it is
     if formatted == text:
         return []
-    lines = text.split("\n")
+    lines = re.split(r"\r\n|\r|\n", text)  # as the editor counts lines (H29)
     end = {"line": len(lines) - 1, "character": _utf16(lines[-1])}
     return [{"range": {"start": {"line": 0, "character": 0}, "end": end}, "newText": formatted}]
 

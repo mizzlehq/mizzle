@@ -39,6 +39,9 @@ is left out of the SQL, and `//` is not a comment. A `--` inside a string (`'...
 `E'...'`, `$$...$$`) or a `/* */` comment is not a comment; `/* */` comments stay in the
 SQL.
 
+In `"text"` (a comment, a name, a text default) a backslash starts an escape: `\"`, `\\`,
+`\n` (a new line), `\t` (a tab) and `\r`. Any other escape is an error.
+
 ## Columns
 
 One column per line: a name, a type, then attributes.
@@ -103,8 +106,8 @@ Lines that start with `@@` apply to the whole table.
 | `@@policy` | `@@policy(own_rows) @for(select) @to(app_user) @using(owner = current_user)` |
 
 `@@id`, `@@unique`, `@@foreign_key`, `@@check` and `@@index` take `@name("...")`; a policy
-takes its name in the parentheses, and `@@rls` has none. `@@id`, `@@unique` and
-`@@foreign_key` also take `@deferrable` and `@initially_deferred`.
+takes its name in the parentheses, and `@@rls` has none and is given once. `@@id`,
+`@@unique` and `@@foreign_key` also take `@deferrable` and `@initially_deferred`.
 
 Index options: `@unique`, `@using(gin)`, `@ops(text_pattern_ops)` (one per key:
 `@ops(default, text_pattern_ops)`), `@with(fillfactor: 90)`, `@where(active)` and
@@ -137,9 +140,9 @@ enum shop.status { open, "on hold", closed }
 role app_user @login
 ```
 
-View options: `@materialized`, `@security_invoker`, `@security_barrier` and
-`@check_option(local | cascaded)`. Role options: `@login`, `@create_db`, `@create_role`
-and `@no_inherit`.
+Only a materialized view takes `@@index`. View options: `@materialized`,
+`@security_invoker`, `@security_barrier` and `@check_option(local | cascaded)`. Role
+options: `@login`, `@create_db`, `@create_role` and `@no_inherit`.
 
 Views need a query in `as (...)`. Declare foreign keys on the underlying tables.
 Enum labels must be unique. An empty enum such as `enum status {}` can receive
@@ -162,9 +165,9 @@ SQL in a `.mizzle` file goes into your migrations as it is.
 ## Formatting and editors
 
 `mizzle format app.mizzle` gives every file the same layout: two-space indents, the
-columns of a table lined up, at most one blank line in a row. Text inside `( )` stays as
-you wrote it. `mizzle format --check` changes nothing and exits with 1 if a file would
-change, for CI.
+columns of a table lined up, at most one blank line in a row, `\n` line endings. Text
+inside `( )` stays as you wrote it. `mizzle format --check` changes nothing and exits
+with 1 if a file would change, for CI.
 
 Editor extensions add colors, errors as you type, formatting, completion (types,
 `@` attributes, `@@` rules, tables and columns) and go to definition (Ctrl+click a

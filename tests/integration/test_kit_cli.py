@@ -1916,8 +1916,8 @@ async def test_pull_update_records_nothing_when_the_mizzle_file_cannot_be_writte
     assert await cli("pull", "--update", "--out", "app.mizzle") == 0
     assert len(list(follower.glob("migrations/0*"))) == 1
     conn = await asyncpg.connect(kit_url)
-    try:  # a comment the .mizzle language cannot write: it has a line break
-        await conn.execute("COMMENT ON TABLE users IS e'two\\nlines'")
+    try:  # a comment the .mizzle language cannot write: it has a control character
+        await conn.execute("COMMENT ON TABLE users IS e'a\\x07bell'")
     finally:
         await conn.close()
     assert await cli("pull", "--update", "--out", "app.mizzle") == 1
