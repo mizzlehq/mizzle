@@ -45,6 +45,7 @@ import {
 import {
   api,
   editText,
+  enteredText,
   type Filter,
   type FilterOp,
   formatValue,
@@ -69,7 +70,7 @@ const OPS: { value: FilterOp; label: string; needsValue: boolean }[] = [
 
 // S11: the edit carries the row's primary key, not just its index, so a save can
 // never land on whatever row now sits at that index after a reload.
-type Editing = { row: number; key: Row; column: string; text: string }
+type Editing = { row: number; key: Row; column: string; text: string; wasNull: boolean }
 
 function parseJson(text: string, fallback: () => unknown): unknown {
   try {
@@ -417,6 +418,7 @@ export function DataGrid({ table, readOnly }: { table: TableInfo; readOnly: bool
                           key: keyOf(table, row),
                           column: c.name,
                           text: editText(value),
+                          wasNull: value === null || value === undefined,
                         })
                       }
                     >
@@ -427,9 +429,11 @@ export function DataGrid({ table, readOnly }: { table: TableInfo; readOnly: bool
                             value={editing.text}
                             onChange={(e) => setEditing({ ...editing, text: e.target.value })}
                             onKeyDown={(e) => {
-                              if (e.key === "Enter") void saveEdit(editing.text)
+                              if (e.key === "Enter")
+                                void saveEdit(enteredText(editing.wasNull, editing.text))
                               if (e.key === "Escape") setEditing(null)
                             }}
+                            placeholder={editing.wasNull ? "NULL" : undefined}
                             aria-label={`Edit ${c.name}`}
                             className="h-7 min-w-40 font-mono text-xs"
                           />

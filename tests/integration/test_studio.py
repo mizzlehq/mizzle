@@ -168,7 +168,7 @@ def test_requires_token_and_host(client: TestClient) -> None:
     assert client.get("/api/meta", headers={"Authorization": "Bearer nope"}).status_code == 401
     assert client.get("/api/meta", headers={**AUTH, "Host": "evil.example"}).status_code == 403
     response = client.get("/api/meta", headers=AUTH)
-    assert response.json() == {"read_only": False, "dialect": "postgresql"}
+    assert response.json() == {"read_only": False, "dialect": "postgresql", "schemas": ["public"]}
     assert response.headers["x-frame-options"] == "DENY"
     assert "access-control-allow-origin" not in response.headers
 
@@ -2397,3 +2397,106 @@ def test_ddl_add_column_adds_the_primary_key(client: TestClient) -> None:
         assert "already has a primary key" in refused.json()["error"]
     finally:
         _sql(client, "drop table st_nopk")
+
+
+def _ddl(client: TestClient, path: str, **op: object) -> Any:
+    response = client.post(path, json={"schema": "public", **op}, headers=AUTH)
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+def test_ddl_editor_reads_the_table_as_it_is_now(client: TestClient, pg_url: str) -> None:
+    # H18: steps were built from the cached snapshot, so a column changed outside Studio
+    # was "integer to bigint" (no data loss) and the change rounded 1.5 to 2.
+    _sql(client, "drop table if exists st_stale; create table st_stale (id int primary key, v int)")
+    try:
+        client.get("/api/tables", headers=AUTH)
+        with make_client(pg_url) as outside:
+            _sql(outside, "alter table st_stale alter v type numeric(10,2), alter v set not null")
+            op = {"operation": "alter_column", "table": "st_stale", "name": "v", "type": "bigint"}
+            [row] = _ddl(client, DDL_PREVIEW, **op)["statements"]
+            assert "from numeric(10,2) to bigint" in row["description"] and row["data_loss"]
+            # Made nullable outside Studio: NOT NULL is a change, not "nothing to change".
+            _sql(outside, "alter table st_stale alter v drop not null")
+            op = {"operation": "alter_column", "table": "st_stale", "name": "v", "not_null": True}
+            _ddl(client, DDL_APPLY, **op)
+        assert _query(
+            client,
+            "select attnotnull from pg_attribute"
+            " where attrelid = 'st_stale'::regclass and attname = 'v'",
+        ) == [[True]]
+    finally:
+        _sql(client, "drop table if exists st_stale")
+
+
+def test_ddl_type_change_keeps_the_collation(client: TestClient) -> None:
+    # H19: varchar(10) COLLATE "C" -> varchar(50) reset the collation to the default.
+    _sql(client, 'drop table if exists st_coll; create table st_coll (n varchar(10) collate "C")')
+    try:
+        _ddl(
+            client,
+            DDL_APPLY,
+            operation="alter_column",
+            table="st_coll",
+            name="n",
+            type="varchar(50)",
+        )
+        assert _query(
+            client,
+            "select attcollation::regcollation::text from pg_attribute "
+            "where attrelid = 'st_coll'::regclass and attname = 'n'",
+        ) == [['"C"']]
+        # A type with no collation can still be chosen.
+        _ddl(client, DDL_APPLY, operation="alter_column", table="st_coll", name="n", type="integer")
+    finally:
+        _sql(client, "drop table if exists st_coll")
+
+
+def test_ddl_type_change_moves_the_default_out_of_the_way(client: TestClient) -> None:
+    # H21: the type changed under the old default: "default for column "v" cannot be cast
+    # automatically to type integer".
+    _sql(client, "drop table if exists st_def; create table st_def (v text default 'a')")
+    try:
+        _sql(client, "insert into st_def values ('5')")
+        op = {"operation": "alter_column", "table": "st_def", "name": "v"}
+        _ddl(client, DDL_APPLY, **op, type="integer", default="0")
+        assert _query(
+            client,
+            "select pg_get_expr(adbin, adrelid) from pg_attrdef where adrelid = 'st_def'::regclass",
+        ) == [["0"]]
+        # The kept default is set again after a type change it survives.
+        _ddl(client, DDL_APPLY, **op, type="bigint")
+        assert _query(
+            client,
+            "select pg_get_expr(adbin, adrelid) from pg_attrdef where adrelid = 'st_def'::regclass",
+        ) == [["0"]]
+    finally:
+        _sql(client, "drop table if exists st_def")
+
+
+def test_ddl_type_change_of_generated_and_enum_columns(client: TestClient) -> None:
+    # H22: a generated column got a USING cast, and enum to enum had no cast.
+    _sql(
+        client,
+        "drop table if exists st_gen, st_enum; drop type if exists st_e1, st_e2;"
+        " create table st_gen (x int, g bigint generated always as (x * 2) stored);"
+        " create type st_e1 as enum ('a', 'b'); create type st_e2 as enum ('a', 'b');"
+        " create table st_enum (e st_e1, es st_e1[]); insert into st_enum values ('a', '{b}')",
+    )
+    try:
+        _ddl(client, DDL_APPLY, operation="alter_column", table="st_gen", name="g", type="numeric")
+        _ddl(client, DDL_APPLY, operation="alter_column", table="st_enum", name="e", type="st_e2")
+        _ddl(
+            client, DDL_APPLY, operation="alter_column", table="st_enum", name="es", type="st_e2[]"
+        )
+        assert _query(client, "select e::text, es::text from st_enum") == [["a", "{b}"]]
+    finally:
+        _sql(client, "drop table if exists st_gen, st_enum; drop type if exists st_e1, st_e2")
+
+
+def test_meta_names_the_schemas_a_table_may_be_created_in(
+    pg_url: str, driver: PostgresDriver
+) -> None:
+    # H23: "New table" always sent schema "public", refused by a Studio showing only "app".
+    with make_client(pg_url, schemas=("app", "public")) as c:
+        assert c.get("/api/meta", headers=AUTH).json()["schemas"] == ["app", "public"]

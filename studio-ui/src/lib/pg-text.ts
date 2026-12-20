@@ -130,3 +130,8 @@ export function newRow(columns: Column[], typed: Map<string, string>): Record<st
     })
   )
 }
+
+/** What Enter saves: an untouched NULL cell opens as "" and stays NULL, not '' (H20). */
+export function enteredText(wasNull: boolean, text: string): string | null {
+  return wasNull && text === "" ? null : text
+}

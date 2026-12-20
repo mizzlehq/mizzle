@@ -11,7 +11,7 @@ any SQL is generated. ``--read-only`` refuses to apply the result.
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from typing import Literal, cast
 
 from mizzle.core.errors import SchemaError
@@ -76,6 +76,11 @@ _TERM = (
     rf"(?:::{_TYPE_SHAPE})?"
 )
 _DEFAULT = re.compile(rf"{_TERM}(?:\s+[-+]\s+{_TERM})*\Z", re.IGNORECASE)
+
+# The built-in types a COLLATE applies to (and arrays of them).
+_COLLATABLE = re.compile(
+    r"(?:pg_catalog\.)?(?:text|citext|name|varchar|bpchar|char|character)\b", re.IGNORECASE
+)
 
 
 def _str(data: Mapping[str, object], field: str) -> str:
@@ -168,12 +173,16 @@ def _columns(
 
 
 def build_steps(
-    dialect: Dialect, data: Mapping[str, object], current: TableSnap | None = None
+    dialect: Dialect,
+    data: Mapping[str, object],
+    current: TableSnap | None = None,
+    enums: Collection[str] = (),
 ) -> list[Step]:
     """Turn one operation into the migration steps that carry it out.
 
     ``current`` is the table's snapshot from the live database; operations that change an
-    existing table need it (and raise if it is missing).
+    existing table need it (and raise if it is missing). ``enums`` are the enum types, as a
+    column's type spells them.
     """
     operation = _str(data, "operation")
     if operation not in _OPERATIONS:
@@ -208,7 +217,7 @@ def build_steps(
             table = _ident(data, "table")
             if current is None:
                 raise SchemaError(f"table {schema}.{table} does not exist")
-            return _change_column(operation, data, schema, table, current, dialect)
+            return _change_column(operation, data, schema, table, current, dialect, enums)
 
 
 def _change_column(
@@ -218,6 +227,7 @@ def _change_column(
     table: str,
     current: TableSnap,
     dialect: Dialect,
+    enums: Collection[str],
 ) -> list[Step]:
     name = _ident(data, "name")
     before = current["columns"].get(name)
@@ -244,18 +254,35 @@ def _change_column(
             if before is None:
                 raise SchemaError(f"column {table}.{name} does not exist")
             steps: list[Step] = []
+            old_default = before["default"]
             if "type" in data:
                 new_type = _type(data)
                 if new_type != before["type"]:
-                    steps.append(AlterColumnType(schema, table, name, before["type"], new_type))
+                    if old_default is not None:  # it may not cast: set again after (H21)
+                        steps.append(AlterColumnDefault(schema, table, name, None))
+                        old_default = None
+                    collation = before.get("collation")
+                    steps.append(
+                        AlterColumnType(
+                            schema,
+                            table,
+                            name,
+                            before["type"],
+                            new_type,
+                            # (H22) no USING for a generated column; an enum casts via text.
+                            generated="generated" in before,
+                            # (H19) keep a COLLATE, unless the new type cannot have one.
+                            collation=collation if _COLLATABLE.match(new_type) else None,
+                            via_text=before["type"].removesuffix("[]") in enums,
+                        )
+                    )
             if "not_null" in data:
                 not_null = _bool(data, "not_null")
                 if not_null != before["not_null"]:
                     steps.append(AlterColumnNullability(schema, table, name, not_null))
-            if "default" in data:
-                default = _default(data.get("default"))
-                if default != before["default"]:
-                    steps.append(AlterColumnDefault(schema, table, name, default))
+            default = _default(data.get("default")) if "default" in data else before["default"]
+            if default != old_default:
+                steps.append(AlterColumnDefault(schema, table, name, default))
             if not steps:
                 raise SchemaError("nothing to change")
             return steps

@@ -34,7 +34,7 @@ export type TableInfo = {
   read_only?: string[]
 }
 
-export type Meta = { read_only: boolean; dialect: string }
+export type Meta = { read_only: boolean; dialect: string; schemas: string[] }
 export type Row = Record<string, unknown>
 export type FilterOp =
   "eq" | "ne" | "lt" | "lte" | "gt" | "gte" | "like" | "ilike" | "is_null" | "is_not_null"
@@ -234,4 +234,4 @@ export function editText(value: unknown): string {
   return String(value)
 }
 
-export { jsonArrayToPg, newRow, toDbText } from "./pg-text"
+export { enteredText, jsonArrayToPg, newRow, toDbText } from "./pg-text"
