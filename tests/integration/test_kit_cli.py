@@ -2247,34 +2247,22 @@ async def test_a_search_path_a_migration_sets_does_not_reach_the_next(
     assert await fetchval(kit_url, "SELECT count(*) FROM users") == 0
 
 
-async def test_a_failed_record_rolls_back_the_last_batch(
-    project: Path, kit_url: str, pg_url: str
-) -> None:
+async def test_a_failed_record_rolls_back_the_last_batch(project: Path, kit_url: str) -> None:
     # H33: after a no-transaction chunk, the last batch committed before the history INSERT
     # ran alone; when that failed the batch's data stayed and the next run applied it again.
-    role = f"kit_nohist_{uuid.uuid4().hex[:8]}"
-    await execute(kit_url, f"CREATE ROLE {role}")
-    try:
-        assert await cli("generate") == 0
-        assert await cli("migrate") == 0
-        await execute(
-            kit_url,
-            f"GRANT INSERT ON users TO {role}; GRANT USAGE ON SEQUENCE users_id_seq TO {role}",
-        )
-        assert await cli("generate", "--custom", "--name", "backfill") == 0
-        custom = next(project.glob("migrations/0002_backfill/migration.sql"))
-        custom.write_text(
-            custom.read_text() + "-- mizzle:no-transaction\n"
-            "CREATE INDEX CONCURRENTLY IF NOT EXISTS users_name_idx ON users (name);\n"
-            "-- mizzle:breakpoint\n"
-            f"SET ROLE {role};\n"
-            "INSERT INTO users (email) VALUES ('x@y.z');\n"
-        )
-        assert await cli("migrate") == 1  # the role cannot write the history
-        assert await fetchval(kit_url, "SELECT count(*) FROM users") == 0
-    finally:
-        await execute(kit_url, f"DROP OWNED BY {role}")
-        await execute(pg_url, f"DROP ROLE {role}")
+    assert await cli("generate") == 0
+    assert await cli("migrate") == 0
+    await execute(kit_url, "ALTER TABLE __mizzle_migrations ADD CHECK (name NOT LIKE '%backfill')")
+    assert await cli("generate", "--custom", "--name", "backfill") == 0
+    custom = next(project.glob("migrations/0002_backfill/migration.sql"))
+    custom.write_text(
+        custom.read_text() + "-- mizzle:no-transaction\n"
+        "CREATE INDEX CONCURRENTLY IF NOT EXISTS users_name_idx ON users (name);\n"
+        "-- mizzle:breakpoint\n"
+        "INSERT INTO users (email) VALUES ('x@y.z');\n"
+    )
+    assert await cli("migrate") == 1  # the history cannot be written
+    assert await fetchval(kit_url, "SELECT count(*) FROM users") == 0
 
 
 async def test_pull_update_reads_the_schemas_the_project_manages(

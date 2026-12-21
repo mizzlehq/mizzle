@@ -129,7 +129,11 @@ SELECT a.attrelid AS table_oid, a.attname AS name,
        pg_catalog.col_description(a.attrelid, a.attnum) AS comment,
        s.seqstart AS identity_start, s.seqincrement AS identity_increment,
        s.seqmin AS identity_min, s.seqmax AS identity_max, s.seqcache AS identity_cache,
-       s.seqcycle AS identity_cycle
+       s.seqcycle AS identity_cycle,
+       -- NOT NULL ... NOT VALID (PostgreSQL 18; before it there is no contype 'n').
+       EXISTS (SELECT 1 FROM pg_catalog.pg_constraint nn WHERE nn.conrelid {EQ} a.attrelid
+               AND nn.contype {EQ} 'n' AND NOT nn.convalidated
+               AND a.attnum {EQ} ANY (nn.conkey)) AS not_null_not_valid
 FROM pg_catalog.pg_attribute a
 LEFT JOIN pg_catalog.pg_attrdef d ON d.adrelid {EQ} a.attrelid AND d.adnum {EQ} a.attnum
 JOIN pg_catalog.pg_type t ON t.oid {EQ} a.atttypid
@@ -137,11 +141,15 @@ JOIN pg_catalog.pg_type t ON t.oid {EQ} a.atttypid
 LEFT JOIN pg_catalog.pg_collation c ON c.oid {EQ} a.attcollation
   AND a.attcollation {NE} t.typcollation
 LEFT JOIN pg_catalog.pg_namespace cn ON cn.oid {EQ} c.collnamespace
--- An identity column's sequence depends on it internally (deptype 'i').
-LEFT JOIN pg_catalog.pg_depend dep ON a.attidentity {NE} '' AND dep.refclassid {EQ} {PG_CLASS}
-  AND dep.refobjid {EQ} a.attrelid AND dep.refobjsubid {EQ} a.attnum AND dep.deptype {EQ} 'i'
-  AND dep.classid {EQ} {PG_CLASS}
-LEFT JOIN pg_catalog.pg_sequence s ON s.seqrelid {EQ} dep.objid
+-- An identity column's sequence depends on it internally (deptype 'i'), a serial one's
+-- automatically ('a').
+LEFT JOIN pg_catalog.pg_sequence s ON s.seqrelid {EQ} (
+  SELECT dep.objid FROM pg_catalog.pg_depend dep
+  JOIN pg_catalog.pg_sequence ds ON ds.seqrelid {EQ} dep.objid
+  WHERE dep.refclassid {EQ} {PG_CLASS} AND dep.refobjid {EQ} a.attrelid
+    AND dep.refobjsubid {EQ} a.attnum AND dep.classid {EQ} {PG_CLASS}
+    AND dep.deptype {_chars("a", "i")}
+  ORDER BY dep.deptype DESC, dep.objid LIMIT 1)
 WHERE a.attrelid {EQ} ANY($1::pg_catalog.oid[]) AND a.attnum {_GT} 0 AND NOT a.attisdropped
 ORDER BY a.attrelid, a.attnum
 """
@@ -162,7 +170,9 @@ SELECT con.conrelid AS table_oid, con.conname AS name, con.contype::pg_catalog.t
        con.confupdtype::pg_catalog.text AS on_update,
        pg_catalog.pg_get_constraintdef(con.oid) AS definition,
        con.condeferrable AS deferrable, con.condeferred AS initially_deferred,
-       con.convalidated AS validated, con.conenforced AS enforced,
+       con.convalidated AS validated, con.conenforced AS enforced, con.conperiod AS period,
+       EXISTS (SELECT 1 FROM pg_catalog.pg_index i WHERE i.indexrelid {EQ} con.conindid
+               AND i.indnatts {_GT} i.indnkeyatts) AS has_include,
        EXISTS (SELECT 1 FROM pg_catalog.pg_index i WHERE i.indexrelid {EQ} con.conindid
                AND i.indnullsnotdistinct) AS nulls_not_distinct
 FROM pg_catalog.pg_constraint con
@@ -203,7 +213,9 @@ SELECT i.indrelid AS table_oid, ic.relname AS name, i.indisunique AS unique,
        pg_catalog.pg_get_expr(i.indpred, i.indrelid) AS predicate,
        i.indexprs IS NOT NULL AS has_expressions,
        -- Each key on its own, straight from the catalog (no parsing of definition text).
-       ARRAY(SELECT pg_catalog.pg_get_indexdef(i.indexrelid, k, true)
+       -- One with an array has every bracket, as spread_array_casts() reads them.
+       ARRAY(SELECT pg_catalog.pg_get_indexdef(i.indexrelid, k, pg_catalog.strpos(
+               pg_catalog.pg_get_indexdef(i.indexrelid, k, true), 'ARRAY[') {EQ} 0)
              FROM pg_catalog.generate_series(1, i.indnkeyatts) AS k
              ORDER BY k) AS keys,
        am.amname AS method,
@@ -219,7 +231,17 @@ SELECT i.indrelid AS table_oid, ic.relname AS name, i.indisunique AS unique,
               AND a.attnum OPERATOR(pg_catalog.<=) i.indnkeyatts
              ORDER BY a.attnum) AS opclass_options,
        coalesce(ic.reloptions, '{{}}') AS options,
-       i.indnullsnotdistinct AS nulls_not_distinct
+       i.indnullsnotdistinct AS nulls_not_distinct,
+       -- Left by a failed CREATE INDEX CONCURRENTLY, or being built by one right now: that
+       -- holds this lock on the table (VACUUM does too). An index on a partitioned table is
+       -- invalid while a partition lacks it: partitions are not managed.
+       i.indisvalid OR ic.relkind {EQ} 'I' AS valid,
+       NOT i.indisvalid AND EXISTS (SELECT 1 FROM pg_catalog.pg_locks l
+         WHERE l.locktype {EQ} 'relation' AND l.relation {EQ} i.indrelid AND l.granted
+           AND l.mode {EQ} 'ShareUpdateExclusiveLock'
+           AND l.pid {NE} pg_catalog.pg_backend_pid()
+           AND l.database {EQ} (SELECT db.oid FROM pg_catalog.pg_database db
+                                WHERE db.datname {EQ} pg_catalog.current_database())) AS building
 FROM pg_catalog.pg_index i
 JOIN pg_catalog.pg_class ic ON ic.oid {EQ} i.indexrelid
 JOIN pg_catalog.pg_am am ON am.oid {EQ} ic.relam
@@ -244,7 +266,8 @@ ORDER BY n.nspname, t.typname
 
 _VIEWS = f"""
 SELECT c.oid, n.nspname AS schema, c.relname AS name, c.relkind {EQ} 'm' AS materialized,
-       pg_catalog.pg_get_viewdef(c.oid) AS definition, coalesce(c.reloptions, '{{}}') AS options
+       pg_catalog.pg_get_viewdef(c.oid) AS definition, coalesce(c.reloptions, '{{}}') AS options,
+       pg_catalog.obj_description(c.oid, 'pg_class') AS comment
 FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid {EQ} c.relnamespace
 WHERE c.relkind {_chars("v", "m")} AND n.nspname {EQ} ANY($1::pg_catalog.text[])
   AND {_NOT_EXTENSION.format(catalog="pg_class", oid="c.oid")}
@@ -299,9 +322,13 @@ SELECT pg_catalog.concat('sequence ', c.oid{_REL})
 FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid {EQ} c.relnamespace
 WHERE c.relkind {EQ} 'S' AND {_IN_SCHEMAS}
   AND {_NOT_EXTENSION.format(catalog="pg_class", oid="c.oid")}
-  AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_depend d WHERE d.classid {EQ} {PG_CLASS}
+  -- A nullable serial is read as an integer: its sequence is not made with it.
+  AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_depend d
+                  JOIN pg_catalog.pg_attribute a ON a.attrelid {EQ} d.refobjid
+                       AND a.attnum {EQ} d.refobjsubid
+                  WHERE d.classid {EQ} {PG_CLASS} AND d.refclassid {EQ} {PG_CLASS}
                   AND d.objid {EQ} c.oid AND d.refobjsubid {_GT} 0
-                  AND d.deptype {_chars("a", "i")})
+                  AND (d.deptype {EQ} 'i' OR (d.deptype {EQ} 'a' AND a.attnotnull)))
 UNION ALL
 SELECT pg_catalog.concat(CASE WHEN c.relispartition THEN 'partition '
                               ELSE 'table inheritance ' END,
@@ -382,20 +409,26 @@ def _collation(row: _Row) -> str | None:
     return _opt_str(row["collation"])
 
 
-def _column(row: _Row) -> ColumnSnap:
+def _column(row: _Row, relation: str) -> ColumnSnap:
     name, sql_type, not_null = str(row["name"]), str(row["type"]), bool(row["not_null"])
+    if row["not_null_not_valid"]:
+        _not_modelled(f"column {relation}.{name}", "NOT NULL ... NOT VALID")
     default = _opt_str(row["default"])
     serial = next((s for s, base in SERIAL_TYPES.items() if base == sql_type), None)
     # Only a sequence the column owns (what serial creates; its name survives a rename): a
     # shared or hand-made sequence pulled as serial() changed the column on the next
-    # generate (C26).
+    # generate (C26). Nor a nullable one: serial() is NOT NULL.
     if (
         serial is not None
+        and not_null
         and row["owned_sequence"] is not None
         and default is not None
         and _NEXTVAL.fullmatch(default)
     ):
         column = ColumnSnap(name=name, type=serial, not_null=not_null, default=None)
+        options = [row[f"identity_{o}"] for o in ("start", "increment", "min", "max", "cache")]
+        if row["identity_cycle"] or options != [1, 1, *sequence_defaults(sql_type, 1), 1]:
+            _not_modelled(f"column {relation}.{name}", "a sequence with options of its own")
         if (comment := _opt_str(row["comment"])) is not None:
             column["comment"] = comment
         return column
@@ -453,7 +486,7 @@ def _view_options(view: ViewSnap, options: list[str]) -> None:
             view["check_option"] = "local" if value == "local" else "cascaded"
 
 
-def _index(row: _Row) -> IndexSnap:
+def _index(row: _Row, relation: str) -> IndexSnap:
     method = str(row["method"])
     index = IndexSnap(
         name=str(row["name"]),
@@ -489,6 +522,21 @@ def _index(row: _Row) -> IndexSnap:
         index["nulls_not_distinct"] = True
     if options := _strs(row["options"]):
         index["options"] = dict(o.split("=", 1) for o in options)
+    if not row["valid"]:
+        building = bool(row["building"])
+        log.warning(
+            "mizzle: index %s on %s is INVALID: %s",
+            index["name"],
+            relation,
+            "another session is building it now, or is busy on the table (VACUUM)"
+            if building
+            else "CREATE INDEX CONCURRENTLY failed, so queries do not use it and a unique one "
+            "does not guarantee uniqueness; drop it and create it again",
+        )
+        # For diff only, not part of a schema: no snapshot is written with it.
+        cast(dict[str, object], cast(object, index))["invalid"] = (
+            "building" if building else "failed"
+        )
     return index
 
 
@@ -540,6 +588,7 @@ def _constraints_query(version: int) -> str:
     query = _CONSTRAINTS
     if version < 180000:
         query = query.replace("con.conenforced AS enforced", "true AS enforced")
+        query = query.replace("con.conperiod AS period", "false AS period")
     if version < 150000:
         query = query.replace("AND i.indnullsnotdistinct", "AND false")
         query = query.replace("con.confdelsetcols IS NOT NULL", "false")
@@ -571,9 +620,11 @@ async def introspect(
             await conn.execute("SET LOCAL TimeZone = 'UTC'", [])
             # Printed '...' strings keep their backslashes as written (K8-3).
             await conn.execute("SET LOCAL standard_conforming_strings = on", [])
+            await conn.execute("SET LOCAL quote_all_identifiers = off", [])  # nor all names
             snapshot = await _introspect(conn, schemas, roles, references)
             rows = await conn.fetch_dicts(_SERVER_KEYWORDS, [])
             _requote_types(snapshot, frozenset(str(r["word"]) for r in rows))
+            _spread_array_casts(snapshot)
             raise _Undo(snapshot)
     except _Undo as undo:
         return cast(Snapshot, undo.args[0])
@@ -589,6 +640,33 @@ def _requote_types(snapshot: Snapshot, server_keywords: frozenset[str]) -> None:
         column["type"] = requote_type(column["type"], server_keywords)
         if (default := column["default"]) is not None:  # K4-29
             column["default"] = requote_casts(default, server_keywords)
+
+
+def _spread_array_casts(snapshot: Snapshot) -> None:
+    """Every expression with ``spread_array_casts``: the same text for ``varchar IN (...)``
+    as declared, as pulled, and after a dump and restore."""
+    from mizzle.kit.sqltext import spread_array_casts as spread  # mizzle.kit imports the dialects
+
+    def opt(text: str | None) -> str | None:
+        return None if text is None else spread(text)
+
+    views = snapshot.get("views", {}).values()
+    for table in snapshot["tables"].values():
+        for column in table["columns"].values():
+            column["default"] = opt(column["default"])
+            if (generated := column.get("generated")) is not None:
+                generated["expression"] = spread(generated["expression"])
+        for check in table["checks"].values():
+            check["expression"] = spread(check["expression"])
+        for policy in table.get("policies", {}).values():
+            policy["using"], policy["with_check"] = opt(policy["using"]), opt(policy["with_check"])
+    for view in views:
+        view["definition"] = spread(view["definition"])
+    for relation in [*snapshot["tables"].values(), *views]:
+        for index in relation.get("indexes", {}).values():
+            index["where"] = opt(index["where"])
+            if "expression" in index:
+                index["expression"] = spread(index["expression"])
 
 
 async def _introspect(
@@ -631,13 +709,20 @@ async def _introspect(
 
     oids = list(by_oid)
     for row in await conn.fetch_dicts(_COLUMNS, [oids]):
-        column = _column(row)
-        by_oid[_int(row["table_oid"])]["columns"][column["name"]] = column
+        table = by_oid[_int(row["table_oid"])]
+        column = _column(row, table["name"])
+        table["columns"][column["name"]] = column
 
     targets = schema_list if references is None else list(references)
     for row in await conn.fetch_dicts(_constraints_query(version), [oids, targets]):
         table = by_oid[_int(row["table_oid"])]
         name, columns = str(row["name"]), _strs(row["columns"])
+        if row["kind"] in ("p", "u"):
+            what = f"{'primary key' if row['kind'] == 'p' else 'unique constraint'} {name}"
+            if row["has_include"]:
+                _not_modelled(what, "INCLUDE")
+            if row["period"]:
+                _not_modelled(what, "WITHOUT OVERLAPS")
         match row["kind"]:
             case "p":
                 pk = PrimaryKeySnap(name=name, columns=columns)
@@ -684,6 +769,8 @@ async def _introspect(
                     _not_modelled(f"foreign key {name}", "NOT ENFORCED")
                 elif not row["validated"]:  # NOT ENFORCED reads unvalidated
                     fk["not_valid"] = True
+                if row["period"]:
+                    _not_modelled(f"foreign key {name}", "PERIOD")
                 if " MATCH FULL" in str(row["definition"]):
                     _not_modelled(f"foreign key {name}", "MATCH FULL")
                 if row["delete_set_columns"]:  # it would set every FK column (M1)
@@ -694,8 +781,9 @@ async def _introspect(
                 pass
 
     for row in await conn.fetch_dicts(_indexes_query(version), [oids]):
-        index = _index(row)
-        by_oid[_int(row["table_oid"])]["indexes"][index["name"]] = index
+        table = by_oid[_int(row["table_oid"])]
+        index = _index(row, table["name"])
+        table["indexes"][index["name"]] = index
 
     for row in await conn.fetch_dicts(_POLICIES, [oids]):
         table = by_oid[_int(row["table_oid"])]
@@ -740,16 +828,24 @@ async def _introspect_objects(
             columns={},
         )
         _view_options(view, _strs(row["options"]))
+        if view["materialized"] and (options := _strs(row["options"])):
+            _not_modelled(f"materialized view {name}", f"WITH ({', '.join(options)})")
+        if row["comment"] is not None:
+            _not_modelled(f"view {name}", "a comment")
         views[_int(row["oid"])] = view
         snapshot.setdefault("views", {})[key(schema, name)] = view
         _add_schema(snapshot, schema)
     if views:
         for row in await conn.fetch_dicts(_COLUMNS, [list(views)]):
-            column = _column(row)
-            views[_int(row["table_oid"])]["columns"][column["name"]] = column
+            view = views[_int(row["table_oid"])]
+            column = _column(row, view["name"])
+            if "comment" in column:
+                _not_modelled(f"column {view['name']}.{column['name']}", "a comment on a view")
+            view["columns"][column["name"]] = column
         for row in await conn.fetch_dicts(_indexes_query(version), [list(views)]):
-            index = _index(row)
-            views[_int(row["table_oid"])].setdefault("indexes", {})[index["name"]] = index
+            view = views[_int(row["table_oid"])]
+            index = _index(row, view["name"])
+            view.setdefault("indexes", {})[index["name"]] = index
 
     # Only the named roles: the others belong to the server (and other databases), and a
     # pulled baseline must never contain them, or the next generate would drop them.
@@ -784,42 +880,46 @@ async def _normalize_indexes(
     snapshot: Snapshot, read_back: _ReadBack, version: int, missing: _Types
 ) -> None:
     """Operator classes (naming the default one is the same as naming none) and expression
-    keys as the database prints them, from the index made on a temporary table."""
-    rel = f"pg_catalog.to_regclass('pg_temp.{quote(_NORM)}')"
-    query = _indexes_query(version).replace(
-        "ANY($1::pg_catalog.oid[])", f"ANY(ARRAY[{rel}::pg_catalog.oid])"
-    )
+    keys as the database prints them, from the index made on a temporary table. Keys that
+    are plain columns (``a ASC``, ``(a)``) become the plain columns they are there."""
     # A materialized view's columns are those of its query (M2).
     relations = [
-        (table["indexes"], f"({_columns_sql(table, missing)})")
+        (table["name"], table["indexes"], f"({_columns_sql(table, missing)})")
         for table in snapshot["tables"].values()
     ]
     relations += [
-        (view["indexes"], f"AS {view['definition']} WITH NO DATA")
+        (view["name"], view["indexes"], f"AS {view['definition']} WITH NO DATA")
         for view in snapshot.get("views", {}).values()
         if "indexes" in view
     ]
-    for indexes, body in relations:
+    for relation, indexes, body in relations:
         for index in indexes.values():
             if "opclasses" not in index and "expression" not in index and index["where"] is None:
                 continue
             temp_index = copy.copy(index)
             temp_index["name"] = f"{_NORM}_index"  # not the table's name
-            row = await read_back(
-                [
-                    f"CREATE TEMP TABLE {quote(_NORM)} {body}",
-                    create_index("pg_temp", _NORM, temp_index),
-                ],
-                query,
-            )
+            row = None
+            for name in _names_for(relation, index.get("expression"), index["where"]):
+                rel = f"pg_catalog.to_regclass({literal(f'pg_temp.{quote(name)}')})"
+                row = row or await read_back(
+                    [
+                        f"CREATE TEMP TABLE {quote(name)} {body}",
+                        create_index("pg_temp", name, temp_index),
+                    ],
+                    _indexes_query(version).replace(
+                        "ANY($1::pg_catalog.oid[])", f"ANY(ARRAY[{rel}::pg_catalog.oid])"
+                    ),
+                )
             if row is None:
                 continue
-            printed = _index(row)
+            printed = _index(row, relation)
             index.pop("opclasses", None)
+            index.pop("expression", None)
             if "opclasses" in printed:
                 index["opclasses"] = printed["opclasses"]
             if "expression" in printed:
                 index["expression"] = printed["expression"]
+            index["columns"] = printed["columns"]
             index["where"] = printed["where"]  # as the database prints it (C24)
 
 
@@ -840,6 +940,13 @@ def _mentions(expression: str, column: str) -> bool:
         return True
     plain = re.escape(column)
     return re.search(rf"(?<![\w$\"]){plain}(?![\w$\"])", expression, re.IGNORECASE) is not None
+
+
+def _names_for(relation: str, *texts: str | None) -> list[str]:
+    """The names a temporary table needs for expressions on ``relation`` to work on it: also
+    the relation's own when one names it (``t.a > 0``; pg_temp is searched first)."""
+    own = any(text is not None and _mentions(text, relation) for text in texts)
+    return [_NORM, relation] if own else [_NORM]
 
 
 async def _normalize_types(snapshot: Snapshot, read_back: _ReadBack, *, temp: bool) -> _Types:
@@ -895,13 +1002,15 @@ async def _normalize_types(snapshot: Snapshot, read_back: _ReadBack, *, temp: bo
                 continue
             if temp or "(" not in written or written.startswith("float"):
                 column["type"] = str(row["t"])
+                if not temp and "bpchar" in written:  # printed as character, which is one wide
+                    column["type"] = column["type"].replace("character", "bpchar")
             column.pop("collation", None)
             if (own := _collation(row)) is not None:
                 column["collation"] = own
     return {k for k, row in printed.items() if row is None}
 
 
-async def _normalize_column_expressions(snapshot: Snapshot, read_back: _ReadBack, rel: str) -> None:
+async def _normalize_column_expressions(snapshot: Snapshot, read_back: _ReadBack) -> None:
     """Defaults and generated expressions as the database prints them, from a temporary
     table holding that column. Compared as written, ``1e-7`` never matched ``0.0000001``
     nor ``'1 day 5 seconds'::interval`` its printed form, so push repeated them forever and
@@ -926,13 +1035,16 @@ async def _normalize_column_expressions(snapshot: Snapshot, read_back: _ReadBack
                 for n, sql in plain.items()
                 if n == name or (generated is not None and _mentions(generated["expression"], n))
             )
-            row = await read_back(
-                [f"CREATE TEMP TABLE {quote(_NORM)} ({columns})"],
-                "SELECT pg_catalog.pg_get_expr(d.adbin, d.adrelid) AS e "
-                "FROM pg_catalog.pg_attribute a LEFT JOIN pg_catalog.pg_attrdef d "
-                f"ON a.attrelid {EQ} d.adrelid AND a.attnum {EQ} d.adnum "
-                f"WHERE a.attrelid {EQ} {rel} AND a.attname {EQ} {literal(name)}",
-            )
+            row = None
+            for temp in _names_for(table["name"], generated and generated["expression"]):
+                rel = f"pg_catalog.to_regclass({literal(f'pg_temp.{quote(temp)}')})"
+                row = row or await read_back(
+                    [f"CREATE TEMP TABLE {quote(temp)} ({columns})"],
+                    "SELECT pg_catalog.pg_get_expr(d.adbin, d.adrelid) AS e "
+                    "FROM pg_catalog.pg_attribute a LEFT JOIN pg_catalog.pg_attrdef d "
+                    f"ON a.attrelid {EQ} d.adrelid AND a.attnum {EQ} d.adnum "
+                    f"WHERE a.attrelid {EQ} {rel} AND a.attname {EQ} {literal(name)}",
+                )
             if row is None:
                 continue  # cannot be created here (a type or sequence made later): as is
             if generated is not None:
@@ -989,6 +1101,7 @@ async def normalize_snapshot(
         async with conn.transaction():
             await conn.execute("SET LOCAL TimeZone = 'UTC'", [])  # as introspect reads
             await conn.execute("SET LOCAL standard_conforming_strings = on", [])
+            await conn.execute("SET LOCAL quote_all_identifiers = off", [])
             # A view takes ACCESS SHARE on its tables: never wait long behind a migration
             # holding it (what times out keeps its text, K8-1).
             await conn.execute("SET LOCAL lock_timeout = '2s'", [])
@@ -1002,6 +1115,7 @@ async def normalize_snapshot(
                             column["default"] = None
             rows = await conn.fetch_dicts(_SERVER_KEYWORDS, [])  # as introspect prints them
             _requote_types(out, frozenset(str(r["word"]) for r in rows))
+            _spread_array_casts(out)
             raise _Undo
     except _Undo:
         pass
@@ -1164,7 +1278,7 @@ async def _normalize(snapshot: Snapshot, read_back: _ReadBack, version: int) -> 
 
     missing = await _normalize_types(snapshot, read_back, temp=True)
     await _normalize_indexes(snapshot, read_back, version, missing)
-    await _normalize_column_expressions(snapshot, read_back, rel)
+    await _normalize_column_expressions(snapshot, read_back)
 
     for table in snapshot["tables"].values():
         columns = _columns_sql(table, missing)

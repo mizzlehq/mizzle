@@ -94,7 +94,6 @@ SERIAL_TYPES = {"serial": "integer", "bigserial": "bigint", "smallserial": "smal
 _TYPE_ALIASES = {
     "varchar": "character varying",
     "char": "character",
-    "bpchar": "character",
     "timestamptz": "timestamp with time zone",
     "timestamp": "timestamp without time zone",
     "timetz": "time with time zone",
@@ -232,6 +231,8 @@ def normalize_type(sql_type: str) -> str:
     if "." in base:
         return base + args + array
     base = _TYPE_ALIASES.get(base, base)
+    if base == "bpchar" and args:  # without a size it has no limit, and character is (1)
+        base = "character"
     if base == "numeric" and re.fullmatch(r"\(\d+\)", args):
         args = args[:-1] + ",0)"  # format_type prints the implicit zero scale.
     if args and base.startswith(("timestamp with", "time with")):  # also "...without"
@@ -401,7 +402,7 @@ def _base_type(sql_type: str) -> str:
     # including an enum named "integer" whose numeric labels must stay quoted (S32).
     if '"' in sql_type:
         return {'"bit"': "bit", '"bit"[]': "bit[]"}.get(sql_type, sql_type)
-    return re.sub(r"\(\d+(?:,\s*\d+)?\)", "", sql_type)
+    return re.sub(r"\(\d+(?:,\s*\d+)?\)", "", sql_type).replace("bpchar", "character")
 
 
 def _keeps_value(cast_type: str, column_type: str, literal: str) -> bool:

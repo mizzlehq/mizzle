@@ -41,6 +41,9 @@ class FakeConn:
         self.calls.append((sql, params))
         return 0
 
+    async def fetch(self, _sql: str, _params: object) -> list[object]:
+        return []  # no settings of the session's own, no invalid indexes
+
 
 def fake_conn() -> tuple[Connection, FakeConn]:
     fake = FakeConn()
@@ -56,8 +59,8 @@ async def test_apply_statements_transactional_runs_once() -> None:
     assert [sql for sql, _ in fake.calls] == [
         "CREATE TABLE a (id int)",
         "CREATE TABLE b (id int)",
+        "RESET SESSION AUTHORIZATION; RESET ROLE; RESET ALL",  # H40
         "insert history",
-        "RESET search_path",  # H40
     ]
 
 
@@ -76,8 +79,8 @@ async def test_apply_statements_batches_around_nontransactional() -> None:
         "CREATE TABLE b (id int)",
         "ALTER TYPE t ADD VALUE 'x'",
         "CREATE TABLE d (id int)",
+        "RESET SESSION AUTHORIZATION; RESET ROLE; RESET ALL",  # H40
         "insert history",
-        "RESET search_path",  # H40
     ]
     assert fake.transactions == 2  # two transactional batches; the odd one runs alone
 

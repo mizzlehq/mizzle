@@ -782,6 +782,10 @@ def cmd_pull(config: Config, args: Args) -> int:
             # expressions as the database prints them (K6-8).
             roles = list(previous.get("roles", {})) if update else []
             live = await dialect.introspect(conn, schemas, roles)
+            for relation in [*live["tables"].values(), *live.get("views", {}).values()]:
+                for index in relation.get("indexes", {}).values():
+                    # Written as a valid one (introspect warned): the mark is only for diff.
+                    cast(dict[str, object], cast(object, index)).pop("invalid", None)
             normalized = True
             if update:
                 previous, normalized = await _comparable(conn, dialect, previous)
@@ -1356,6 +1360,15 @@ def _parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _shortened(message: str) -> str:
+    """An error holds the statement that failed, and that can be megabytes of data."""
+    if len(message) <= 5000:
+        return message
+    return (
+        f"{message[:4000]}\n... ({len(message) - 4500} characters left out) ...\n{message[-500:]}"
+    )
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     # argparse sets these attributes dynamically; _parser defines them to match Args.
     args = cast(Args, cast(object, _parser().parse_args(argv)))
@@ -1371,7 +1384,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         config = load_config(args.config)
         return args.func(config, args)
     except (MizzleError, OSError) as exc:  # OSError: missing --config, unwritable --out (K10)
-        print(f"error: {exc}", file=sys.stderr)
+        print(f"error: {_shortened(str(exc))}", file=sys.stderr)
         return 1
     except KeyboardInterrupt:
         return 130

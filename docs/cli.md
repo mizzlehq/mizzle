@@ -77,6 +77,9 @@ Each migration runs in one transaction. Many app servers can run `migrate` at th
 an advisory lock lets one apply and the others wait. A server that waits longer than
 `--lock-timeout` stops with `MigrationLockTimeout`.
 
+A migration that names an `INVALID` index (left by a failed `CREATE INDEX CONCURRENTLY`) is
+not recorded as applied: see [Custom migrations](guide/migrations.md#custom-migrations).
+
 ## push
 
 ```bash

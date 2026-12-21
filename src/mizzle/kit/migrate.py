@@ -12,8 +12,10 @@ from mizzle.core.errors import ForeignKeyViolation, MigrationError, MigrationTam
 from mizzle.core.snapshot import Snapshot, empty_snapshot
 from mizzle.core.steps import Statement
 from mizzle.dialects.base import Connection, Dialect, Driver
+from mizzle.dialects.postgres.ddl import EQ
 from mizzle.kit.diff import diff
 from mizzle.kit.journal import BASELINE, Migration, MigrationsDir
+from mizzle.kit.sqltext import expression_tokens
 
 log = logging.getLogger("mizzle")
 
@@ -43,8 +45,8 @@ async def migration_lock(
     finally:
         try:
             await dialect.release_migration_lock(conn)
-        except Exception:
-            log.warning("could not release the migration lock", exc_info=True)
+        except Exception as exc:  # no traceback: the migration's own error comes after it
+            log.warning("mizzle: could not release the migration lock: %s", exc)
 
 
 async def apply_statements(
@@ -60,6 +62,9 @@ async def apply_statements(
     transactional statements are grouped and the others run alone. ``after`` commits with
     the last group, or in its own transaction when a no-transaction statement ends the list,
     so a failed record never leaves the last group committed (H33).
+
+    On PostgreSQL the session's settings and role end up as they were before the statements,
+    and an index one of them names must be valid, or ``after`` does not run.
     """
     from mizzle.dialects.sqlite.driver import SQLiteConnection
 
@@ -76,14 +81,21 @@ async def apply_statements(
             await apply_sqlite(conn, statements, after)
         return
     batch: list[Statement] = []
+    settings = await conn.fetch(_SESSION, [])
 
-    async def flush(record: tuple[str, list[object]] | None = None) -> None:
-        if batch or record is not None:
+    async def restore() -> None:
+        # A migration's session settings (SET ROLE, session_replication_role, pg_dump's
+        # set_config('search_path', '', false)) must not reach the next one. The advisory
+        # lock is none of them.
+        await conn.execute("RESET SESSION AUTHORIZATION; RESET ROLE; RESET ALL", [])
+        for row in settings:
+            await conn.execute("SELECT pg_catalog.set_config($1, $2, false)", list(row))
+
+    async def flush() -> None:
+        if batch:
             async with conn.transaction():
                 for s in batch:
                     await conn.execute(s.sql, [])
-                if record is not None:
-                    await conn.execute(*record)
             batch.clear()
 
     for s in statements:
@@ -92,10 +104,50 @@ async def apply_statements(
         else:
             await flush()
             await conn.execute(s.sql, [])
-    await flush(after)
-    # A migration's session-level search_path (pg_dump's set_config('search_path', '',
-    # false)) must not reach the next one's unqualified names.
-    await conn.execute("RESET search_path", [])
+    if not batch:  # before BEGIN: default_transaction_read_only would refuse the record
+        await restore()
+    async with conn.transaction():
+        for s in batch:
+            await conn.execute(s.sql, [])
+        await restore()
+        if after is not None:
+            await _refuse_invalid_indexes(conn, statements)
+            await conn.execute(*after)
+
+
+# What a connection's session has set for itself (Database's on_connect...): RESET undoes it
+# too. Settings from the URL and server_settings are what RESET goes back to. The role is
+# last: it may not be allowed to set the others.
+_SESSION = f"""
+SELECT name, setting FROM (
+  SELECT 0 AS part, 'session_authorization' AS name, session_user::pg_catalog.text AS setting
+  UNION ALL
+  SELECT 1, name, setting FROM pg_catalog.pg_settings WHERE source {EQ} 'session'
+  UNION ALL
+  SELECT 2, 'role', pg_catalog.current_setting('role')
+) s ORDER BY part
+"""
+
+_INVALID_INDEXES = f"""
+SELECT ic.relname, c.relname FROM pg_catalog.pg_index i
+JOIN pg_catalog.pg_class ic ON ic.oid {EQ} i.indexrelid
+JOIN pg_catalog.pg_class c ON c.oid {EQ} i.indrelid
+WHERE NOT i.indisvalid AND ic.relkind {EQ} 'i' ORDER BY 1, 2
+"""
+
+
+async def _refuse_invalid_indexes(conn: Connection, statements: list[Statement]) -> None:
+    """``CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS`` does nothing when an earlier try
+    failed and left the index INVALID: recording it left the table without its uniqueness."""
+    if not (invalid := await conn.fetch(_INVALID_INDEXES, [])):
+        return
+    named = {t.strip('"').replace('""', '"') for s in statements for t in expression_tokens(s.sql)}
+    if bad := [f"{index} on {table}" for index, table in invalid if {index, table} <= named]:
+        raise MigrationError(
+            f"index {', '.join(bad)} is INVALID (CREATE INDEX CONCURRENTLY failed, or another "
+            "session is still building it), so the migration is not recorded as applied. Drop "
+            "the index, fix what made it fail (duplicate rows?) and run migrate again"
+        )
 
 
 def resolve_target(migrations: list[Migration], target: str) -> int:

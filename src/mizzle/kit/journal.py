@@ -8,6 +8,7 @@ migrations/
 
 from __future__ import annotations
 
+import codecs
 import datetime
 import hashlib
 import json
@@ -25,7 +26,12 @@ from typing import NotRequired, TypedDict, cast
 from mizzle.core.errors import MigrationError
 from mizzle.core.snapshot import SNAPSHOT_VERSION, Snapshot, empty_snapshot
 from mizzle.core.steps import Statement
-from mizzle.kit.sqltext import standalone_comments, transaction_control
+from mizzle.kit.sqltext import (
+    first_token,
+    split_statements,
+    standalone_comments,
+    transaction_control,
+)
 
 CUSTOM_HEADER = "-- Custom migration. Separate statements with: -- mizzle:breakpoint\n"
 BREAKPOINT = "-- mizzle:breakpoint"
@@ -77,7 +83,7 @@ def comment(text: str) -> str:
 
 def decode_sql(data: bytes, path: Path) -> str:
     try:
-        text = data.decode("utf-8").replace("\r\n", "\n")
+        text = data.decode("utf-8-sig").replace("\r\n", "\n")  # a BOM is not SQL
     except UnicodeDecodeError:
         raise MigrationError(f"{path}: SQL must be UTF-8") from None
     if "\0" in text:
@@ -89,16 +95,26 @@ def parse_sql(text: str, dialect: str = "postgresql") -> list[Statement]:
     statements: list[Statement] = []
     start, transactional = 0, True
 
-    def append(chunk: str) -> None:
-        if any(line.strip() and not line.strip().startswith("--") for line in chunk.splitlines()):
-            statements.append(Statement(chunk.strip(), transactional))
+    def nothing(chunk: str) -> bool:
+        """Only comments and semicolons. The x is what is left then: an unterminated comment
+        swallows it, and is an error for the server to report."""
+        return [s[first_token(s) :] for s in split_statements(f"{chunk}\nx")] == ["x"]
 
     # A directive inside a stored literal must never change transaction boundaries (B31).
-    comments = standalone_comments
+    comments, empty = standalone_comments, nothing
     if dialect == "sqlite":
         from mizzle.dialects.sqlite.introspect import standalone_comments as sqlite_comments
+        from mizzle.dialects.sqlite.migrations import split_sql
 
-        comments = sqlite_comments
+        def nothing_sqlite(chunk: str) -> bool:
+            return not split_sql(chunk)
+
+        comments, empty = sqlite_comments, nothing_sqlite
+
+    def append(chunk: str) -> None:
+        if not empty(chunk):
+            statements.append(Statement(chunk.strip(), transactional))
+
     for left, right in comments(text):
         marker = text[left:right].strip()
         if marker == BREAKPOINT:
@@ -138,8 +154,10 @@ class Migration:
         return decode_sql(self._read(self.sql_path), self.sql_path)
 
     def hash(self) -> str:
-        # A CRLF checkout hashes as the LF file did, so it does not look edited (K12).
-        return hashlib.sha256(self._read(self.sql_path).replace(b"\r\n", b"\n")).hexdigest()
+        # A CRLF checkout hashes as the LF file did, so it does not look edited (K12). Nor
+        # does a file an editor gave a BOM.
+        data = self._read(self.sql_path).removeprefix(codecs.BOM_UTF8)
+        return hashlib.sha256(data.replace(b"\r\n", b"\n")).hexdigest()
 
     def matches(self, digest: str) -> bool:
         """Whether a stored hash is this file's: the LF hash, or the raw-bytes hash an older
