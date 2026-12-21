@@ -907,3 +907,37 @@ async def test_sqlite_custom_list_distinguishes_reals_and_text() -> None:
         )
         assert await find.execute(items=[value, "7"]) == [(1,), (4,)]
         assert await find.execute(items=[str(value), 7]) == [(2,), (3,)]
+
+
+@pytest.mark.parametrize("failed", [False, True])
+async def test_cancel_while_ending_transaction_closes_session(lite: Database, failed: bool) -> None:
+    from mizzle import Session
+
+    sessions: list[Session] = []
+    ending = asyncio.Event()
+    rolled: list[str] = []
+
+    async def rollback() -> None:
+        rolled.append("rollback")
+
+    async def owner() -> None:
+        async with lite.transaction(after_rollback=rollback) as tx:
+            await tx.insert(Authors).values(name="discard")
+            sessions.append(tx)
+            await tx._lock.acquire()  # A sibling statement is still in flight.
+            ending.set()
+            if failed:
+                raise ValueError("failed")
+
+    task = asyncio.create_task(owner())
+    await ending.wait()
+    [tx] = sessions
+    task.cancel()
+    await asyncio.sleep(0)
+    tx._lock.release()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert rolled == ["rollback"]
+    with pytest.raises(QueryError, match="has ended"):
+        await tx.insert(Authors).values(name="outside")
+    assert await lite.select().from_(Authors) == []

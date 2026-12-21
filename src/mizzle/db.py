@@ -807,32 +807,35 @@ class Session(QueryBuilder):
                     block = conn.transaction(isolation, readonly)
                     await block.__aenter__()
                     started = True
+                    error = None
                     try:
                         yield tx
                     except BaseException as exc:
-                        # COMMIT / ROLLBACK under the statement lock: a sibling task's
-                        # statement may still be running (C11).
-                        async with tx._lock:
-                            tx._tx.closed = _ENDED
-                            if not await block.__aexit__(type(exc), exc, exc.__traceback__):
-                                raise
-                    else:
-                        async with tx._lock:
-                            # A task's savepoint is still open (or one was interrupted):
-                            # committing would keep rows it may yet undo (R4-1, R4-2).
-                            refused = tx._tx.closed or (
-                                _OPEN_SAVEPOINT if len(tx._tx.frames) > 1 else None
-                            )
-                            # From here on the transaction refuses statements: one sent
-                            # after COMMIT would run in autocommit on this connection, or
-                            # on a pooled connection someone else now uses (R3).
-                            tx._tx.closed = _ENDED
-                            if refused is not None:
-                                error = QueryError(refused)
-                                await block.__aexit__(QueryError, error, None)
-                                raise error
+                        error = exc
+                    # Wait for any sibling statement to finish. Cancellation before
+                    # COMMIT means roll back, even if it arrived waiting for the lock.
+                    cancel = await tx._acquire_end_lock()
+                    try:
+                        end_error = cancel if cancel is not None else error
+                        # A task's savepoint is still open (or one was interrupted):
+                        # committing would keep rows it may yet undo (R4-1, R4-2).
+                        refused = tx._tx.closed or (
+                            _OPEN_SAVEPOINT if len(tx._tx.frames) > 1 else None
+                        )
+                        # No statement may run on a released or autocommitting connection.
+                        tx._tx.closed = _ENDED
+                        if end_error is None and refused is not None:
+                            end_error = QueryError(refused)
+                        if end_error is not None:
+                            if not await block.__aexit__(
+                                type(end_error), end_error, end_error.__traceback__
+                            ):
+                                raise end_error
+                        else:
                             committing = True
                             await block.__aexit__(None, None, None)
+                    finally:
+                        tx._lock.release()
                     done = True
             except BaseException as original:
                 if committing and not done and _commit_unknown(original):
@@ -929,6 +932,17 @@ class Session(QueryBuilder):
             self._check_savepoint_owner()
             yield conn
 
+    async def _acquire_end_lock(self) -> asyncio.CancelledError | None:
+        """Finish transaction cleanup before propagating cancellation to the caller."""
+        cancel: asyncio.CancelledError | None = None
+        while True:
+            try:
+                await self._lock.acquire()
+                break
+            except asyncio.CancelledError as exc:
+                cancel = exc
+        return cancel
+
     async def _end_savepoint(
         self,
         savepoint: AbstractAsyncContextManager[None],
@@ -940,13 +954,7 @@ class Session(QueryBuilder):
         for the lock, never left to the garbage collector (R6-2); that cancel is returned,
         to raise once done."""
         tx = self._tx
-        cancel: asyncio.CancelledError | None = None
-        while True:
-            try:
-                await self._lock.acquire()
-                break
-            except asyncio.CancelledError as exc:
-                cancel = exc
+        cancel = await self._acquire_end_lock()
         try:
             if tx.frames[-1] is not frame:  # e.g. an async generator left one open inside
                 tx.closed = _OUT_OF_ORDER

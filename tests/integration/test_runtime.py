@@ -1307,3 +1307,31 @@ async def test_a_transaction_timeout_is_a_query_timeout(
             assert expired == [] and "retrying" not in caplog.text
         finally:
             await db.execute(sql("DROP VIEW f32_slow"))
+
+
+async def test_cancel_while_ending_transaction_never_reuses_session(db: Database) -> None:
+    import asyncio
+
+    from mizzle import Session
+
+    sessions: list[Session] = []
+    ending = asyncio.Event()
+
+    async def owner() -> None:
+        async with db.transaction() as tx:
+            await tx.insert(Users).values(email="cancel-at-end@x")
+            sessions.append(tx)
+            await tx._lock.acquire()
+            ending.set()
+
+    task = asyncio.create_task(owner())
+    await ending.wait()
+    [tx] = sessions
+    task.cancel()
+    await asyncio.sleep(0)
+    tx._lock.release()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    with pytest.raises(QueryError, match="has ended"):
+        await tx.execute(sql("SELECT 1"))
+    assert await db.select(Users.id).from_(Users).where(eq(Users.email, "cancel-at-end@x")) == []
