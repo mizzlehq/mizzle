@@ -68,6 +68,28 @@
   value is wrapped in brackets; `listen()` keeps a message sent while it starts.
 - Fixed: expression indexes on collated columns and indexes on materialized
   views no longer show a change on every `push`.
+- Changed: with `casing = "snake_case"`, `mizzle schema` keeps the column names
+  written in the `.mizzle` file: `createdAt` stays `createdAt`. Before, the
+  database got `created_at`. `generate` asks before it renames a column.
+- Changed: `pull --update` writes migrations that can run, so `reset` and an
+  empty database get the whole schema. An older history of this kind is
+  refused there; run `mizzle squash` once.
+- Fixed: `push` with a column type change writes checks, policies, views and
+  indexes as you declared them, not with casts to the old type.
+- Fixed: `push` and `doctor` show no false changes for `name` columns, domains
+  with a collation, `DEFAULT NULL`, and roles that cannot create temporary
+  tables; `SELECT *` views follow their table.
+- Fixed: a fraction in `sql()`, `func()` or `executemany()` is never cut to an
+  integer; it raises an error with a hint.
+- Fixed: after a column type change, open connections use the new type in
+  queries, `stream()`, `copy_to()` and `copy_into()`.
+- Fixed: `copy_into()` works with MAC address columns; an error in `on_connect`
+  is raised as it is; connection errors never show parts of the URL.
+- Fixed: two subqueries or CTEs with one name no longer read each other's
+  rows; a CTE used without its `with_()` is refused; `with_()` on the first
+  query of a `UNION` covers all of them.
+- Fixed: `mizzle format` gives the same result on a second run, and writes one
+  kind of line ending.
 
 ## 0.4.2
 
