@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Added: SQLite support: queries, migrations, `push`, `pull`, `.mizzle`
+  schemas and Studio. See the
+  [SQLite guide](https://mizzle.readthedocs.io/en/latest/guide/sqlite/).
 - Added: `generate` warns about changes that lock a table that exists already
   (index builds, table rewrites, full-table checks), with a safer way for each.
 - Added: removing `not_valid=True` from a check or foreign key now writes
@@ -56,6 +59,10 @@
 - Fixed: Studio's structure editor reads the live table; an untouched NULL
   cell stays NULL.
 - Fixed: the language server survives bad messages; `.mizzle` error lines.
+- Fixed: a column of a same-named table in another schema is refused inside a
+  subquery (ask for `alias()`); before, it could match the wrong table.
+- Fixed: `pull` warns about `ON DELETE SET NULL (columns)`; the schema-move
+  hint names a `--rename` that works.
 
 ## 0.4.2
 
