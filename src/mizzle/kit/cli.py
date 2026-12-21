@@ -295,7 +295,9 @@ def cmd_generate(config: Config, args: Args) -> int:
     # prompt asks you to confirm it (C29).
     statements = dialect.render(steps)
     _guard_data_loss(steps, args.allow_data_loss)
-    if warnings := lock_warnings(steps):
+    # The hints are about PostgreSQL's locks: a SQLite migration holds the database's write
+    # lock from start to end, and has no CREATE INDEX CONCURRENTLY.
+    if dialect.name != "sqlite" and (warnings := lock_warnings(steps)):
         listing = "\n".join(f"  - {w}" for w in warnings)
         print(
             f"warning: on a big table these changes block the app while they run:\n{listing}",

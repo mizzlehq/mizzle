@@ -788,3 +788,136 @@ def test_pull_preserves_sqlite_columns_without_a_declared_type(tmp_path: Path) -
             ("required", "", 1),
             ("data", "BLOB", 0),
         ]
+
+
+def test_sqlite_expressions_with_surrounding_whitespace(tmp_path: Path) -> None:
+    # SQLite and introspection trim these; the model's raw text must not look like drift.
+    cli(tmp_path, "init", "--dialect", "sqlite")
+    path = tmp_path / "db/schema.py"
+    path.write_text('''from typing import override
+from mizzle import Constraint, Table, check, index, sql
+from mizzle.sqlite import integer, text
+class T(Table, name="t"):
+    id = integer().primary_key()
+    price = integer()
+    s = text().default(sql("""
+        'draft'
+    """))
+    twice = integer().generated_always_as(sql("  price * 2  "))
+    n = text()
+    @classmethod
+    @override
+    def config(cls) -> list[Constraint]:
+        return [
+            check("t_price", sql("""
+                price > 0
+            """)),
+            index("t_cheap").on(cls.price).where(sql("  price < 10  ")),
+        ]
+''')
+    cli(tmp_path, "generate")
+    cli(tmp_path, "migrate")
+    assert "up to date" in cli(tmp_path, "push", "--dry-run")
+    assert "No schema changes" in cli(tmp_path, "generate", "--sql")
+    with sqlite3.connect(tmp_path / "data.db") as db:
+        db.execute("INSERT INTO t(price) VALUES (5)")
+    path.write_text(path.read_text().replace("n = text()", 'n = text().default("x")'))
+    assert "rebuild_table_t" in cli(tmp_path, "generate")
+    cli(tmp_path, "migrate")
+    assert "up to date" in cli(tmp_path, "push", "--dry-run")
+    with sqlite3.connect(tmp_path / "data.db") as db:
+        db.execute("INSERT INTO t(price) VALUES (6)")
+        assert db.execute("SELECT price, s, twice, n FROM t").fetchall() == [
+            (5, "draft", 10, None),
+            (6, "draft", 12, "x"),
+        ]
+
+
+@pytest.mark.parametrize(
+    "dependent",
+    [
+        "CREATE VIEW v AS SELECT name FROM parent",
+        "CREATE TRIGGER tg AFTER INSERT ON log BEGIN UPDATE parent SET name = new.msg; END",
+    ],
+)
+def test_sqlite_rebuild_keeps_dependent_views_and_triggers(tmp_path: Path, dependent: str) -> None:
+    cli(tmp_path, "init", "--dialect", "sqlite")
+    path = tmp_path / "db/schema.py"
+    path.write_text("""from mizzle import Table
+from mizzle.sqlite import integer, text
+class Parent(Table, name="parent"):
+    id = integer().primary_key()
+    name = text()
+class Log(Table, name="log"):
+    id = integer().primary_key()
+    msg = text()
+""")
+    cli(tmp_path, "generate")
+    cli(tmp_path, "migrate")
+    with sqlite3.connect(tmp_path / "data.db") as db:
+        db.execute("INSERT INTO parent VALUES (1, 'a')")
+        db.execute(dependent)
+    path.write_text(
+        path.read_text().replace("    name = text()", '    name = text().default("x")', 1)
+    )
+    cli(tmp_path, "generate")
+    cli(tmp_path, "migrate")
+    with sqlite3.connect(tmp_path / "data.db") as db:
+        assert db.execute("PRAGMA legacy_alter_table").fetchone() == (0,)
+        if "VIEW" in dependent:
+            assert db.execute("SELECT * FROM v").fetchall() == [("a",)]
+        else:
+            db.execute("INSERT INTO log(msg) VALUES ('b')")
+            assert db.execute("SELECT name FROM parent").fetchall() == [("b",)]
+        assert db.execute("SELECT dflt_value FROM pragma_table_info('parent')").fetchall() == [
+            (None,),
+            ("'x'",),
+        ]
+
+
+def test_sqlite_generate_gives_no_postgres_lock_advice(tmp_path: Path) -> None:
+    cli(tmp_path, "init", "--dialect", "sqlite")
+    cli(tmp_path, "generate")
+    path = tmp_path / "db/schema.py"
+    path.write_text(
+        path.read_text().replace(
+            "from mizzle import Table, sql", "from mizzle import Table, index, sql"
+        )
+        + "    @classmethod\n    def config(cls):\n"
+        + "        return [index('users_name').on(cls.name)]\n"
+    )
+    output = cli(tmp_path, "generate")
+    assert "create_index_users_name" in output
+    assert "CONCURRENTLY" not in output
+
+
+def test_sqlite_language_now_default(tmp_path: Path) -> None:
+    cli(tmp_path, "init", "--dialect", "sqlite")
+    (tmp_path / "app.mizzle").write_text("""table events {
+  id         int        @id
+  created_at timestamp  @default(now())
+}
+""")
+    cli(tmp_path, "schema", "app.mizzle", "--out", "db/schema.py")
+    cli(tmp_path, "generate")
+    cli(tmp_path, "migrate")
+    with sqlite3.connect(tmp_path / "data.db") as db:
+        db.execute("INSERT INTO events(id) VALUES (1)")
+        assert db.execute("SELECT created_at IS NOT NULL FROM events").fetchone() == (1,)
+
+
+def test_sqlite_virtual_tables_are_skipped(tmp_path: Path) -> None:
+    cli(tmp_path, "init", "--dialect", "sqlite")
+    cli(tmp_path, "generate")
+    cli(tmp_path, "migrate")
+    with sqlite3.connect(tmp_path / "data.db") as db:
+        db.execute("CREATE VIRTUAL TABLE docs USING fts5(body)")
+        db.execute("CREATE VIRTUAL TABLE boxes USING rtree(id, minx, maxx)")
+    assert "up to date" in cli(tmp_path, "push", "--force")
+    cli(tmp_path, "doctor")
+    output = cli(tmp_path, "pull", "--out", "pulled.py")
+    assert "virtual table docs" in output
+    pulled = (tmp_path / "pulled.py").read_text()
+    assert "users" in pulled
+    assert "docs" not in pulled
+    assert "boxes" not in pulled

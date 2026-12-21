@@ -58,8 +58,8 @@ Import column builders from `mizzle.sqlite`. Use `integer()` for signed 64-bit n
 `text()` for strings, `real()` for floats, `boolean()` for booleans, `blob()` for bytes
 and `json[dict[str, int]]()` for a typed JSON document stored as text. Use `date()` and
 `timestamp()` for calendar dates and naive datetimes. `timestamp(tz=True)` accepts
-timezone-aware datetimes and returns them in UTC. `now()` and `.on_update_now()`
-use SQLite's `CURRENT_TIMESTAMP`, which has second precision and is evaluated
+timezone-aware datetimes and returns them in UTC. `now()`, `.on_update_now()` and
+`@default(now())` in a schema file use SQLite's `CURRENT_TIMESTAMP`, which has second precision and is evaluated
 for each statement. `current_date()` returns a Python date in UTC.
 
 Use `get_field(document, "$.name")` to read a literal key named `$.name`. To read
@@ -198,10 +198,11 @@ Connection settings such as PRAGMAs persist between queries.
 
 The migration kit manages tables and indexes in `main`. Use custom SQL for views
 and triggers. Pull reports these objects and a rebuild stops if an existing trigger
-would be lost. Pull and rebuild also stop for definitions Mizzle cannot reproduce,
+would be lost. Views and triggers of other tables that use a rebuilt table keep working. Pull and rebuild also stop for definitions Mizzle cannot reproduce,
 including constraint-level `ON CONFLICT` policies, `PRIMARY KEY DESC`, and sort or
 collation modifiers inside a `UNIQUE` key. Use a custom migration for these tables.
-Virtual tables and attached databases are outside schema management.
+Virtual tables (FTS5, R*Tree) and attached databases are outside schema management:
+pull, push and Studio skip virtual tables and their shadow tables.
 Pull preserves external declarations such as `DECIMAL(12,2)` and `VARCHAR(80)`
 using `custom("DECIMAL(12,2)")` in Python or a backtick-quoted type in a schema
 file. These columns use the Python values returned by `sqlite3`. Review generated

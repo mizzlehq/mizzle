@@ -99,7 +99,9 @@ class SQLiteDialect(SQLiteMigrations):
         return [
             f"{kind} {name}"
             for kind, name in await conn.fetch(
-                "SELECT type,name FROM sqlite_schema WHERE type IN ('view','trigger')", []
+                "SELECT iif(type='table','virtual table',type),name FROM sqlite_schema "
+                "WHERE type IN ('view','trigger') OR (type='table' AND rootpage=0)",
+                [],
             )
         ]
 

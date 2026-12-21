@@ -360,3 +360,61 @@ def test_untyped_sqlite_cells_accept_text_without_relaxing_blob_checks(tmp_path:
         assert refused.status_code == 400
     with sqlite3.connect(path) as db:
         assert db.execute("SELECT value, data FROM items").fetchone() == ("edited", b"A")
+
+
+def test_sqlite_studio_skips_virtual_tables(tmp_path: Path) -> None:
+    path = tmp_path / "data.db"
+    with sqlite3.connect(path) as db:
+        db.executescript("""
+            CREATE TABLE items(id INTEGER PRIMARY KEY, title TEXT);
+            CREATE VIRTUAL TABLE docs_fts USING fts5(body);
+            CREATE VIRTUAL TABLE r USING rtree(id, minx, maxx);
+        """)
+    db.close()
+    with client(path) as c:
+        response = c.get("/api/tables")
+        assert response.status_code == 200, response.text
+        assert [t["name"] for t in response.json()["tables"]] == ["items"]
+        assert c.get(ROWS).status_code == 200
+
+
+def test_sqlite_studio_reference_to_missing_table_without_columns(tmp_path: Path) -> None:
+    path = tmp_path / "data.db"
+    with sqlite3.connect(path) as db:
+        db.executescript("""
+            CREATE TABLE items(id INTEGER PRIMARY KEY, title TEXT);
+            CREATE TABLE notes(id INTEGER PRIMARY KEY, legacy_id INTEGER REFERENCES legacy);
+        """)
+    db.close()
+    with client(path) as c:
+        response = c.get("/api/tables")
+        assert response.status_code == 200, response.text
+        assert c.get(ROWS).status_code == 200
+
+
+def test_sqlite_studio_rebuild_keeps_views(tmp_path: Path) -> None:
+    path = tmp_path / "data.db"
+    with sqlite3.connect(path) as db:
+        db.executescript("""
+            CREATE TABLE items(id INTEGER PRIMARY KEY, title TEXT);
+            CREATE VIEW v_items AS SELECT id, title FROM items;
+            INSERT INTO items VALUES (1, 'one');
+        """)
+    db.close()
+    with client(path) as c:
+        op = {
+            "schema": "main",
+            "table": "items",
+            "operation": "alter_column",
+            "name": "title",
+            "not_null": True,
+        }
+        response = c.post("/api/ddl/apply", json=op)
+        assert response.status_code == 200, response.text
+    with sqlite3.connect(path) as db:
+        assert db.execute("SELECT * FROM v_items").fetchall() == [(1, "one")]
+        assert db.execute("SELECT \"notnull\" FROM pragma_table_info('items')").fetchall() == [
+            (1,),
+            (1,),
+        ]
+    db.close()
