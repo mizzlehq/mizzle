@@ -1038,18 +1038,24 @@ def cmd_typegen(config: Config, args: Args) -> int:
     return 0
 
 
-def _schema_dialect(args: Args) -> str:
-    if args.dialect:
-        return args.dialect
+def _schema_config(args: Args) -> Config | None:
+    """The project's config, if it has one: .mizzle files work without."""
     if args.config or Path("mizzle.toml").exists():
-        return load_config(args.config).dialect_name
+        return load_config(args.config)
     if Path("pyproject.toml").exists():
         from mizzle.kit.config import load_toml
 
         tool = load_toml(Path("pyproject.toml")).get("tool")
         if isinstance(tool, dict) and "mizzle" in tool:
-            return load_config().dialect_name
-    return "postgresql"
+            return load_config()
+    return None
+
+
+def _schema_dialect(args: Args) -> str:
+    if args.dialect:
+        return args.dialect
+    config = _schema_config(args)
+    return config.dialect_name if config else "postgresql"
 
 
 def cmd_schema(args: Args) -> int:
@@ -1057,10 +1063,14 @@ def cmd_schema(args: Args) -> int:
 
     source = Path(args.file)
     out = Path(args.out) if args.out else source.with_suffix(".py")
-    out.write_text(
-        to_python(source.read_text(encoding="utf-8"), str(source), dialect=_schema_dialect(args)),
-        encoding="utf-8",
+    config = _schema_config(args)
+    text = to_python(
+        source.read_text(encoding="utf-8"),
+        str(source),
+        dialect=_schema_dialect(args),
+        casing=config.casing if config else None,
     )
+    out.write_text(text, encoding="utf-8")
     print(f"Wrote {out}")
     return 0
 
@@ -1076,12 +1086,14 @@ def cmd_format(args: Args) -> int:
     changed: list[str] = []
     for name in args.files:
         path = Path(name)
-        text = path.read_text(encoding="utf-8")
-        formatted = format_mizzle(text, name, dialect=_schema_dialect(args))
+        with path.open(encoding="utf-8", newline="") as file:
+            text = file.read()  # with its own line endings, to see that they change
+        lines = text.replace("\r\n", "\n").replace("\r", "\n")
+        formatted = format_mizzle(lines, name, dialect=_schema_dialect(args))
         if formatted != text:
             changed.append(name)
             if not args.check:
-                path.write_text(formatted, encoding="utf-8")
+                path.write_text(formatted, encoding="utf-8", newline="\n")
     for name in changed:
         print(f"{'Would format' if args.check else 'Formatted'} {name}")
     return 1 if args.check and changed else 0

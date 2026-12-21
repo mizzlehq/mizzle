@@ -235,12 +235,11 @@ def _chain(toks: list[_Tok], i: int) -> tuple[int, int]:
 
 class _Outline(NamedTuple):
     dialect: str
-    names: dict[_Key, _Span]  # table, view, enum and role names: where they are defined
-    kinds: dict[_Key, str]  # name: "table", "view", "enum" or "role"
+    # ("table", "view", "enum" or "role", name): where it is defined. A role may have the
+    # name of a table.
+    names: dict[tuple[str, _Key], _Span]
     columns: dict[tuple[_Key, str], _Span]  # (table, column): where the column is
     owner: list[_Key]  # per line: the table or view it is in (() outside one)
-    depth: list[int]  # per line: how many { } it starts inside
-    statement: list[str]  # per line: the keyword of the definition it belongs to
 
     @property
     def default_schema(self) -> str:
@@ -249,11 +248,16 @@ class _Outline(NamedTuple):
     def key(self, parts: list[str]) -> _Key:
         return tuple(parts[1:] if len(parts) == 2 and parts[0] == self.default_schema else parts)
 
+    def find(self, parts: list[str], *first: str) -> _Span | None:
+        """Where a name is defined, as one of the kinds ``first`` if it can be."""
+        key = self.key(parts)
+        return next((s for k in (*first, *_KEYWORDS) if (s := self.names.get((k, key)))), None)
+
 
 def _outline(lines: list[str]) -> _Outline:
     from mizzle.kit.dsl import _carried  # pyright: ignore[reportPrivateUsage]
 
-    found = _Outline(_dialect(), {}, {}, {}, [], [], [])
+    found = _Outline(_dialect(), {}, {}, [])
     braces = parens = 0
     table: _Key = ()
     statement = ""
@@ -267,8 +271,7 @@ def _outline(lines: list[str]) -> _Outline:
             if len(toks) > 1 and toks[1][0] in ("name", "quoted"):
                 first, last = _chain(toks, 1)
                 key = found.key([_word(t) for t in toks[first : last + 1 : 2]])
-                found.names[key] = (n, toks[first][2], toks[last][3])
-                found.kinds[key] = statement
+                found.names[statement, key] = (n, toks[first][2], toks[last][3])
                 table = key if statement in ("table", "view") else ()
                 # table users { id int @id }: a column on the header line (S12)
                 brace = next((i for i, t in enumerate(toks) if t[1] == "{"), None)
@@ -285,8 +288,6 @@ def _outline(lines: list[str]) -> _Outline:
         ):
             found.columns.setdefault((table, _word(toks[0])), (n, toks[0][2], toks[0][3]))
         found.owner.append(table)
-        found.depth.append(braces)
-        found.statement.append(statement)
         for kind, text, _, _ in toks:
             if kind == "op" and text in "()":
                 parens += 1 if text == "(" else -1
@@ -294,6 +295,41 @@ def _outline(lines: list[str]) -> _Outline:
                 braces += 1 if text == "{" else -1
                 table = table if braces else ()
     return found
+
+
+def _before(text: str) -> tuple[list[_Tok], list[_Tok], bool]:
+    """What the end of ``text`` continues: the tokens of its line (from where the first open
+    ( ) started, which may be lines up), the header of the { } it is in, and whether it is
+    in a comment."""
+    from mizzle.kit.dsl import _scan  # pyright: ignore[reportPrivateUsage]
+
+    toks: list[_Tok] = []
+    header: list[_Tok] = []
+    parens, comment = 0, False
+    for m in _scan(text):
+        kind, word = cast(str, m.lastgroup), m.group()
+        comment = kind == "comment" or (word.startswith("/*") and not word.endswith("*/"))
+        if kind in ("ws", "comment"):
+            continue
+        tok = (kind, word, m.start(), m.end())
+        if parens == 0 and word in ("\n", "{", "}"):
+            if word != "\n":
+                header = (header or toks) if word == "{" else []
+            toks = [tok] if word == "}" else []
+        elif kind != "nl":
+            parens = max(parens + (word == "(") - (word == ")"), 0)
+            toks.append(tok)
+    return toks, header, comment
+
+
+def _opened(toks: list[_Tok]) -> int | None:
+    """The ( that is still open at the end of the tokens."""
+    depth = 0
+    for i in range(len(toks) - 1, -1, -1):
+        depth += (toks[i][1] == ")") - (toks[i][1] == "(")
+        if depth < 0:
+            return i
+    return None
 
 
 def _definition(text: str, line: int, character: int) -> Json | None:
@@ -309,7 +345,7 @@ def _definition(text: str, line: int, character: int) -> Json | None:
     if at is None:
         return None
     outline = _outline(lines)
-    names, columns, owner = outline.names, outline.columns, outline.owner
+    columns, owner = outline.columns, outline.owner
     first, last = _chain(toks, at)
     parts = [_word(t) for t in toks[first : last + 1 : 2]]
     word = _word(toks[at])
@@ -318,28 +354,26 @@ def _definition(text: str, line: int, character: int) -> Json | None:
     if first > 0 and toks[first - 1][1] == "->":  # -> users.id, -> users(id)
         calls = last + 1 < len(toks) and toks[last + 1][1] == "("
         if calls or len(parts) == 1:
-            found = names.get(outline.key(parts))
+            found = outline.find(parts)
         elif at == last:
             found = columns.get((outline.key(parts[:-1]), word))
         else:
-            found = names.get(outline.key(parts[:-1]))
+            found = outline.find(parts[:-1])
     else:
-        depth, opened = 0, None  # the ( the cursor is inside, on this line
-        for i in range(at - 1, -1, -1):
-            depth += (toks[i][1] == ")") - (toks[i][1] == "(")
-            if depth < 0:
-                opened = i
-                break
+        toks, header, _ = _before("\n".join([*lines[:line], src[: toks[at][3]]]))
+        opened = _opened(toks)
         if opened is not None and opened >= 1 and toks[opened - 1][0] in ("name", "quoted"):
             ref_first, ref_last = _chain(toks, opened - 1)
             if ref_first > 0 and toks[ref_first - 1][1] == "->":  # -> users(id, ...)
                 ref = [_word(t) for t in toks[ref_first : ref_last + 1 : 2]]
                 table = outline.key(ref)
-        in_type = opened is None and at > 0 and toks[at - 1][1] != "{"
-        if in_type:
-            found = names.get(outline.key(parts)) or columns.get((table, word))
+        if opened is None and len(toks) > 1:  # a column's type, or a definition's own name
+            found = outline.find(parts, "enum" if header else toks[0][1])
+            found = found or columns.get((table, word))
+        elif opened and [t[1] for t in toks[opened - 2 : opened]] == ["@", "to"]:
+            found = outline.find(parts, "role")
         else:  # in ( ), or a column's own name
-            found = columns.get((table, word)) or names.get(outline.key(parts))
+            found = columns.get((table, word)) or outline.find(parts)
     if found is None:
         return None
     n, start, end = found
@@ -425,22 +459,38 @@ def _completion(text: str, line: int, character: int) -> list[Json]:
     ]
     before = prefix.rstrip("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_")
     outline = _outline(lines)
-    depth, table, statement = outline.depth[line], outline.owner[line], outline.statement[line]
-    toks = _tokens(before)
-    # The outline records depth at the start of a line. A column or directive
-    # can begin immediately after the opening brace on the header itself.
-    if depth == 0 and statement in ("table", "view"):
-        brace = next((i for i, t in enumerate(toks) if t[1] == "{"), None)
-        if brace is not None:
-            depth = 1
-            toks = toks[brace + 1 :]
-
+    table = outline.owner[line]
+    toks, header, comment = _before("\n".join([*lines[:line], before]))
+    if comment:
+        return []
     sqlite = outline.dialect == "sqlite"
+    if not header and not toks:
+        return _items(_KEYWORDS[:1] if sqlite else _KEYWORDS, _KEYWORD)
+    statement = (header or toks)[0][1]
+    if statement not in (("table",) if sqlite else _KEYWORDS):
+        return []
 
-    def attributes(names: Iterable[str], kind: str) -> list[Json]:
-        """Leave out what SQLite refuses in a SQLite project."""
-        refused = dsl._NOT_SQLITE.get(kind, set[str]()) if sqlite else set[str]()  # pyright: ignore[reportPrivateUsage]
-        return _items((a for a in names if a not in refused), _PROPERTY)
+    # The @@ rules of this table or view, and the @ attributes that may stand here.
+    rules: Iterable[str] = ()
+    if header and statement == "table":
+        rules = [r for r in dsl._DIRECTIVES if not (sqlite and r in ("rls", "policy"))]  # pyright: ignore[reportPrivateUsage]
+    elif "@materialized" in "".join(t[1] for t in header):
+        rules = dsl._VIEW_DIRECTIVES  # pyright: ignore[reportPrivateUsage]
+    rule = toks[1][1] if len(toks) > 1 and toks[0][1] == "@@" else ""
+    allowed: set[str] = set()
+    if rule in rules:
+        place, allowed = rule, dsl._DIRECTIVES[rule]  # pyright: ignore[reportPrivateUsage]
+    elif not header:
+        place = statement
+        allowed = {
+            "table": dsl._TABLE_ATTRS,  # pyright: ignore[reportPrivateUsage]
+            "view": dsl._VIEW_ATTRS,  # pyright: ignore[reportPrivateUsage]
+            "role": dsl._ROLE_ATTRS,  # pyright: ignore[reportPrivateUsage]
+        }.get(statement, allowed)
+    else:
+        place = "column"
+        if statement == "table" and not rule:
+            allowed = dsl._COLUMN_ATTRS  # pyright: ignore[reportPrivateUsage]
 
     def columns_of(key: _Key) -> list[Json]:
         return _items((c for t, c in outline.columns if t == key), _FIELD)
@@ -451,18 +501,16 @@ def _completion(text: str, line: int, character: int) -> list[Json]:
         name = outline.key([_word(t) for t in toks[first : i + 1 : 2]])
         return name, first > 0 and toks[first - 1][1] == "->"
 
-    depth_in, opened = 0, None  # the ( the cursor is inside, on this line
-    for i in range(len(toks) - 1, -1, -1):
-        depth_in += (toks[i][1] == ")") - (toks[i][1] == "(")
-        if depth_in < 0:
-            opened = i
-            break
+    opened = _opened(toks)
     if opened is not None:
         head = toks[:opened]
         if len(head) >= 2 and head[-2][1] in ("@", "@@"):
             marker, attr = head[-2][1], head[-1][1]
-            if marker == "@@" and attr in ("id", "unique", "index", "foreign_key"):
-                return columns_of(table)
+            if marker == "@@":
+                keyed = attr in rules and attr in ("id", "unique", "index", "foreign_key")
+                return columns_of(table) if keyed else []
+            if attr not in allowed or (attr == "using" and place != "index"):
+                return []  # @using(...) of a policy is SQL
             choices: dict[str, Iterable[str]] = {
                 "on_delete": dsl._ACTIONS,  # pyright: ignore[reportPrivateUsage]
                 "on_update": dsl._ACTIONS,  # pyright: ignore[reportPrivateUsage]
@@ -478,45 +526,27 @@ def _completion(text: str, line: int, character: int) -> list[Json]:
         return []
     last = toks[-1][1] if toks else ""
     if last == "->":
-        tables = (k for k, v in outline.kinds.items() if v in ("table", "view"))
-        return _names(tables, _CLASS)
+        return _names((k for kind, k in outline.names if kind == "table"), _CLASS)
     if last == "." and len(toks) >= 2 and toks[-2][0] in ("name", "quoted"):
         name, referenced = chain_before(len(toks) - 2)
         if not referenced:
             return []
         # Default-schema tables are indexed by their unqualified name.
         schema = () if name == (outline.default_schema,) else name
-        schema_tables = (
-            k[-1]
-            for k, kind in outline.kinds.items()
-            if kind in ("table", "view") and k[:-1] == schema
-        )
+        schema_tables = (k[-1] for kind, k in outline.names if kind == "table" and k[:-1] == schema)
         return columns_of(name) + _items(schema_tables, _CLASS)
-    if last == "@@" and statement in ("table", "view") and depth == 1:
-        rules = dsl._DIRECTIVES if statement == "table" else dsl._VIEW_DIRECTIVES  # pyright: ignore[reportPrivateUsage]
-        return _items((r for r in rules if not (sqlite and r in ("rls", "policy"))), _PROPERTY)
-    if last == "@":
-        if len(toks) > 1 and toks[0][1] == "@@":
-            return attributes(dsl._DIRECTIVES.get(toks[1][1], ()), toks[1][1])  # pyright: ignore[reportPrivateUsage]
-        if depth == 0:
-            attrs = {
-                "table": dsl._TABLE_ATTRS,  # pyright: ignore[reportPrivateUsage]
-                "view": dsl._VIEW_ATTRS,  # pyright: ignore[reportPrivateUsage]
-                "role": dsl._ROLE_ATTRS,  # pyright: ignore[reportPrivateUsage]
-            }
-            return attributes(attrs.get(statement, ()), statement)
-        if depth == 1 and statement in ("table", "view"):
-            return attributes(dsl._COLUMN_ATTRS, "column")  # pyright: ignore[reportPrivateUsage]
-        return []
-    if depth == 0 and not toks:
-        return _items(_KEYWORDS[:2] if sqlite else _KEYWORDS, _KEYWORD)
+    if last == "@@" and len(toks) == 1:
+        return _items(rules, _PROPERTY)
+    if last == "@":  # leave out what SQLite refuses in a SQLite project
+        refused = dsl._NOT_SQLITE.get(place, set[str]()) if sqlite else set[str]()  # pyright: ignore[reportPrivateUsage]
+        return _items(allowed - refused, _PROPERTY)
     if (
-        depth == 1
+        header
         and statement in ("table", "view")
         and len(toks) == 1
         and toks[0][0] in ("name", "quoted")
         and before.endswith((" ", "\t"))
     ):  # a column's type
-        enums = (k for k, v in outline.kinds.items() if v == "enum")
+        enums = (k for kind, k in outline.names if kind == "enum")
         return _items(_types(outline.dialect), _TYPE) + _names(enums, _ENUM)
     return []

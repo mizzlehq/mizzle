@@ -35,6 +35,10 @@ mizzle pull --out app.mizzle            # write one from an existing database
 Point `schema` in your config at the Python module, as usual. Run `mizzle schema` again
 after each change to the `.mizzle` file, then `mizzle generate`.
 
+A column in the database has the name you write in the file, also with
+`casing = "snake_case"` in your config: `createdAt text` becomes
+`createdAt = text(name='createdAt')`. Write `created_at` for a column of that name.
+
 `//` starts a comment that runs to the end of the line. Text inside `( )` is SQL (or a
 list such as `@@id(a, b)`, which may span lines): there `--` starts a SQL comment, which
 is left out of the SQL, and `//` is not a comment. A `--` inside a string (`'...'`,
@@ -67,6 +71,13 @@ One column per line: a name, a type, then attributes.
 | `@generated(a * 2)` | a stored generated column; add `@virtual` for a virtual one (PostgreSQL 18+) |
 | `@collate("C")` | the column's collation |
 | `@comment("...")` | a comment on the column |
+
+`@default(null)` is SQL `NULL`, unless the column's enum has a label with exactly that
+spelling: then it is the label, and `@default((null))` is SQL `NULL`.
+
+On SQLite, `@default(now())` becomes `CURRENT_TIMESTAMP` (`CURRENT_DATE` for a `date`
+column). `now()` inside a longer expression and `::` casts are errors there: SQLite has
+neither.
 
 Identity columns default to `always`. Choose one generation mode, specify each
 option once and use a nonzero increment. Numeric options accept leading zeros.

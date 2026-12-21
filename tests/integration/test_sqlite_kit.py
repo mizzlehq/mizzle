@@ -1031,3 +1031,41 @@ def test_sqlite_language_now_default_on_date(tmp_path: Path) -> None:
         db.execute("INSERT INTO events(id) VALUES (1)")
         [(day,)] = db.execute("SELECT day FROM events").fetchall()
     assert len(day) == 10, day  # YYYY-MM-DD, as date() stores and reads it
+
+
+def test_schema_uses_the_config_casing(tmp_path: Path) -> None:
+    # L1: under casing = "snake_case" the column createdAt was made as created_at.
+    (tmp_path / "app.mizzle").write_text("table t {\n  id serial @id\n  createdAt text\n}\n")
+    settings = 'schema = "app"\ndialect = "sqlite"\ncasing = "snake_case"\n'
+    (tmp_path / "mizzle.toml").write_text(settings)
+    for extra in ([], ["--dialect", "sqlite"]):
+        cli(tmp_path, "schema", *extra, "app.mizzle")
+        assert "createdAt = text(name='createdAt')" in (tmp_path / "app.py").read_text()
+    cli(tmp_path, "generate")
+    cli(tmp_path, "migrate")
+    with sqlite3.connect(tmp_path / "data.db") as conn:
+        columns = [row[1] for row in conn.execute("PRAGMA table_info(t)")]
+    assert columns == ["id", "createdAt"]
+    # The same names as pull straight to Python, also from [tool.mizzle] or --config.
+    cli(tmp_path, "pull", "--out", "direct.py")
+    assert "createdAt = text(name='createdAt')" in (tmp_path / "direct.py").read_text()
+    (tmp_path / "mizzle.toml").rename(tmp_path / "other.toml")
+    cli(tmp_path, "--config", "other.toml", "schema", "app.mizzle")
+    assert "name='createdAt'" in (tmp_path / "app.py").read_text()
+    cli(tmp_path, "schema", "app.mizzle")  # no config: no casing
+    assert "createdAt = text()" in (tmp_path / "app.py").read_text()
+
+
+@pytest.mark.parametrize("sep", ["\r\n", "\r"])
+def test_format_writes_one_line_ending(tmp_path: Path, sep: str) -> None:
+    # L10: a CRLF file was "unchanged", and --check passed.
+    path = tmp_path / "app.mizzle"
+    text = "table t {\n  id integer @id // note\n}\n"
+    path.write_bytes(text.replace("\n", sep).encode())
+    assert "Would format" in cli(tmp_path, "format", "--check", "app.mizzle", fails=True)
+    assert "Formatted" in cli(tmp_path, "format", "app.mizzle")
+    assert path.read_bytes() == text.encode()
+    assert not cli(tmp_path, "format", "--check", "app.mizzle")
+    path.write_bytes(b"\xef\xbb\xbf" + text.encode())
+    cli(tmp_path, "format", "app.mizzle")
+    assert path.read_bytes() == text.encode()
