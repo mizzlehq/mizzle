@@ -54,8 +54,8 @@ loaded = await db.copy_into(Posts, ({"author_id": 1, "body": f"post {i}"} for i 
 Every row sets the same columns (those the first row sets, or `columns=[...]`); the others
 get their database default. All rows or none are stored, and rows are sent as they are read,
 so a generator never sits in memory. `copy_into` has no `on_conflict`: use `insert_many`
-for upserts. A table with a `custom()` or vector column is loaded with `insert_many`
-instead, because COPY sends binary values those types may not have.
+for upserts. A table with a `custom()`, vector or MAC address column is loaded with
+`insert_many` instead, because COPY sends binary values those types may not have.
 
 ## copy_to
 

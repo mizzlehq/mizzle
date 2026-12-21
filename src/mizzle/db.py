@@ -467,9 +467,9 @@ class Session(QueryBuilder):
         the row count. Rows are dicts or models, checked like ``insert().values()``. Every
         row sets the same columns: ``columns`` (default: those the first row sets); the
         others get their ``default_fn``, else their database default. All rows or none
-        are stored. A table with a
-        ``custom()`` or vector column is loaded with ``insert_many()`` instead (COPY sends
-        binary values, which those types may not have)."""
+        are stored. A table with a ``custom()``, vector or MAC address column is loaded with
+        ``insert_many()`` instead (COPY sends binary values, which those types may not
+        have)."""
         it = iter(rows)
         try:
             first = next(it)
@@ -1175,9 +1175,9 @@ def _insert_batches(
         yield tuple(batch)
 
 
-# pgvector types: asyncpg has no binary codec for them, and a custom() type may have none
-# either, so COPY (binary) cannot send them; copy_into() uses insert_many() instead.
-_TEXT_ONLY_TYPES = frozenset({"vector", "halfvec", "sparsevec"})
+# pgvector types and MAC addresses: asyncpg has no binary codec for them, and a custom() type
+# may have none either, so COPY (binary) cannot send them; copy_into() uses insert_many().
+_TEXT_ONLY_TYPES = frozenset({"vector", "halfvec", "sparsevec", "macaddr", "macaddr8"})
 
 
 def _text_only(column: ColumnBase) -> bool:

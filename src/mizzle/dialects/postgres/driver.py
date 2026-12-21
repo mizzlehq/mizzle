@@ -21,15 +21,19 @@ from collections.abc import (
     Iterator,
     Mapping,
     Sequence,
+    Set,
+    ValuesView,
 )
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from decimal import Decimal
+from numbers import Integral, Real
 from traceback import walk_tb
-from typing import BinaryIO, Self, cast, final
+from typing import BinaryIO, Self, cast, final, override
 from urllib.parse import parse_qsl, urlsplit
 
 import asyncpg
 from asyncpg import exceptions as pg
+from asyncpg.prepared_stmt import PreparedStatement
 
 from mizzle.core.errors import (
     CheckViolation,
@@ -132,8 +136,9 @@ def map_error(exc: BaseException, sql: str, server: int | None = None) -> Mizzle
                 "encoded (value hidden)"
             )
             cause = exc.__cause__
-            if isinstance(cause, TypeError):  # names types, not values: "Object of type set
-                message += f": {cause}"  # is not JSON serializable" (Q6-6)
+            # These name types, not values: "Object of type set is not JSON serializable" (Q6-6).
+            if isinstance(cause, TypeError | FractionError):
+                message += f": {cause}"
             return DatabaseError(message, sql=sql, original=exc)
         case asyncpg.PostgresError() if (exc.sqlstate or "").startswith("22"):
             # SQLSTATE class 22 (data exception) messages quote the bad value, e.g.
@@ -222,6 +227,37 @@ def _translate(exc: Exception, sql: str, server: int | None = None) -> Exception
     return mapped
 
 
+_HIDDEN = "(value hidden)"
+
+
+def _texts(values: Iterable[object]) -> Iterator[str]:
+    for value in values:
+        if isinstance(value, str):
+            yield value
+        elif isinstance(value, list | tuple | set | frozenset):
+            yield from _texts(cast(Iterable[object], value))
+
+
+def _hide_values(message: str, sql: str, params: Iterable[object]) -> str:
+    """``message`` without the text parameters the server quoted in it, whole or in pieces:
+    'syntax error in tsquery: "..."', 'relation "..." does not exist' for a ``::regclass``.
+    What the SQL text (shown anyway) also holds stays, such as a missing table's name.
+
+    Not complete: a function's own RAISE can show a number, or a changed or short text."""
+    texts = {text for text in _texts(params) if text and text not in sql}
+    for text in sorted(texts, key=len, reverse=True):
+        if len(text) > 3 and text in message:
+            message = re.sub(rf"(?<!\w){re.escape(text)}(?!\w)", _HIDDEN, message)
+    lowered = [text.lower() for text in texts]
+
+    def quoted(match: re.Match[str]) -> str:
+        piece = match[1]
+        hide = piece not in sql and any(piece.lower() in text for text in lowered)
+        return f'"{_HIDDEN}"' if hide else match[0]
+
+    return re.sub(r'"([^"]+)"', quoted, message)
+
+
 def _aborted(phase: str) -> DatabaseError:
     return DatabaseError(
         "a statement in this transaction failed and its error was caught, so PostgreSQL "
@@ -242,6 +278,126 @@ def _rowcount(status: str) -> int:
     # Command tags: "INSERT 0 3", "UPDATE 2", "DELETE 1", "SELECT 5"
     last = status.rsplit(" ", 1)[-1]
     return int(last) if last.isdigit() else 0
+
+
+class FractionError(ValueError):
+    """A fraction next to an integer parameter: asyncpg would cut it to a whole number."""
+
+
+def _whole(value: float | Decimal, whole: int) -> int:
+    if whole != value:
+        kind = "float" if isinstance(value, float) else "Decimal"
+        raise FractionError(
+            f"PostgreSQL expects an integer here, and a {kind} with a fraction would be cut to "
+            "a whole number. Cast it in the SQL: {}::numeric"
+        )
+    return whole
+
+
+# asyncpg encodes an integer parameter with int(value), which cut Decimal("2.5") to 2. Sent
+# as one of these, a fraction is refused by that int() and by nothing else: numeric, float
+# and json parameters read them as the plain value. So the check costs nothing for ints, and
+# needs no look at the parameter types (elements of arrays, ranges, composites, domains).
+class _Float(float):
+    __slots__: tuple[str, ...] = ()
+
+    @override
+    def __int__(self) -> int:
+        return _whole(self, super().__int__())
+
+
+class _Decimal(Decimal):
+    __slots__: tuple[str, ...] = ()
+
+    @override
+    def __int__(self) -> int:
+        return _whole(self, super().__int__())
+
+
+class _Attributes(dict[object, object]):
+    """A dict parameter: a composite's attributes, or a json document (left as it is)."""
+
+    @override
+    def __getitem__(self, key: object, /) -> object:  # how asyncpg reads a composite's
+        return _checked(super().__getitem__(key))
+
+
+# Types that cannot hold a fraction, by far the most common: checked at C speed.
+_NO_FRACTION: frozenset[type] = frozenset(
+    {int, str, bool, type(None), bytes, dt.date, dt.datetime, dt.time, dt.timedelta, uuid.UUID}
+)
+_FLOATS: frozenset[type] = frozenset({float})
+_SCALARS = _NO_FRACTION | {float, Decimal}
+_MAX_ATTRIBUTES = 1664  # of a composite type
+
+
+def _checked_all(values: Sequence[object]) -> Sequence[object]:
+    """``values`` with each float and Decimal, also inside containers, as one that is never
+    cut to an integer. The same object if there is none."""
+    if _NO_FRACTION.issuperset(map(type, values)):
+        return values
+    if _FLOATS.issuperset(map(type, values)):  # the same, 3 times faster
+        return [*map(_Float, cast(Sequence[float], values))]
+    return [_checked(value) for value in values]
+
+
+def _checked(value: object) -> object:
+    kind = type(value)
+    if kind in _NO_FRACTION:
+        return value
+    match value:
+        case float():
+            return _Float(value)
+        case Decimal():
+            return _Decimal(value)
+        case list():
+            return _checked_list(cast(list[object], value))
+        case tuple():
+            fields = cast(tuple[object, ...], value)
+            checked = _checked_all(fields)
+            if checked is fields:
+                return fields
+            # A named tuple or a Point stays one, for a codec that reads its fields.
+            return cast(object, tuple.__new__(cast(type[tuple[object, ...]], kind), checked))  # pyright: ignore[reportUnknownMemberType]
+        case dict():
+            return _Attributes(cast(dict[object, object], value))
+        case asyncpg.Range():
+            bounds = cast("asyncpg.Range[Decimal]", value)  # or of any other type
+            if bounds.isempty:
+                return bounds
+            return asyncpg.Range(
+                cast(Decimal, _checked(bounds.lower)),
+                cast(Decimal, _checked(bounds.upper)),
+                lower_inc=bounds.lower_inc,
+                upper_inc=bounds.upper_inc,
+            )
+        case Set() | ValuesView() | collections.deque():
+            elements = list(cast(Iterable[object], value))
+            guarded = _checked_list(elements)
+            return value if guarded is elements else guarded  # pyright: ignore[reportUnknownVariableType]
+        case asyncpg.Record():
+            return tuple(_checked_all(cast(tuple[object, ...], tuple(value.values()))))
+        case Real() if not isinstance(value, Integral) and -(2**63) < value < 2**63:  # type: ignore[operator]  # pyright: ignore[reportOperatorIssue]
+            return _Float(value)  # a Fraction, numpy's float32
+        case _ if callable(tolist := getattr(value, "tolist", None)):  # a numpy array
+            items: object = tolist()
+            same = _checked(items)
+            return value if same is items else same
+        case _:
+            return value
+
+
+def _checked_list(values: list[object]) -> Sequence[object]:
+    if len(values) <= _MAX_ATTRIBUTES or not _SCALARS.issuperset(map(type, values)):
+        return _checked_all(values)
+    if _NO_FRACTION.issuperset(map(type, values)):
+        return values
+    # Longer than any composite, so an array: its elements have one type, and the first
+    # fraction is refused for all.
+    for at, value in enumerate(values):
+        if isinstance(value, float | Decimal) and value % 1 != 0:
+            return [*values[:at], _checked(value), *values[at + 1 :]]
+    return values
 
 
 def _float_text(value: float) -> str:
@@ -283,8 +439,41 @@ _PARAM_OR_QUOTED = re.compile(
 )
 
 
+def _quoted(name: str) -> str:
+    return '"' + name.replace('"', '""') + '"'
+
+
 def _qualified(schema: str, name: str) -> str:
-    return ".".join('"' + part.replace('"', '""') + '"' for part in (schema, name))
+    return f"{_quoted(schema)}.{_quoted(name)}"
+
+
+# asyncpg's error for a value in a later executemany() set: earlier ones may have been sent.
+_SENT_SOME = re.compile(r"invalid input for query argument \$\d+ in element #[1-9]")
+
+# What the server says of a parameter whose cached type no longer fits (text next to a
+# column that became an enum), but also of a plain mistake in the SQL or a value.
+_WRONG_TYPE = (asyncpg.DatatypeMismatchError, asyncpg.UndefinedFunctionError)
+_WRONG_VALUE = (
+    asyncpg.InvalidTextRepresentationError,
+    asyncpg.InvalidBinaryRepresentationError,
+)
+
+
+def _refused_type(exc: asyncpg.PostgresError) -> bool:
+    """``_WRONG_TYPE`` or ``_WRONG_VALUE`` raised before the statement ran: with no context
+    (a function's error has one), or while reading a parameter."""
+    context = str(exc.context or "")
+    if isinstance(exc, _WRONG_VALUE):
+        return context.startswith("unnamed portal parameter $")
+    return isinstance(exc, _WRONG_TYPE) and not context
+
+
+def _outdated(exc: BaseException | None) -> bool:
+    """Whether the server refused a cached statement that a schema change may have outdated."""
+    return isinstance(exc, (pg.InvalidCachedStatementError, *_WRONG_TYPE, *_WRONG_VALUE)) or (
+        isinstance(exc, asyncpg.InternalServerError)
+        and str(exc).startswith("cache lookup failed for type")
+    )
 
 
 class PostgresConnection:
@@ -297,29 +486,67 @@ class PostgresConnection:
         self.dirty = False
         self._savepoint_ids = itertools.count(1)
 
-    def _translate(self, exc: Exception, sql: str) -> Exception:
+    def _translate(self, exc: Exception, sql: str, params: Iterable[object] = ()) -> Exception:
         try:
             server = self._conn.get_server_version().major
         except Exception:  # a detached pool proxy: the version is not needed then
             server = None
-        return _translate(exc, sql, server)
+        error = _translate(exc, sql, server)
+        if isinstance(exc, asyncpg.PostgresError) and isinstance(error, DatabaseError):
+            tail = f"\nSQL: {sql}"
+            error.args = (_hide_values(str(error).removesuffix(tail), sql, params) + tail,)
+        return error
 
-    async def _fresh[R](self, run: Callable[[], Awaitable[R]]) -> R:
-        """``run()``, again once if the connection's cached plans named a type that is gone.
+    async def _reload_if_stale(self, sql: str, timeout: float | None = None) -> bool:
+        """Whether the connection's cached statement for ``sql`` has other types than the
+        server gives it now (a column's type was changed); its caches are cleared then."""
+        prepare = cast(
+            Callable[..., Awaitable[PreparedStatement]],
+            self._conn._prepare,  # type: ignore[attr-defined]  # pyright: ignore[reportAttributeAccessIssue]
+        )
+        now = await prepare(sql, name="", timeout=timeout)
+        if not self._conn._stmt_cache_enabled:  # type: ignore[attr-defined]
+            return False  # prepared anew each time
+        cached = await prepare(sql, use_cache=True, timeout=timeout)
+        if (now.get_parameters(), now.get_attributes()) == (
+            cached.get_parameters(),
+            cached.get_attributes(),
+        ):
+            return False
+        await self._conn.reload_schema_state()
+        return True
+
+    async def _fresh[R](self, sql: str, run: Callable[[], Awaitable[R]]) -> R:
+        """``run()``, again once if the connection's cached plans were outdated by a schema
+        change. It never runs a statement twice: the first try failed before it ran.
 
         A migration that creates a type again (an enum's values removed or reordered) leaves
         every open connection with prepared statements for the old type; before PostgreSQL
         17 each fails with "cache lookup failed for type" until the app restarts (H15-1).
         The caches are cleared and the statement runs again, unless in a transaction (it is
-        aborted then: the next one works)."""
+        aborted then: the next one works).
+
+        A changed column type leaves statements whose parameters have the old one: a value
+        the old type cannot hold fails here, before it is sent, so the statement can run
+        again in a transaction too; or the server refuses the old type."""
         try:
             return await run()
-        except asyncpg.InternalServerError as exc:
-            if not str(exc).startswith("cache lookup failed for type"):
+        except asyncpg.PostgresError as exc:
+            unsent = isinstance(exc, asyncpg.DataError) and not exc.message
+            if not unsent and not _outdated(exc):
                 raise
-            await self._conn.reload_schema_state()
-            if self._conn.is_in_transaction():
+            if _SENT_SOME.match(str(exc)) if unsent else self._conn.is_in_transaction():
+                await self._conn.reload_schema_state()  # the next one works
                 raise
+            if unsent or isinstance(exc, (*_WRONG_TYPE, *_WRONG_VALUE)):
+                try:
+                    stale = await self._reload_if_stale(sql)
+                except Exception:  # an aborted transaction, several statements, a mistake
+                    stale = False
+                if not stale or not (unsent or _refused_type(exc)):
+                    raise
+            else:
+                await self._conn.reload_schema_state()
         return await run()
 
     async def fetch(
@@ -331,20 +558,24 @@ class PostgresConnection:
         session_safe: bool = False,
     ) -> list[Row]:
         self.dirty |= not session_safe
+        values = _checked_all(params)
         try:
-            return list(await self._fresh(lambda: self._conn.fetch(sql, *params, timeout=timeout)))
+            return list(
+                await self._fresh(sql, lambda: self._conn.fetch(sql, *values, timeout=timeout))
+            )
         except Exception as exc:
-            raise self._translate(exc, sql) from None
+            raise self._translate(exc, sql, params) from None
 
     async def fetch_dicts(
         self, sql: str, params: Sequence[object], timeout: float | None = None
     ) -> list[dict[str, object]]:
         self.dirty = True
+        values = _checked_all(params)
         try:
-            rows = await self._fresh(lambda: self._conn.fetch(sql, *params, timeout=timeout))
+            rows = await self._fresh(sql, lambda: self._conn.fetch(sql, *values, timeout=timeout))
             return [dict(record) for record in rows]
         except Exception as exc:
-            raise self._translate(exc, sql) from None
+            raise self._translate(exc, sql, params) from None
 
     async def execute(
         self,
@@ -355,21 +586,27 @@ class PostgresConnection:
         session_safe: bool = False,
     ) -> int:
         self.dirty |= not session_safe
+        values = _checked_all(params)
         try:
-            status = await self._fresh(lambda: self._conn.execute(sql, *params, timeout=timeout))
+            status = await self._fresh(
+                sql, lambda: self._conn.execute(sql, *values, timeout=timeout)
+            )
             return _rowcount(status)
         except Exception as exc:
-            raise self._translate(exc, sql) from None
+            raise self._translate(exc, sql, params) from None
 
     async def executemany(
         self, sql: str, params: Sequence[Sequence[object]], timeout: float | None = None
     ) -> int:
         self.dirty = True
+        # A list, not a generator: asyncpg reads it again when it prepares anew. One that is
+        # not a sequence is left to asyncpg, which names it in its error.
+        sets = [_checked_all(p) if hasattr(p, "__len__") else p for p in params]
         try:
             # asyncpg pipelines these in as few round trips as it can.
-            await self._fresh(lambda: self._conn.executemany(sql, params, timeout=timeout))
+            await self._fresh(sql, lambda: self._conn.executemany(sql, sets, timeout=timeout))
         except Exception as exc:
-            raise self._translate(exc, sql) from None
+            raise self._translate(exc, sql, params) from None
         return len(params)
 
     @asynccontextmanager
@@ -432,6 +669,8 @@ class PostgresConnection:
             pg.InternalClientError,
             OSError,
         ) as exc:
+            if exc is body_error:
+                raise  # the body's own error, and the rollback worked
             if body_error is not None:
                 # The rollback after the body's error failed: the body's error is the one
                 # that matters; the failed rollback is a note on it (C13).
@@ -450,12 +689,16 @@ class PostgresConnection:
     ) -> AsyncGenerator[list[Row]]:
         # A protocol-level portal: it ends with the transaction, so it needs no reset.
         self.dirty |= not session_safe
+        values = _checked_all(params)
         try:
-            cursor = await self._fresh(lambda: self._conn.cursor(sql, *params, timeout=timeout))
+            # Prepared anew, unnamed: a cached statement (asyncpg's, or PgBouncer's for a
+            # named one) made every stream() fail once a column's type had changed.
+            statement = await self._conn.prepare(sql, name="", timeout=timeout)
+            cursor = await statement.cursor(*values, timeout=timeout)
             while batch := await cursor.fetch(batch_size, timeout=timeout):
                 yield list(batch)
         except Exception as exc:
-            raise self._translate(exc, sql) from None
+            raise self._translate(exc, sql, params) from None
 
     async def _inline(self, sql: str, params: Sequence[object]) -> str:
         """``sql`` with each ``$n`` replaced by its value as a quoted literal. Like asyncpg's
@@ -466,7 +709,7 @@ class PostgresConnection:
                 "copy_to() with values takes SQL without comments, dollar quotes, "
                 "backslashes or unclosed quotes; pass the values in the query text instead"
             )
-        statement = await self._conn.prepare(sql)
+        statement = await self._conn.prepare(sql, name="")
         literals: list[str | None] = []
         casts: list[str] = []
         values: list[object] = []
@@ -498,6 +741,36 @@ class PostgresConnection:
         records: Iterable[Sequence[object]],
         timeout: float | None = None,
     ) -> int:
+        # In one transaction: preparing the lookup of the column types locks the table, so
+        # they cannot change before the rows, encoded as those types, are stored.
+        try:
+            if self._conn.is_in_transaction():
+                return await self._copy_records(table, schema, columns, records, timeout)
+            await self._conn.execute("BEGIN", timeout=timeout)
+            try:
+                count = await self._copy_records(table, schema, columns, records, timeout)
+            except BaseException:
+                if self._conn._protocol._is_cancelling():  # type: ignore[attr-defined]
+                    # As Pool.release(): the server may never acknowledge the cancel.
+                    self._conn.terminate()
+                else:
+                    with suppress(Exception):  # the COPY's error is the one that matters
+                        await self._conn.execute("ROLLBACK", timeout=timeout)
+                raise
+            await self._conn.execute("COMMIT", timeout=timeout)
+            return count
+        except (asyncpg.PostgresError, asyncpg.InterfaceError, pg.InternalClientError) as exc:
+            # BEGIN or COMMIT: _copy_records() translates its own.
+            raise self._translate(exc, f"COPY {table} FROM STDIN") from None
+
+    async def _copy_records(
+        self,
+        table: str,
+        schema: str | None,
+        columns: Sequence[str],
+        records: Iterable[Sequence[object]],
+        timeout: float | None,
+    ) -> int:
         sql = f"COPY {table} FROM STDIN"
         # Errors of the rows themselves (a file read that fails, a row the checks reject) are
         # raised as they are, as in copy_out (G01): mapped, an OSError looked like a lost
@@ -506,12 +779,18 @@ class PostgresConnection:
 
         def read() -> Iterator[Sequence[object]]:
             try:
-                yield from records
+                for record in records:
+                    yield _checked_all(record)
             except Exception as exc:
                 input_errors.append(exc)
                 raise
 
+        # The lookup asyncpg caches, in its exact words. Its types were kept after an ALTER
+        # TABLE, and COPY stored the bytes of the old type: 1500 became 7.4e-321.
+        target = _quoted(table) if schema is None else _qualified(schema, table)
+        lookup = f"SELECT {', '.join(map(_quoted, columns))} FROM {target} LIMIT 1"
         try:
+            await self._reload_if_stale(lookup, timeout)
             status = await self._conn.copy_records_to_table(
                 table, records=read(), columns=columns, schema_name=schema, timeout=timeout
             )
@@ -567,7 +846,8 @@ class PostgresConnection:
             # (asyncpg's own version also replaced "$1" inside quoted text).
             if params:
                 async with asyncio.timeout(timeout):
-                    query = await self._inline(sql, params)
+                    values = _checked_all(params)
+                    query = await self._fresh(sql, lambda: self._inline(sql, values))
             else:
                 query = sql
             status = await self._conn.copy_from_query(
@@ -578,7 +858,7 @@ class PostgresConnection:
         except Exception as exc:
             if output_errors:
                 raise output_errors[0] from None
-            raise self._translate(exc, sql) from None
+            raise self._translate(exc, sql, params) from None
         finally:
             if file is not None:
                 file.close()
@@ -769,9 +1049,13 @@ class _Acquire:
         start = time.perf_counter()
         taken = self._pool.take()  # an idle connection: no waiting on the event loop
         if taken is None:
+            limit = asyncio.timeout(self._driver.acquire_timeout)
             try:
-                taken = await self._pool.acquire(self._driver.acquire_timeout)
+                async with limit:
+                    taken = await self._pool.acquire(None)
             except TimeoutError:
+                if not limit.expired():
+                    raise  # an on_connect hook's own
                 # Every connection stayed busy (or a new one did not open) for that long (R9).
                 error = DbConnectionError(
                     "could not get a connection in time: all "
@@ -780,10 +1064,13 @@ class _Acquire:
                 )
                 error.lost = False
                 raise error from None
-            except (OSError, asyncpg.PostgresError, asyncpg.InterfaceError) as exc:
+            except DbConnectionError as failed:  # a new connection could not be opened
+                failed.lost = False  # the pooled connections are fine (C12)
+                raise
+            except asyncpg.InterfaceError as exc:
                 # InterfaceError: "pool is closed", for a view kept after Database.close() (C18).
                 error = DbConnectionError(f"could not acquire a connection: {exc}")
-                error.lost = False  # the pooled connections are fine (C12)
+                error.lost = False
                 raise error from exc
         conn, self._generation = taken
         self._conn = cast(_PoolConnection, conn)
@@ -892,6 +1179,41 @@ def _is_closed(conn: asyncpg.Connection) -> bool:
         return True
 
 
+async def _connect(
+    url: str,
+    *,
+    timeout: float,
+    command_timeout: float | None = None,
+    statement_cache_size: int,
+    server_settings: Mapping[str, str] | None,
+    connection_class: type[asyncpg.Connection] = asyncpg.Connection,
+) -> asyncpg.Connection:
+    """``asyncpg.connect()`` with its errors translated here, around nothing else: an
+    ``on_connect`` hook can raise the same types, and its error must reach the user."""
+    try:
+        return await asyncpg.connect(
+            url,
+            timeout=timeout,  # asyncpg's default waits 60 s on a hung server (R7)
+            command_timeout=command_timeout,
+            statement_cache_size=statement_cache_size,
+            server_settings=None if server_settings is None else dict(server_settings),
+            connection_class=connection_class,
+        )
+    except (asyncpg.ClientConfigurationError, ValueError) as exc:
+        # A bad option (sslmode), or asyncpg's own URL parser ("bad query field") with
+        # pieces of the URL in its message (R7-2): raised below, outside this block, so
+        # the parser's error is not kept as __context__ either.
+        malformed = _malformed(url, exc)
+    except (OSError, asyncpg.PostgresError, asyncpg.InterfaceError, TimeoutError) as exc:
+        # The URL is left out on purpose: it may contain a password.
+        error = DbConnectionError(f"could not connect: {type(exc).__name__}: {exc}")
+        # A wrong password or a missing database does not fix itself: the caller's
+        # retry loop must not sleep and try again (R4).
+        error.retryable = _retryable(exc)
+        raise error from exc
+    raise malformed
+
+
 # How long listen() waits for its test notification when connected through a pooler.
 _PROBE_TIMEOUT = 2.0
 
@@ -946,15 +1268,15 @@ class _Listener[T]:
             conn.add_termination_listener(self._on_lost)
             if await _behind_pooler(conn):
                 await self._check_delivery(conn)
-        except MizzleError:
+        except BaseException as exc:
             conn.terminate()
-            raise
-        except Exception as exc:
-            conn.terminate()
+            # What it was sent goes with it: kept, it filled the queue of the next one, whose
+            # Reconnected already says that notifications were missed.
+            self._queue.clear()
+            self._overflow = False
+            if isinstance(exc, MizzleError) or not isinstance(exc, Exception):
+                raise
             raise _translate(exc, "LISTEN") from None
-        except BaseException:
-            conn.terminate()
-            raise
         finally:
             self._starting = None
         return conn
@@ -1120,12 +1442,12 @@ class PostgresDriver:
                 await on_connect(PostgresConnection(conn))
 
         async def open_pooled() -> asyncpg.Connection:
-            conn = await asyncpg.connect(
+            conn = await _connect(
                 url,
-                timeout=connect_timeout,  # asyncpg's default waits 60 s on a hung server (R7)
+                timeout=connect_timeout,
                 command_timeout=query_timeout,
                 statement_cache_size=statement_cache_size,
-                server_settings=None if server_settings is None else dict(server_settings),
+                server_settings=server_settings,
                 connection_class=_PoolConnection,
             )
             try:
@@ -1145,52 +1467,28 @@ class PostgresDriver:
             max_size=pool_size,
             max_idle=max_idle,
         )
-        try:
-            await pool.start()
-        except (asyncpg.ClientConfigurationError, ValueError) as exc:
-            # A bad option (sslmode), or asyncpg's own URL parser ("bad query field") with
-            # pieces of the URL in its message (R7-2): raised below, outside this block, so
-            # the parser's error is not kept as __context__ either.
-            malformed = _malformed(url, exc)
-        except (OSError, asyncpg.PostgresError, TimeoutError) as exc:
-            # The URL is left out on purpose: it may contain a password.
-            error = DbConnectionError(f"could not connect: {type(exc).__name__}: {exc}")
-            # A wrong password or a missing database does not fix itself: the caller's
-            # retry loop must not sleep and try again (R4).
-            error.retryable = _retryable(exc)
-            raise error from exc
-        else:
+        await pool.start()
 
-            async def connect_one(target: str | None) -> asyncpg.Connection:
-                """One connection outside the pool, set up as the pool's are."""
-                link = target or url
-                _check_url(link)  # listen(url=...) skips connect()'s check otherwise
-                try:
-                    conn = await asyncpg.connect(
-                        link,
-                        timeout=connect_timeout,
-                        statement_cache_size=statement_cache_size,
-                        server_settings=None if server_settings is None else dict(server_settings),
-                    )
-                except (asyncpg.ClientConfigurationError, ValueError) as exc:
-                    bad_url = _malformed(link, exc)
-                except (OSError, asyncpg.PostgresError, TimeoutError) as exc:
-                    error = DbConnectionError(f"could not connect: {type(exc).__name__}: {exc}")
-                    error.retryable = _retryable(exc)
-                    raise error from exc
-                else:
-                    try:
-                        await _init_connection(conn)
-                        if on_connect is not None:
-                            await on_connect(PostgresConnection(conn))
-                    except BaseException:
-                        conn.terminate()
-                        raise
-                    return conn
-                raise bad_url  # outside the except: the parser's error may quote the URL
+        async def connect_one(target: str | None) -> asyncpg.Connection:
+            """One connection outside the pool, set up as the pool's are."""
+            link = target or url
+            _check_url(link)  # listen(url=...) skips connect()'s check otherwise
+            conn = await _connect(
+                link,
+                timeout=connect_timeout,
+                statement_cache_size=statement_cache_size,
+                server_settings=server_settings,
+            )
+            try:
+                await _init_connection(conn)
+                if on_connect is not None:
+                    await on_connect(PostgresConnection(conn))
+            except BaseException:
+                conn.terminate()
+                raise
+            return conn
 
-            return cls(pool, acquire_timeout, connect_one)
-        raise malformed
+        return cls(pool, acquire_timeout, connect_one)
 
     def acquire(self) -> _Acquire:
         return _Acquire(self._pool, self)

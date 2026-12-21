@@ -165,8 +165,26 @@ Some values read as a close Python value, so writing it back changes what is sto
 
 A `placeholder()` compared with an expression that has no column of its own
 (`T.n + 1`, `count()`) takes the expression's type from PostgreSQL. A fraction bound to it
-next to integer arithmetic is cut to a whole number. Compare with the column itself, or
-cast the placeholder: `cast(placeholder("x"), numeric())`.
+next to integer arithmetic raises `DatabaseError`. Cast the placeholder:
+`cast(placeholder("x"), numeric())`. A value in `sql()`, `func()` or `executemany()` gets
+its type the same way: write `sql("{} > {}::numeric", T.n, 2.5)`.
+
+## A column type changed under a running app
+
+An open connection keeps prepared statements for up to five minutes. After a migration
+changes a column's type, mizzle prepares a statement again when a value does not fit the old
+type. A value the old type does take is still converted to it first: a `float` written to a
+column changed from `real` to `double precision` keeps only `real` precision, and a
+`datetime` written to one changed from `date` to `timestamp` loses its time. After such a
+change, restart the app or run `await db.driver.expire_connections()`. `copy_into()` and
+`stream()` always use the current types.
+
+With `statement_cache_size=0`, each statement asks for its types just before it runs, outside
+a transaction. Pause writes while a migration changes a type to one of the same size
+(`bigint` to `double precision`): a write that lands between the two could be misread.
+
+Inside your own transaction, a statement the server refuses because of the change ("cached
+plan must not change result type") aborts the transaction, and the next one works.
 
 ## Savepoints belong to one task
 
