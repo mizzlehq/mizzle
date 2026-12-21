@@ -194,6 +194,7 @@ async def test_cancelled_shutdown_closes_all_drivers() -> None:
         ("connect_timeout", None),
         ("acquire_timeout", True),
         ("query_timeout", "2"),
+        ("reset_connections", "Always"),
     ],
 )
 async def test_connection_settings_checked_before_opening(name: str, value: object) -> None:

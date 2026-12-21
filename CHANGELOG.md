@@ -36,6 +36,12 @@
   dropped notification and closes cleanly; `time` 24:00 gives a clear error.
 - Fixed: `.mizzle` reads `$$` strings, `/* */` comments and `E''` strings
   inside `( )`.
+- Fixed: `.mizzle` view columns are NOT NULL unless marked `?`; `@ops` goes on
+  each expression key, before `DESC`; a quoted enum default must be a label;
+  SQLite schemas are pulled without `main.` and PostgreSQL-only parts are
+  refused at their line; `@storage(strict)` is refused for PostgreSQL.
+- Fixed: `Database.connect()` refuses a `reset_connections` other than
+  `"auto"` or `"always"`.
 - Fixed: the Studio console runs a statement once; Add column can add a
   primary key.
 - Fixed: `pull` and `push` leave tables with no columns alone; `drop` works

@@ -396,7 +396,7 @@ def _add_view(
     for column in info.columns.values():
         name = column.db_name(casing)
         snap["columns"][name] = ColumnSnap(
-            name=name, type=dialect.column_type(column), not_null=False, default=None
+            name=name, type=dialect.column_type(column), not_null=not column.nullable, default=None
         )
     for constraint in view.config():
         if not isinstance(constraint, Index) or not view.__materialized__:

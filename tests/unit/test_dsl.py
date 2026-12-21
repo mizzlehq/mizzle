@@ -1077,3 +1077,131 @@ def test_negative_numeric_scale_round_trips_as_decimal(tmp_path: Path) -> None:
 
 def test_custom_negative_modifier_keeps_its_quoting() -> None:
     round_trip(to_snapshot("table t { a `amount(4,-1)` }"))
+
+
+def test_view_columns_are_not_null_unless_marked(tmp_path: Path) -> None:
+    # L1: NOT NULL (the default) was lost, so `?` changed nothing.
+    source = (
+        "table t {\n  id   integer @id\n  name text?\n}\n\n"
+        "view v {\n  id   integer\n  name text?\n} as (\n  SELECT id, name FROM t\n)\n"
+    )
+    snap = to_snapshot(source)
+    columns = snap.get("views", {})["public.v"]["columns"]
+    assert (columns["id"]["not_null"], columns["name"]["not_null"]) == (True, False)
+    python = to_python(source)
+    assert "id = integer().not_null()" in python and "name = text()\n" in python
+    assert to_mizzle(snap) == source
+    out = tmp_path / "views.py"
+    out.write_text(python)
+    assert build_snapshot(tables_of(out), dialect).get("views") == snap.get("views")
+
+
+def test_view_nullability_changes_no_migration() -> None:
+    # A journal written before L1 recorded every view column as nullable.
+    from mizzle.kit.diff import diff, no_renames
+
+    source = "table t {\n  id integer @id\n}\nview v {\n  id integer\n} as (SELECT id FROM t)\n"
+    new = to_snapshot(source)
+    old = to_snapshot(source.replace("id integer\n} as", "id integer?\n} as"))
+    assert not dialect.render(diff(old, new, no_renames))
+
+
+@pytest.mark.parametrize(
+    "keys, ops, expected",
+    [
+        ("a DESC", "text_pattern_ops", "a text_pattern_ops DESC"),
+        ("lower(a), b", "text_pattern_ops", "lower(a) text_pattern_ops, b text_pattern_ops"),
+        ("lower(a), b", "text_pattern_ops, default", "lower(a) text_pattern_ops, b"),
+        (
+            "a DESC NULLS LAST, coalesce(a, ','), b",
+            "default, text_pattern_ops, varchar_pattern_ops",
+            "a DESC NULLS LAST, coalesce(a, ',') text_pattern_ops, b varchar_pattern_ops",
+        ),
+        ("(a || 'x')", "text_pattern_ops", "(a || 'x') text_pattern_ops"),
+    ],
+)
+def test_ops_go_on_each_expression_key(keys: str, ops: str, expected: str) -> None:
+    # L2: @ops went after the whole key list, after DESC, or on the last key only.
+    source = f'table t {{\n  a text\n  b text\n  @@index({keys}) @ops({ops}) @name("x")\n}}'
+    assert to_snapshot(source)["tables"]["public.t"]["indexes"]["x"].get("expression") == expected
+
+
+def test_ops_count_must_match_expression_keys() -> None:
+    source = 'table t {\n  a text\n  @@index(lower(a), a) @ops(a_ops, b_ops, c_ops) @name("x")\n}'
+    with pytest.raises(SchemaError, match=r"x\.mizzle:3: index 'x': 2 keys but 3 opclasses"):
+        to_snapshot(source, "x.mizzle")
+
+
+def test_pulled_sqlite_schema_has_no_main_prefix() -> None:
+    # L3: pull wrote `table main.u` and `-> main.u.id`, which read back as a schema "main".
+    source = (
+        "table u {\n  id integer @id\n}\n\n"
+        "table t {\n  id integer @id\n  u  integer -> u.id\n"
+        "  v  integer\n  w  integer\n  @@foreign_key(v, w) -> t(id, u)\n}\n"
+    )
+    snap = to_snapshot(source, dialect="sqlite")
+    text = to_mizzle(snap)
+    assert "main." not in text
+    assert to_snapshot(text, dialect="sqlite")["tables"] == snap["tables"]
+
+
+@pytest.mark.parametrize("default", ['"nope"', "'nope'"])
+def test_quoted_enum_default_must_be_a_label(default: str) -> None:
+    # L4: "nope" skipped the label check.
+    source = f'enum status {{ open, "on hold" }}\ntable t {{\n  s status @default({default})\n}}'
+    with pytest.raises(SchemaError, match=r"x\.mizzle:3: 'nope' is not a value of enum 'status'"):
+        to_snapshot(source, "x.mizzle")
+
+
+@pytest.mark.parametrize("default", ['"on hold"', "'on hold'", "open"])
+def test_quoted_enum_default_is_the_member(default: str) -> None:
+    source = f'enum status {{ open, "on hold" }}\ntable t {{\n  s status @default({default})\n}}'
+    value = default.strip("\"'")
+    assert to_snapshot(source)["tables"]["public.t"]["columns"]["s"]["default"] == f"'{value}'"
+
+
+@pytest.mark.parametrize(
+    "storage, dialect_name, message",
+    [
+        ("strict: true", "postgresql", "x.mizzle:1: @storage(strict): not a PostgreSQL"),
+        ("without_rowid: true", "postgresql", "x.mizzle:1: @storage(without_rowid): not a"),
+        ("fillfactor: 70", "sqlite", "x.mizzle:1: @storage(fillfactor): not a SQLite"),
+    ],
+)
+def test_storage_options_belong_to_their_dialect(
+    storage: str, dialect_name: str, message: str
+) -> None:
+    # L5: @storage(strict: true) made WITH (strict=true) for PostgreSQL.
+    source = f"table t @storage({storage}) {{\n  id integer @id\n}}"
+    with pytest.raises(SchemaError) as exc:
+        to_snapshot(source, "x.mizzle", dialect=dialect_name)
+    assert str(exc.value).startswith(message)
+
+
+@pytest.mark.parametrize(
+    "source, message",
+    [
+        ("table t {\n  id int @id\n}\nenum e { a }", "x.mizzle:4: enum 'e': SQLite has no enums"),
+        ("table t {\n  id int @id\n}\nrole app", "x.mizzle:4: role 'app': SQLite has no roles"),
+        ("table t {\n  id int @id\n  @@rls\n}", "x.mizzle:3: @@rls: SQLite has no row-level"),
+        ("table t {\n  id int @id\n  @@policy(p)\n}", "x.mizzle:3: @@policy: SQLite has no"),
+        ("table t {\n  id int @id\n  a text[]\n}", "x.mizzle:3: column 'a': SQLite has no array"),
+        ("table s.t {\n  id int @id\n}", "x.mizzle:1: SQLite has no schema 's', only main"),
+        ("table t {\n  id int @id\n}\nview v {\n  id int\n} as (SELECT 1)", "x.mizzle:4: SQLite"),
+        ("table t @unlogged {\n  id int @id\n}", "x.mizzle:1: @unlogged is PostgreSQL only"),
+        ("table t {\n  id int @identity\n}", "x.mizzle:2: @identity is PostgreSQL only"),
+        ("table t {\n  a int @unique(deferrable)\n}", "x.mizzle:2: @deferrable is PostgreSQL"),
+        ("table t {\n  a int\n  @@index(a) @using(gin)\n}", "x.mizzle:3: @using is PostgreSQL"),
+        ("table t {\n  a int\n  @@check(a > 0) @not_valid\n}", "x.mizzle:3: @not_valid is"),
+    ],
+)
+def test_sqlite_refuses_postgresql_features_at_their_line(source: str, message: str) -> None:
+    # L6: no line, or a misleading message ("supports only the main database" for an enum).
+    with pytest.raises(SchemaError) as exc:
+        to_snapshot(source, "x.mizzle", dialect="sqlite")
+    assert str(exc.value).startswith(message)
+
+
+def test_sqlite_takes_a_btree_index_by_name() -> None:
+    source = "table t {\n  a int\n  @@index(a) @using(btree)\n}"
+    assert to_snapshot(source, dialect="sqlite")["tables"]["main.t"]["indexes"]

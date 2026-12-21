@@ -529,7 +529,8 @@ class _SchemaWriter:
         lines = ["@final", f"class {cls}(View, {kw}):"]
         for cname, column in view["columns"].items():
             kwargs = self.name_kwarg(attrs[cname], cname)
-            lines.append(f"    {attrs[cname]} = {self.factory(column['type'], kwargs)}")
+            not_null = ".not_null()" if column["not_null"] else ""
+            lines.append(f"    {attrs[cname]} = {self.factory(column['type'], kwargs)}{not_null}")
         lines += [
             "",
             "    @classmethod",
