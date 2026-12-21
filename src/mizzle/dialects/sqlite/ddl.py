@@ -16,6 +16,11 @@ def names_sql(names: list[str]) -> str:
     return "(" + ", ".join(quote(n) for n in names) + ")"
 
 
+def expression(text: str) -> str:
+    # A trailing -- comment would swallow the closing parenthesis or semicolon.
+    return text + "\n" if "--" in text.rsplit("\n", 1)[-1] else text
+
+
 def column_sql(c: ColumnSnap, primary: str | None = None) -> str:
     if "identity" in c or "comment" in c:
         raise SchemaError("SQLite does not support identity clauses or column comments")
@@ -41,12 +46,12 @@ def column_sql(c: ColumnSnap, primary: str | None = None) -> str:
             limit = 2**63 if default.strip().startswith("-") else 2**63 - 1
             if len(digits) > 19 or int(digits) > limit:
                 raise SchemaError(f"{c['name']}: SQLite integer default must fit in signed 64 bits")
-        text += f" DEFAULT ({default})"
+        text += f" DEFAULT ({expression(default)})"
     if collation := c.get("collation"):
         text += f" COLLATE {quote(collation)}"
     if generated := c.get("generated"):
         mode = "STORED" if generated["stored"] else "VIRTUAL"
-        text += f" GENERATED ALWAYS AS ({generated['expression']}) {mode}"
+        text += f" GENERATED ALWAYS AS ({expression(generated['expression'])}) {mode}"
     return text
 
 
@@ -91,7 +96,7 @@ def create_table(table: TableSnap, *, strict: bool = False) -> str:
     for check in table["checks"].values():
         if check.get("not_valid"):
             raise SchemaError("SQLite cannot defer check validation")
-        parts.append(f"CONSTRAINT {quote(check['name'])} CHECK ({check['expression']})")
+        parts.append(f"CONSTRAINT {quote(check['name'])} CHECK ({expression(check['expression'])})")
     for fk in table["foreign_keys"].values():
         if fk["ref_schema"] != "main" or fk.get("not_valid"):
             raise SchemaError("unsupported SQLite foreign key")
@@ -142,8 +147,9 @@ def create_index(table: str, index: IndexSnap, *, strict: bool = False) -> str:
     if any(k in index for k in ("method", "opclasses", "options", "nulls_not_distinct")):
         raise SchemaError(f"unsupported SQLite index options on {index['name']}")
     unique = "UNIQUE " if index["unique"] else ""
-    keys = index.get("expression") or ", ".join(quote(n) for n in index["columns"])
-    tail = f" WHERE {index['where']}" if index["where"] else ""
+    keys = index.get("expression")
+    keys = expression(keys) if keys else ", ".join(quote(n) for n in index["columns"])
+    tail = f" WHERE {expression(index['where'])}" if index["where"] else ""
     guard = "" if strict else "IF NOT EXISTS "
     return (
         f"CREATE {unique}INDEX {guard}main.{quote(index['name'])} ON {quote(table)} ({keys}){tail}"

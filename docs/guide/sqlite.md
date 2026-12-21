@@ -62,7 +62,8 @@ and `json[dict[str, int]]()` for a typed JSON document stored as text. Use `date
 `timestamp()` for calendar dates and naive datetimes. `timestamp(tz=True)` accepts
 timezone-aware datetimes and returns them in UTC. `now()`, `.on_update_now()` and
 `@default(now())` in a schema file use SQLite's `CURRENT_TIMESTAMP`, which has second precision and is evaluated
-for each statement. `current_date()` returns a Python date in UTC.
+for each statement. On a `date` column, `@default(now())` uses `CURRENT_DATE`.
+`current_date()` returns a Python date in UTC.
 
 Use `get_field(document, "$.name")` to read a literal key named `$.name`. To read
 nested values, use `get_path(document, ["people", "0", "name"])`. On an array,
@@ -214,7 +215,9 @@ Connection settings such as PRAGMAs persist between queries.
 
 The migration kit manages tables and indexes in `main`. Use custom SQL for views
 and triggers. Pull reports these objects and a rebuild stops if an existing trigger
-would be lost. Views and triggers of other tables that use a rebuilt table keep working. Pull and rebuild also stop for definitions Mizzle cannot reproduce,
+would be lost. Views and triggers of other tables that use a rebuilt table keep working
+while the columns they use remain. A rebuild that drops or renames such a column stops
+and names the view or trigger: drop it and recreate it in a custom migration. Pull and rebuild also stop for definitions Mizzle cannot reproduce,
 including constraint-level `ON CONFLICT` policies, `PRIMARY KEY DESC`, and sort or
 collation modifiers inside a `UNIQUE` key. Use a custom migration for these tables.
 Virtual tables (FTS5, R*Tree) and attached databases are outside schema management:

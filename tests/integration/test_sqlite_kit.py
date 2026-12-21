@@ -930,3 +930,104 @@ def test_sqlite_virtual_tables_are_skipped(tmp_path: Path) -> None:
     assert "users" in pulled
     assert "docs" not in pulled
     assert "boxes" not in pulled
+
+
+def test_sqlite_trailing_comment_in_expressions(tmp_path: Path) -> None:
+    cli(tmp_path, "init", "--dialect", "sqlite")
+    path = tmp_path / "db/schema.py"
+    path.write_text("""from typing import override
+from mizzle import Constraint, Table, check, index, sql
+from mizzle.sqlite import integer, text
+class T(Table, name="t"):
+    id = integer().primary_key()
+    a = integer().default(sql("1 -- one"))
+    twice = integer().generated_always_as(sql("a * 2 -- twice"))
+    n = text()
+    @classmethod
+    @override
+    def config(cls) -> list[Constraint]:
+        return [
+            check("t_a", sql("a > 0 -- positive")),
+            index("t_big").on(cls.a).where(sql("a > 5 -- big")),
+        ]
+""")
+    cli(tmp_path, "generate")
+    cli(tmp_path, "migrate")
+    assert "up to date" in cli(tmp_path, "push", "--dry-run")
+    assert "No schema changes" in cli(tmp_path, "generate", "--sql")
+    path.write_text(path.read_text().replace("n = text()", 'n = text().default("x")'))
+    assert "rebuild_table_t" in cli(tmp_path, "generate")
+    cli(tmp_path, "migrate")
+    assert "No schema changes" in cli(tmp_path, "generate", "--sql")
+    cli(tmp_path, "migrate", db="fresh.db")
+    with sqlite3.connect(tmp_path / "data.db") as db:
+        db.execute("INSERT INTO t(id) VALUES (1)")
+        assert db.execute("SELECT a, twice, n FROM t").fetchall() == [(1, 2, "x")]
+    # A pulled baseline keeps the comment, and runs on an empty database.
+    with sqlite3.connect(tmp_path / "pulled.db") as db:
+        db.execute(
+            "CREATE TABLE p(id INTEGER PRIMARY KEY, q INTEGER DEFAULT (1 -- one\n),"
+            " CHECK (q > 0 -- positive\n))"
+        )
+    pulled = tmp_path / "pulled"
+    pulled.mkdir()
+    cli(pulled, "init", "--dialect", "sqlite")
+    (tmp_path / "pulled.db").rename(pulled / "data.db")
+    cli(pulled, "pull", "--update")
+    assert "No schema changes" in cli(pulled, "generate", "--sql")
+    cli(pulled, "migrate", db="fresh.db")
+    with sqlite3.connect(pulled / "fresh.db") as db:
+        db.execute("INSERT INTO p(id) VALUES (1)")
+        assert db.execute("SELECT q FROM p").fetchall() == [(1,)]
+
+
+@pytest.mark.parametrize(
+    "dependent",
+    [
+        "CREATE VIEW v AS SELECT name FROM parent",
+        "CREATE TRIGGER tg AFTER INSERT ON log BEGIN UPDATE parent SET name = new.msg; END",
+    ],
+)
+def test_sqlite_rebuild_refuses_to_break_views_and_triggers(tmp_path: Path, dependent: str) -> None:
+    cli(tmp_path, "init", "--dialect", "sqlite")
+    path = tmp_path / "db/schema.py"
+    path.write_text("""from mizzle import Table
+from mizzle.sqlite import integer, text
+class Parent(Table, name="parent"):
+    id = integer().primary_key()
+    name = text()
+class Log(Table, name="log"):
+    id = integer().primary_key()
+    msg = text()
+""")
+    cli(tmp_path, "generate")
+    cli(tmp_path, "migrate")
+    with sqlite3.connect(tmp_path / "data.db") as db:
+        db.execute("INSERT INTO parent VALUES (1, 'a')")
+        db.execute(dependent)
+    path.write_text(path.read_text().replace("    name = text()\n", "", 1))
+    cli(tmp_path, "generate", "--allow-data-loss")
+    output = cli(tmp_path, "migrate", fails=True)
+    kind, name = ("view", "v") if "VIEW" in dependent else ("trigger", "tg")
+    assert f"{kind} {name}" in output, output
+    assert "custom migration" in output, output
+    with sqlite3.connect(tmp_path / "data.db") as db:
+        assert db.execute("PRAGMA legacy_alter_table").fetchone() == (0,)
+        assert db.execute("SELECT id, name FROM parent").fetchall() == [(1, "a")]
+        db.execute("ALTER TABLE log RENAME TO log2")
+
+
+def test_sqlite_language_now_default_on_date(tmp_path: Path) -> None:
+    cli(tmp_path, "init", "--dialect", "sqlite")
+    (tmp_path / "app.mizzle").write_text("""table events {
+  id   int   @id
+  day  date  @default(now())
+}
+""")
+    cli(tmp_path, "schema", "app.mizzle", "--out", "db/schema.py")
+    cli(tmp_path, "generate")
+    cli(tmp_path, "migrate")
+    with sqlite3.connect(tmp_path / "data.db") as db:
+        db.execute("INSERT INTO events(id) VALUES (1)")
+        [(day,)] = db.execute("SELECT day FROM events").fetchall()
+    assert len(day) == 10, day  # YYYY-MM-DD, as date() stores and reads it

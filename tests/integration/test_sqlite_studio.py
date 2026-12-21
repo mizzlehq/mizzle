@@ -467,3 +467,32 @@ def test_sqlite_studio_rebuild_keeps_views(tmp_path: Path) -> None:
             (1,),
         ]
     db.close()
+
+
+def test_sqlite_studio_rebuild_keeps_views_and_triggers(tmp_path: Path) -> None:
+    path = tmp_path / "dependents.db"
+    with sqlite3.connect(path) as db:
+        db.executescript("""
+        CREATE TABLE items(id INTEGER PRIMARY KEY, title TEXT);
+        CREATE TABLE log(id INTEGER PRIMARY KEY, msg TEXT NOT NULL);
+        CREATE VIEW v AS SELECT id, title FROM items;
+        CREATE TRIGGER ti AFTER INSERT ON log BEGIN UPDATE items SET title = new.msg; END;
+        CREATE TRIGGER tu AFTER UPDATE OF msg ON log BEGIN DELETE FROM items; END;
+        CREATE TRIGGER td AFTER DELETE ON log BEGIN INSERT INTO items(title) VALUES ('x'); END;
+        CREATE TRIGGER tv INSTEAD OF UPDATE ON v BEGIN UPDATE items SET title = new.title; END;
+        INSERT INTO items VALUES(1,'one');
+        """)
+    with client(path) as c:
+        change = {
+            "schema": "main",
+            "table": "items",
+            "operation": "alter_column",
+            "name": "title",
+            "not_null": True,
+        }
+        result = c.post("/api/ddl/apply", json=change)
+        assert result.status_code == 200, result.text
+    with sqlite3.connect(path) as db:
+        db.execute("INSERT INTO log(msg) VALUES ('two')")
+        db.execute("UPDATE v SET title = 'three'")
+        assert db.execute("SELECT * FROM v").fetchall() == [(1, "three")]

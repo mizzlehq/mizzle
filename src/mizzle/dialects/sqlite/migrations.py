@@ -239,6 +239,7 @@ def _rebuild(step: Rebuild) -> list[str]:
         f"DROP TABLE main.{quote(name)}",
         # Views and triggers of other tables that use the table are valid again after
         # the rename; the legacy rename does not check them while it is missing.
+        # apply_sqlite checks them before it commits.
         "PRAGMA legacy_alter_table = ON",
         f"ALTER TABLE main.{quote(temporary)} RENAME TO {quote(name)}",
         "PRAGMA legacy_alter_table = OFF",
@@ -429,6 +430,43 @@ async def check_table_drops(
                 )
 
 
+async def check_views_and_triggers(conn: Connection) -> None:
+    """legacy_alter_table skips SQLite's check of views and triggers. Compiling a
+    statement, without running it, compiles the views it reads and the triggers it fires."""
+    from mizzle.dialects.sqlite.introspect import tokens
+
+    rows = await conn.fetch(
+        "SELECT type, name, tbl_name, sql FROM main.sqlite_schema "
+        "WHERE type IN ('view', 'trigger') ORDER BY type DESC",  # views first
+        [],
+    )
+    for kind, name, table, definition in rows:
+        target = f"main.{quote(str(table))}"
+        # The first INSERT, UPDATE or DELETE keyword is the trigger's event.
+        words = [w.upper() for w in tokens(str(definition))]
+        event = next((w for w in words if w in ("INSERT", "UPDATE", "DELETE")), None)
+        if kind == "view":
+            probe = f"SELECT * FROM {target}"
+        elif event == "INSERT":
+            probe = f"INSERT INTO {target} DEFAULT VALUES"
+        elif event == "DELETE":
+            probe = f"DELETE FROM {target}"
+        else:
+            columns = await conn.fetch(
+                "SELECT name FROM pragma_table_xinfo(?, 'main') WHERE hidden = 0", [table]
+            )
+            probe = f"UPDATE {target} SET " + ", ".join(
+                f"{quote(str(c))} = {quote(str(c))}" for (c,) in columns
+            )
+        try:
+            await conn.fetch(f"EXPLAIN {probe}", [])
+        except DatabaseError as exc:
+            raise MigrationError(
+                f"SQLite {kind} {name} no longer works ({exc.original or exc}). Drop it "
+                "before the change and recreate it after, in a custom migration"
+            ) from exc
+
+
 async def apply_sqlite(
     conn: Connection, statements: Sequence[Statement], after: tuple[str, list[object]] | None
 ) -> None:
@@ -436,6 +474,7 @@ async def apply_sqlite(
 
     # A rebuild sets legacy_alter_table, and a failed transaction does not undo a PRAGMA.
     [(legacy,)] = await conn.fetch("PRAGMA legacy_alter_table", [])
+    relaxed = False
     try:
         async with conn.transaction():
             for statement in statements:
@@ -460,6 +499,11 @@ async def apply_sqlite(
                                 f"{name} has triggers, use a custom migration to preserve them"
                             )
                     await conn.execute(sql, [])
+                    relaxed |= words[0].upper() == "PRAGMA" and any(
+                        w.lower() == "legacy_alter_table" for w in words
+                    )
+            if relaxed:
+                await check_views_and_triggers(conn)
             if after is not None:
                 await conn.execute(*after)
     finally:
