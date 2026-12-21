@@ -75,10 +75,15 @@ for such keys before using these helpers.
 
 Comparing `get_field()` or `get_path()` with a list or a dict compares minified JSON
 text. Keys must appear in the same order as in the stored document. PostgreSQL's
-`jsonb` ignores key order.
+`jsonb` ignores key order. Numbers compare by value, so `1.0` equals `1`. Values of
+different JSON types sort as on PostgreSQL: null, string, number, boolean, array,
+object. Strings, arrays and objects of the same type sort by their JSON text, where
+PostgreSQL uses the collation for strings and size first for arrays and objects.
+PostgreSQL also sorts an empty array before every other value.
 
 `like()` and `not_like()` are case-sensitive, as on PostgreSQL, and a backslash
-escapes `%`, `_` or itself. `ilike()`, `lower()` and `upper()` fold ASCII letters only,
+escapes `%`, `_` or itself. A pattern that ends in an unescaped backslash raises an
+error, as on PostgreSQL. `ilike()`, `lower()` and `upper()` fold ASCII letters only,
 so `ilike(name, "ä%")` does not match `"Ärger"`. `avg()` of integers and `round_()`
 with digits return a `Decimal` computed from a float, so they keep about 15 significant
 digits. `current_timestamp()` returns a UTC datetime with second precision.
@@ -194,7 +199,10 @@ Install `mizzle[studio]` and run `mizzle studio` from the project root. Use
 The grid supports filtering, sorting, editing by primary key and CSV or JSON export.
 The grid shows a blob as hexadecimal with a `\x` prefix. A cell that holds a blob, or
 an empty cell in a `BLOB` column, takes hexadecimal the same way; any other cell keeps
-the text you type. Filters compare a blob by that hexadecimal form. The "contains"
+the text you type. Filters compare a blob by that hexadecimal form. In a column with
+no type or a `BLOB` type, a filter value such as `5` or `1.5` matches number cells by
+value and text cells as text. The grid shows an infinite `REAL` as `inf` or `-inf`, and
+saving that text in a numeric column stores the number again. The "contains"
 filter ignores case only for ASCII letters, as SQLite's `LIKE` does, so `é` does not
 match `É`. The SQL console, relationship diagram and structure editor use the
 configured SQLite database.

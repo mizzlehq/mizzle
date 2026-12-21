@@ -66,6 +66,16 @@ def encode_json(value: object) -> str:
         raise QueryError("value cannot be stored as SQLite JSON") from None
 
 
+def _list_scalar(value: object) -> str:
+    # One item of a prepared list, parsed by __mizzle_list_scalar. JSON cannot hold a
+    # blob, so it travels as ["blob", hex], which no other item can look like.
+    if isinstance(value, bytes):
+        return encode_json(["blob", value.hex()])
+    if isinstance(value, list | tuple | dict):
+        raise QueryError("SQLite cannot compare a column with a list or dict value")
+    return encode_json(value)
+
+
 def like_glob(pattern: str) -> str:
     """Translate a LIKE pattern with PostgreSQL's backslash escape into a GLOB pattern,
     which SQLite matches case-sensitively, as PostgreSQL does."""
@@ -86,6 +96,31 @@ def like_glob(pattern: str) -> str:
 
 def _json_lookup(node: Node) -> bool:
     return isinstance(node, PostfixOp) and cast("PostfixOp[object]", node).op in ("->", "#>")
+
+
+def _json_text(node: Node) -> bool:
+    # A literal other than a number: its minified JSON text compares as PostgreSQL's jsonb.
+    if not isinstance(node, Param):
+        return False
+    return isinstance(node.value, bool) or not isinstance(node.value, int | float)
+
+
+def _json_number(json_text: str) -> str:
+    # A JSON number as its value (1.0 equals 1), any other JSON value as its text.
+    return (
+        f"CASE WHEN json_type({json_text}) IN ('integer', 'real') "
+        f"THEN json_extract({json_text}, '$') ELSE {json_text} END"
+    )
+
+
+def _json_order(json_text: str) -> str:
+    # PostgreSQL orders jsonb by type first: null, string, number, boolean, array, object.
+    rank = (
+        f"CASE json_type({json_text}) WHEN 'null' THEN 0 WHEN 'text' THEN 1 "
+        "WHEN 'integer' THEN 2 WHEN 'real' THEN 2 WHEN 'true' THEN 3 WHEN 'false' THEN 3 "
+        "WHEN 'array' THEN 4 WHEN 'object' THEN 5 END"
+    )
+    return f"({rank}, {_json_number(json_text)})"
 
 
 # PostgreSQL operators that SQLite cannot run, by the function that builds them.
@@ -244,8 +279,13 @@ class SQLiteCompiler(Compiler):
             # mod() converts to REAL: integers above 2**53 lose precision. The %
             # operator keeps integers, but truncates REAL operands.
             column = column_of(node.args[0])
-            if column is None or column.accepts is None or int in column.accepts:
-                return f"({self.operand_of(node.args[0])} % {self.operand_of(node.args[1])})"
+            value, divisor = (self.operand_of(a) for a in node.args)
+            if column and column.accepts and all(issubclass(t, int) for t in column.accepts):
+                return f"({value} % {divisor})"
+            return (
+                f"CASE WHEN typeof({value}) = 'integer' AND typeof({divisor}) = 'integer' "
+                f"THEN {value} % {divisor} ELSE mod({value}, {divisor}) END"
+            )
         if node.name == "random" and not node.args:
             # SQLite returns a 64-bit integer. Keep 53 bits for a float in [0, 1).
             return "((random() & 9007199254740991) / 9007199254740992.0)"
@@ -296,6 +336,10 @@ class SQLiteCompiler(Compiler):
         if _json_lookup(node.item) and isinstance(node.values, tuple):
             # -> returns minified JSON, so minify the encoded values too.
             values = tuple(Func("json", (v,)) for v in node.values)
+            if not all(_json_text(v) for v in node.values):
+                item = _json_number(self.operand_of(node.item))
+                inner = ", ".join(_json_number(self.visit(v)) for v in values)
+                return f"{item} {'NOT IN' if node.negate else 'IN'} ({inner})"
             node = replace(node, values=values)
         return super().visit_InList(node)
 
@@ -322,7 +366,7 @@ class SQLiteCompiler(Compiler):
                         column.validate(entry)
                     values = [column.encode(v) for v in entries]
                     if exact:
-                        return encode_json([encode_json(v) for v in values])
+                        return encode_json([_list_scalar(v) for v in values])
                     return encode_json(values)
 
                 array.encoder = encode
@@ -347,12 +391,21 @@ class SQLiteCompiler(Compiler):
         if node.op in ("ILIKE", "NOT ILIKE"):
             # lower() and LIKE fold ASCII letters only.
             lhs = self.operand_of(node.left, node.right)
-            rhs = self.operand_of(node.right, node.left)
+            if isinstance(node.right, Param) and isinstance(node.right.value, str):
+                like_glob(node.right.value)  # rejects a trailing escape, as PostgreSQL does
+                rhs = self.operand_of(node.right, node.left)
+            else:  # checked when the value is known
+                rhs = f"__mizzle_like_pattern({self.operand_of(node.right, node.left)})"
             op = node.op.replace("ILIKE", "LIKE")
             return f"lower({lhs}) {op} lower({rhs}) ESCAPE '\\'"
         if _json_lookup(node.left) and isinstance(node.right, Param | Placeholder):
             # -> returns minified JSON, so minify the encoded value too.
-            node = replace(node, right=Func("json", (node.right,)))
+            right = Func("json", (node.right,))
+            if node.op in ("=", "<>", "<", "<=", ">", ">=") and not _json_text(node.right):
+                # Compare numbers by value: JSON text keeps 1.0 apart from 1.
+                lhs, rhs = self.operand_of(node.left), self.visit(right)
+                return f"({_json_order(lhs)} {node.op} {_json_order(rhs)})"
+            node = replace(node, right=right)
         return super().visit_BinaryOp(node)
 
     @override

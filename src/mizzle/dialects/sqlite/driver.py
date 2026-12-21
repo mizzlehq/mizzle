@@ -69,6 +69,21 @@ def _like_glob(pattern: object) -> str | None:
     return None if pattern is None else like_glob(str(pattern))
 
 
+type _Value = str | bytes | int | float | None
+
+
+def _like_pattern(pattern: _Value) -> _Value:
+    # ILIKE runs SQLite's LIKE, which accepts a trailing escape that PostgreSQL rejects.
+    _like_glob(pattern)
+    return pattern
+
+
+def _list_scalar(text: str) -> _Value:
+    # A prepared list item, written by SQLiteCompiler: a blob arrives as ["blob", hex].
+    value = cast(_Value | list[str], json.loads(text))
+    return bytes.fromhex(value[1]) if isinstance(value, list) else value
+
+
 def database_path(url: str) -> str:
     # Three slashes for a relative path, four for an absolute path.
     if url.partition("://")[0].lower() != "sqlite":
@@ -428,8 +443,11 @@ class SQLiteDriver:
                 # can preserve. repr round-trips a binary64 through JSON text.
                 try:
                     db.create_function("__mizzle_real_text", 1, repr, deterministic=True)
-                    db.create_function("__mizzle_list_scalar", 1, json.loads, deterministic=True)
+                    db.create_function("__mizzle_list_scalar", 1, _list_scalar, deterministic=True)
                     db.create_function("__mizzle_like_glob", 1, _like_glob, deterministic=True)
+                    db.create_function(
+                        "__mizzle_like_pattern", 1, _like_pattern, deterministic=True
+                    )
                 except BaseException:
                     db.close()
                     raise
