@@ -150,6 +150,16 @@ _DIRECTIVES: dict[str, set[str]] = {
     "policy": {"for", "to", "using", "with_check", "restrictive"},
 }
 _VIEW_DIRECTIVES = {"index"}
+# PostgreSQL-only attributes, refused at their line for SQLite (L6).
+_NOT_SQLITE: dict[str, set[str]] = {
+    "table": {"comment", "unlogged"},
+    "column": {"identity", "comment", "not_valid"},
+    "id": set(_DEFER),
+    "unique": {"nulls_not_distinct", *_DEFER},
+    "index": {"using", "ops", "with", "nulls_not_distinct"},
+    "foreign_key": {"not_valid"},
+    "check": {"not_valid"},
+}
 
 
 @dataclass
@@ -677,7 +687,38 @@ class _Builder:
             raise self.error(line, f"@{name} takes nothing in ( )")
         return True
 
+    def check_sqlite(self) -> None:
+        """PostgreSQL-only parts, refused at their line (L6)."""
+        for _schema, name, _values, line in self.parsed.enums.values():
+            raise self.error(line, f"enum {name!r}: SQLite has no enums")
+        for name, _attrs, line in self.parsed.roles:
+            raise self.error(line, f"role {name!r}: SQLite has no roles")
+
+        def refuse(attrs: _Attrs, kind: str, line: int) -> None:
+            bad = [a for a in attrs if a in _NOT_SQLITE.get(kind, ())]
+            if bad := [a for a in bad if (a, attrs[a]) != ("using", "btree")]:
+                raise self.error(line, f"@{bad[0]} is PostgreSQL only, not SQLite")
+
+        for spec in self.specs.values():
+            if spec.kind == "view":
+                raise self.error(spec.line, "SQLite schema creation does not support views yet")
+            if spec.schema not in (None, "main"):
+                raise self.error(spec.line, f"SQLite has no schema {spec.schema!r}, only main")
+            refuse(spec.attrs, "table", spec.line)
+            for c in spec.columns:
+                if c.array:
+                    raise self.error(c.line, f"column {c.name!r}: SQLite has no array types")
+                refuse(c.attrs, "column", c.line)
+                for kind in ("id", "unique"):  # @unique(nulls_not_distinct)
+                    refuse(dict(_items(c.attrs.get(kind), self.path, c.line)), kind, c.line)
+            for d in spec.directives:
+                if d.kind in ("rls", "policy"):
+                    raise self.error(d.line, f"@@{d.kind}: SQLite has no row-level security")
+                refuse(d.attrs, d.kind, d.line)
+
     def build(self) -> tuple[list[type[Table]], list[SchemaObject]]:
+        if self.sqlite:
+            self.check_sqlite()
         for key, spec in self.specs.items():
             taken: set[str] = set()
             attrs: dict[str, str] = {}
@@ -716,9 +757,11 @@ class _Builder:
                 if c.ref is not None:
                     raise self.error(c.line, f"view column {c.name!r} takes no -> reference")
             try:
-                body[attr_of[c.name]] = (
-                    self.column(c, name) if spec.kind == "table" else self.typed(c, name)
-                )
+                if spec.kind == "table":
+                    body[attr_of[c.name]] = self.column(c, name)
+                else:  # NOT NULL unless `?`, as on a table
+                    col = self.typed(c, name)
+                    body[attr_of[c.name]] = col if c.nullable else col.not_null()
             except SchemaError as exc:
                 raise self.located(exc, c.line) from exc
         if len(rls := [d for d in spec.directives if d.kind == "rls"]) > 1:  # (H31)
@@ -756,7 +799,12 @@ class _Builder:
                 kwargs["comment"] = _string(spec.attrs["comment"], self.path, line, "@comment")
             kwargs["unlogged"] = self.flag(spec.attrs, "unlogged", line)
             if "storage" in spec.attrs:
-                kwargs["storage"] = self.storage(spec.attrs["storage"], spec.at["storage"])
+                at = spec.at["storage"]
+                kwargs["storage"] = storage = self.storage(spec.attrs["storage"], at)
+                # Each dialect's own options only: WITH (strict=true) fails on PostgreSQL (L5).
+                if bad := [k for k in storage if (k in ("strict", "without_rowid")) != self.sqlite]:
+                    db = "SQLite" if self.sqlite else "PostgreSQL"
+                    raise self.error(at, f"@storage({bad[0]}): not a {db} storage option")
             base: type[Table] = Table
         else:
             for option in ("materialized", "security_invoker", "security_barrier"):
@@ -986,11 +1034,15 @@ class _Builder:
         return col
 
     def default(self, c: _Column, raw: str) -> ExprBase | enum.StrEnum:
-        if self.is_enum(c) and not c.array and re.fullmatch(r"\w+", raw):
+        if self.is_enum(c) and not c.array and re.fullmatch(rf"\w+|{_TEXT}|'(?:[^']|'')*'", raw):
             cls = self.enums[c.enum_key][0]
-            if raw not in [str(m) for m in cls]:
-                raise self.error(c.line, f"{raw!r} is not a value of enum {c.type!r}")
-            return cls(raw)
+            if raw[0] == "'":  # 'text' as SQL writes it
+                value = raw[1:-1].replace("''", "'")
+            else:
+                value = _unquote(raw, self.path, c.line) if raw[0] == '"' else raw
+            if value not in [str(m) for m in cls]:
+                raise self.error(c.line, f"{value!r} is not a value of enum {c.type!r}")
+            return cls(value)
         if re.fullmatch(_TEXT, raw):  # not "a" || "b" (G10)
             return sql(_sql_string(_unquote(raw, self.path, c.line)))
         if self.sqlite and re.fullmatch(r"now\(\s*\)", raw, re.IGNORECASE):
@@ -1056,6 +1108,24 @@ def _builtin(type_name: str, args: list[int], name: str | None) -> Column[object
         return make(*args, name=name)
     except SchemaError as exc:
         return str(exc)
+
+
+_DIRECTION = re.compile(r"((?:\s+(?:ASC|DESC))?(?:\s+NULLS\s+(?:FIRST|LAST))?)$", re.I)
+
+
+def _index_keys(text: str, path: str, line: int) -> list[str]:
+    """Index keys split at top-level commas: ``lower(a), b DESC`` -> ["lower(a)", "b DESC"]."""
+    keys: list[str] = []
+    depth = start = 0
+    for tok in _Parser(text, path, line, depth=1).toks:
+        if tok.kind == "op" and tok.text in ("(", "["):
+            depth += 1
+        elif tok.kind == "op" and tok.text in (")", "]"):
+            depth -= 1
+        elif tok.kind == "op" and tok.text == "," and depth == 0:
+            keys.append(text[start : tok.start].strip())
+            start = tok.end
+    return [*keys, text[start:].strip()]
 
 
 def _value(text: str, path: str, line: int) -> str | int | bool:
@@ -1139,7 +1209,18 @@ class _Maker:
         if "using" in d.attrs or opclass is not None:
             method = d.attrs.get("using") or "btree"
             item = item.using(method, opclass)
-        item = item.on(*cols(self.columns)) if self.columns else item.on(sql(d.keys))
+        if self.columns:
+            item = item.on(*cols(self.columns))
+        elif opclass is None:
+            item = item.on(sql(d.keys))
+        else:  # expressions: each key its operator class, before ASC/DESC/NULLS (L2)
+            keys = _index_keys(d.keys, b.path, d.at[""])
+            per_key = item.opclasses(len(keys))
+            keyed = [
+                _DIRECTION.sub(rf" {o}\1", k, 1) if o else k
+                for k, o in zip(keys, per_key, strict=True)
+            ]
+            item = item.using(item.method or "btree").on(*map(sql, keyed))
         if "with" in d.attrs:
             item = item.with_(**b.storage(d.attrs["with"], d.at["with"]))
         if where := d.attrs.get("where"):
@@ -1257,6 +1338,10 @@ class _Writer:
         self.missing: list[str] = []
         self.out: list[str] = []
         self.enum_types: dict[str, str] = {}  # type as SQL prints it -> .mizzle name
+        self.default_schema: str = "main" if snapshot["dialect"] == "sqlite" else "public"
+
+    def key(self, schema: str | None, name: str) -> str:
+        return _key_text(schema, name, self.default_schema)
 
     def render(self) -> str:
         extra = set(self.snapshot) - {
@@ -1295,7 +1380,7 @@ class _Writer:
         if not self.ok(e["schema"], e["name"], *e["values"]):
             return
         printed = enum_type(e["schema"], e["name"])
-        name = _key_text(e["schema"], e["name"])
+        name = self.key(e["schema"], e["name"])
         self.enum_types[printed] = name
         values = ", ".join(v if _PLAIN.fullmatch(v) else _text(v) for v in e["values"])
         self.out += [f"enum {name} {{ {values} }}", ""]
@@ -1351,7 +1436,7 @@ class _Writer:
         if not self.ok(t["schema"], t["name"], *t["columns"]):
             return
         name, where = t["name"], f"{t['schema']}.{t['name']}"
-        head = [f"table {_key_text(t['schema'], name)}"]
+        head = [f"table {self.key(t['schema'], name)}"]
         if comment := t.get("comment"):
             head.append(f"@comment({_text(comment)})") if self.ok(comment, text=True) else None
         if t.get("unlogged"):
@@ -1381,7 +1466,7 @@ class _Writer:
                 self.missing.append(f"{where}: foreign key {fk['name']!r} to {target} (not pulled)")
                 continue
             if len(fk["columns"]) == 1 and fk["name"] == f"{name}_{col}_fkey":
-                ref_name = _key_text(fk["ref_schema"], fk["ref_table"])
+                ref_name = self.key(fk["ref_schema"], fk["ref_table"])
                 refs[col] = f"-> {ref_name}.{_name(fk['ref_columns'][0])}" + self.fk_options(fk)
             else:
                 long_fks.append(fk)
@@ -1402,7 +1487,7 @@ class _Writer:
                 line + (" @nulls_not_distinct" if u.get("nulls_not_distinct") else "") + _defer(u)
             )
         for fk in long_fks:
-            target = _key_text(fk["ref_schema"], fk["ref_table"])
+            target = self.key(fk["ref_schema"], fk["ref_table"])
             line = (
                 f"  @@foreign_key({_names(fk['columns'])}) -> {target}({_names(fk['ref_columns'])})"
             )
@@ -1536,13 +1621,16 @@ class _Writer:
         if not self.ok(v["schema"], v["name"], *v["columns"]):
             return
         where = f"{v['schema']}.{v['name']}"
-        head = [f"view {_key_text(v['schema'], v['name'])}"]
+        head = [f"view {self.key(v['schema'], v['name'])}"]
         head += [
             f"@{o}" for o in ("materialized", "security_invoker", "security_barrier") if v.get(o)
         ]
         if check_option := v.get("check_option"):
             head.append(f"@check_option({check_option})")
-        rows = [(_name(n), self.type_name(c["type"]), "") for n, c in v["columns"].items()]
+        rows = [
+            (_name(n), self.type_name(c["type"]) + ("" if c["not_null"] else "?"), "")
+            for n, c in v["columns"].items()
+        ]
         lines = [" ".join(head) + " {", *_aligned(rows)]
         lines += [self.index(v["name"], where, i) for i in v.get("indexes", {}).values()]
         query = self.sql(v["definition"].strip(), f"{where}: view query")

@@ -111,8 +111,8 @@ Lines that start with `@@` apply to the whole table.
 takes its name in the parentheses, and `@@rls` has none and is given once. `@@id`,
 `@@unique` and `@@foreign_key` also take `@deferrable` and `@initially_deferred`.
 
-Index options: `@unique`, `@using(gin)`, `@ops(text_pattern_ops)` (one per key:
-`@ops(default, text_pattern_ops)`), `@with(fillfactor: 90)`, `@where(active)` and
+Index options: `@unique`, `@using(gin)`, `@ops(text_pattern_ops)` (one for every key, or one
+per key: `@ops(default, text_pattern_ops)`), `@with(fillfactor: 90)`, `@where(active)` and
 `@nulls_not_distinct`. Index keys can be columns, `a DESC`, or any SQL expression; an
 index on expressions needs `@name`.
 
@@ -146,7 +146,9 @@ Only a materialized view takes `@@index`. View options: `@materialized`,
 `@security_invoker`, `@security_barrier` and `@check_option(local | cascaded)`. Role
 options: `@login`, `@create_db`, `@create_role` and `@no_inherit`.
 
-Views need a query in `as (...)`. Declare foreign keys on the underlying tables.
+Views need a query in `as (...)`. View columns are NOT NULL unless marked `?`, as in a
+table; this only types your queries, the database does not check it. Declare foreign keys
+on the underlying tables.
 Enum labels must be unique. An empty enum such as `enum status {}` can receive
 labels in a later migration.
 

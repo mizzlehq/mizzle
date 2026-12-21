@@ -1388,6 +1388,8 @@ class Database(Session):
             "connect_backoff >= 0": _duration_ok(connect_backoff, allow_zero=True),
             "connect_timeout > 0": _duration_ok(connect_timeout),
             "acquire_timeout > 0 or None": _timeout_ok(acquire_timeout),
+            # A typo fell back to "auto" and leaked session state to the next user (R1).
+            'reset_connections "auto" or "always"': reset_connections in ("auto", "always"),
         }
         for rule, ok in rules.items():
             if not ok:
