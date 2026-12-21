@@ -3,10 +3,12 @@
 Use SQLite for a local application, a test database or a small script. The driver uses
 Python's built-in `sqlite3`. The example uses `RETURNING` (SQLite 3.35 or later).
 Nested relationships and prepared lists need the SQLite JSON functions.
-For nested reads of `custom()` columns, Mizzle registers `__mizzle_real_text` on each
-connection to preserve floating-point precision and signed zero. To run that generated
-SQL directly on a separate Python connection, register the same function with
+For nested reads of `real()` and `custom()` columns, Mizzle registers `__mizzle_real_text`
+on each connection to preserve floating-point precision and signed zero. To run that
+generated SQL directly on a separate Python connection, register the same function with
 `conn.create_function("__mizzle_real_text", 1, repr, deterministic=True)`.
+`like()` with a pattern that is a placeholder or an expression also calls
+`__mizzle_like_glob`, registered from `like_glob` in `mizzle.dialects.sqlite.compiler`.
 
 ## First query
 
@@ -70,6 +72,16 @@ segment selects the key with that exact name. The `get_field_text()` and
 keys only up to the first NUL character. Mizzle rejects NULs in object keys on
 typed writes and lookups. Check existing documents imported through raw SQL
 for such keys before using these helpers.
+
+Comparing `get_field()` or `get_path()` with a list or a dict compares minified JSON
+text. Keys must appear in the same order as in the stored document. PostgreSQL's
+`jsonb` ignores key order.
+
+`like()` and `not_like()` are case-sensitive, as on PostgreSQL, and a backslash
+escapes `%`, `_` or itself. `ilike()`, `lower()` and `upper()` fold ASCII letters only,
+so `ilike(name, "ä%")` does not match `"Ärger"`. `avg()` of integers and `round_()`
+with digits return a `Decimal` computed from a float, so they keep about 15 significant
+digits. `current_timestamp()` returns a UTC datetime with second precision.
 
 SQLite assigns a row ID when an `integer().primary_key()` column is omitted on insert.
 Use `serial().primary_key()` when deleted IDs must never be reused. This enables
@@ -208,4 +220,6 @@ file. These columns use the Python values returned by `sqlite3`. Review generate
 models before relying on a specific Python type.
 
 PostgreSQL-specific features such as arrays, row locks, read replicas, `LISTEN`,
-`NOTIFY` and native `COPY` are unavailable. `copy_into()` uses batched inserts.
+`NOTIFY` and native `COPY` are unavailable. `contains()`, `contained_by()`,
+`overlaps()`, `has_key()`, `has_any_key()`, `has_all_keys()`, `regex()`,
+`similar_to()`, `rollup()`, `cube()` and `grouping_sets()` raise `QueryError`. `copy_into()` uses batched inserts.

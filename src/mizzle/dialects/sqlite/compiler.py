@@ -19,7 +19,9 @@ from mizzle.core.sql.nodes import (
     BinaryOp,
     Cast,
     CteColumn,
+    Cube,
     Func,
+    GroupingSets,
     InList,
     Nullable,
     Over,
@@ -27,6 +29,7 @@ from mizzle.core.sql.nodes import (
     Placeholder,
     PostfixOp,
     Raw,
+    Rollup,
 )
 from mizzle.dialects.sqlite.types import custom
 
@@ -61,6 +64,45 @@ def encode_json(value: object) -> str:
         return encoded
     except (ValueError, TypeError, RecursionError):
         raise QueryError("value cannot be stored as SQLite JSON") from None
+
+
+def like_glob(pattern: str) -> str:
+    """Translate a LIKE pattern with PostgreSQL's backslash escape into a GLOB pattern,
+    which SQLite matches case-sensitively, as PostgreSQL does."""
+    out: list[str] = []
+    chars = iter(pattern)
+    for char in chars:
+        if char == "\\":
+            escaped = next(chars, None)
+            if escaped is None:
+                raise QueryError("LIKE pattern must not end with escape character")
+            char = escaped
+        elif char in "%_":
+            out.append("*" if char == "%" else "?")
+            continue
+        out.append(f"[{char}]" if char in "*?[" else char)
+    return "".join(out)
+
+
+def _json_lookup(node: Node) -> bool:
+    return isinstance(node, PostfixOp) and cast("PostfixOp[object]", node).op in ("->", "#>")
+
+
+# PostgreSQL operators that SQLite cannot run, by the function that builds them.
+_UNSUPPORTED = {
+    "@>": "contains",
+    "<@": "contained_by",
+    "&&": "overlaps",
+    "?": "has_key",
+    "?|": "has_any_key",
+    "?&": "has_all_keys",
+    "~": "regex",
+    "~*": "regex",
+    "!~": "not_regex",
+    "!~*": "not_regex",
+    "SIMILAR TO": "similar_to",
+    "NOT SIMILAR TO": "not_similar_to",
+}
 
 
 @final
@@ -198,6 +240,18 @@ class SQLiteCompiler(Compiler):
             return super().visit_Func(node)
         if node.name == "now":
             return "CURRENT_TIMESTAMP"
+        if node.name == "mod":
+            # mod() converts to REAL: integers above 2**53 lose precision. The %
+            # operator keeps integers, but truncates REAL operands.
+            column = column_of(node.args[0])
+            if column is None or column.accepts is None or int in column.accepts:
+                return f"({self.operand_of(node.args[0])} % {self.operand_of(node.args[1])})"
+        if node.name == "random" and not node.args:
+            # SQLite returns a 64-bit integer. Keep 53 bits for a float in [0, 1).
+            return "((random() & 9007199254740991) / 9007199254740992.0)"
+        if node.name == "starts_with":
+            text, prefix = (self.operand_of(a) for a in node.args)
+            return f"(substr({text}, 1, length({prefix})) = {prefix})"
         if node.name == "concat":
             # Also works before SQLite 3.44, including NULL arguments.
             parts = [f"coalesce(CAST({self.visit(a)} AS TEXT), '')" for a in node.args]
@@ -239,6 +293,10 @@ class SQLiteCompiler(Compiler):
         if isinstance(node.values, tuple) and not node.values:
             # SQLite resolves TRUE and FALSE as column names when present.
             return "1" if node.negate else "0"
+        if _json_lookup(node.item) and isinstance(node.values, tuple):
+            # -> returns minified JSON, so minify the encoded values too.
+            values = tuple(Func("json", (v,)) for v in node.values)
+            node = replace(node, values=values)
         return super().visit_InList(node)
 
     @override
@@ -273,9 +331,41 @@ class SQLiteCompiler(Compiler):
                 item = "__mizzle_list_scalar(value)" if exact else "value"
                 return f"{self.operand_of(node.left)} {op} (SELECT {item} FROM json_each({arg}))"
             raise QueryError("SQLite does not support ANY or ALL comparisons")
-        if isinstance(node.left, AnyAll) or node.op in ("ILIKE", "NOT ILIKE"):
-            raise QueryError("SQLite does not support ANY, ALL or ILIKE")
+        if isinstance(node.left, AnyAll):
+            raise QueryError("SQLite does not support ANY or ALL")
+        if node.op in _UNSUPPORTED:
+            raise QueryError(f"SQLite does not support {_UNSUPPORTED[node.op]}()")
+        if node.op in ("LIKE", "NOT LIKE"):
+            # SQLite LIKE ignores ASCII case. GLOB is case-sensitive.
+            right = node.right
+            if isinstance(right, Param) and isinstance(right.value, str):
+                pattern = self.visit(replace(right, value=like_glob(right.value)))
+            else:  # translated when the value is known
+                pattern = f"__mizzle_like_glob({self.operand_of(right, node.left)})"
+            glob = "NOT GLOB" if node.op == "NOT LIKE" else "GLOB"
+            return f"{self.operand_of(node.left, right)} {glob} {pattern}"
+        if node.op in ("ILIKE", "NOT ILIKE"):
+            # lower() and LIKE fold ASCII letters only.
+            lhs = self.operand_of(node.left, node.right)
+            rhs = self.operand_of(node.right, node.left)
+            op = node.op.replace("ILIKE", "LIKE")
+            return f"lower({lhs}) {op} lower({rhs}) ESCAPE '\\'"
+        if _json_lookup(node.left) and isinstance(node.right, Param | Placeholder):
+            # -> returns minified JSON, so minify the encoded value too.
+            node = replace(node, right=Func("json", (node.right,)))
         return super().visit_BinaryOp(node)
+
+    @override
+    def visit_Rollup(self, node: Rollup) -> str:
+        raise QueryError("SQLite does not support rollup()")
+
+    @override
+    def visit_Cube(self, node: Cube) -> str:
+        raise QueryError("SQLite does not support cube()")
+
+    @override
+    def visit_GroupingSets(self, node: GroupingSets) -> str:
+        raise QueryError("SQLite does not support grouping_sets()")
 
     @override
     def _with_ctes(self, ctes: Sequence[Cte]) -> str:
@@ -389,7 +479,7 @@ class SQLiteCompiler(Compiler):
                 elif column.sql_type == "real":
                     # SQLite JSON normally rounds REAL values to 15 significant digits.
                     ref = (
-                        f"CASE WHEN typeof({ref}) = 'real' THEN printf('%!.17g', {ref}) "
+                        f"CASE WHEN typeof({ref}) = 'real' THEN __mizzle_real_text({ref}) "
                         f"ELSE {ref} END"
                     )
                 values.append(ref)

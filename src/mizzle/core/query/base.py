@@ -6,6 +6,7 @@ from abc import ABC, abstractmethod
 from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Iterator, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
+from decimal import Decimal
 from typing import Protocol, cast, overload
 
 from mizzle.core.compiler import CompiledQuery
@@ -126,6 +127,15 @@ class Prepared[R]:
 type Converter = Callable[[object], object]
 
 
+def _utc(value: object) -> object:
+    return datetime.fromisoformat(value).replace(tzinfo=UTC) if isinstance(value, str) else value
+
+
+def _decimal(value: object) -> object:
+    # SQLite computes numeric results as REAL.
+    return Decimal(repr(value)) if isinstance(value, float) else value
+
+
 def _expression_converter(node: Node) -> Converter | None:
     while isinstance(node, Nullable | Over | CteColumn):
         if isinstance(node, CteColumn):
@@ -141,12 +151,18 @@ def _expression_converter(node: Node) -> Converter | None:
     if isinstance(node, BinaryOp | Between | BoolOp | Exists | InList | Not | Postfix):
         return bool
     if isinstance(node, Func) and not node.opaque:
-        if node.name in ("bool_and", "every", "bool_or"):
+        if node.name in ("bool_and", "every", "bool_or", "starts_with"):
             return bool
         if node.name == "now":
-            return lambda v: (
-                datetime.fromisoformat(v).replace(tzinfo=UTC) if isinstance(v, str) else v
-            )
+            return _utc
+        if node.name == "round" and len(node.args) == 2:
+            return _decimal
+        if node.name == "avg" and node.args:
+            column = column_of(node.args[0])
+            if column is not None and {int, Decimal} & set(column.accepts or ()):
+                return _decimal
+    if isinstance(node, Fragment) and node.parts == ("CURRENT_TIMESTAMP",):
+        return _utc
     if isinstance(node, Fragment) and node.parts == ("CURRENT_DATE",):
         return lambda v: date.fromisoformat(v) if isinstance(v, str) else v
     return None
