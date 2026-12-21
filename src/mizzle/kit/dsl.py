@@ -1085,7 +1085,8 @@ class _Builder:
         if re.fullmatch(_TEXT, raw):  # not "a" || "b" (G10)
             return sql(_sql_string(_unquote(raw, self.path, c.line)))
         if self.sqlite and re.fullmatch(r"now\(\s*\)", raw, re.IGNORECASE):
-            return sql("CURRENT_TIMESTAMP")  # SQLite has no now()
+            # SQLite has no now(). date() stores YYYY-MM-DD, without the time.
+            return sql("CURRENT_DATE" if c.type == "date" else "CURRENT_TIMESTAMP")
         return sql(raw)  # now(), 0, true, gen_random_uuid(), 'a'::text, ...
 
     def action(self, line: int, raw: str | None, what: str) -> ReferentialAction | None:
