@@ -313,6 +313,20 @@ _OPERATOR_WORDS = frozenset(
 _ESCAPE = re.compile(r"(?is)(.*\S)(\s+ESCAPE\s+'(?:[^']|'')*'\s*)")
 
 
+# Where a -- cannot start an open comment: strings, quoted names, whole comments.
+_CLOSED = re.compile(
+    r"""(?<![\w$])[eE]'(?:\\.|''|[^'\\])*'|'(?:''|[^'])*'|"(?:""|[^"])*"|`[^`]*`"""
+    r"""|(?<![\w$])(\$\w*\$).*?\1|/\*.*?\*/|--[^\n]*\n""",
+    re.S,
+)
+
+
+def close_comment(text: str) -> str:
+    """``text``, with a newline if it ends in a ``--`` comment: it would swallow the SQL
+    written after it."""
+    return text + "\n" if "--" in text and "--" in _CLOSED.sub(" ", text) else text
+
+
 def _grouped(text: str) -> str:
     """Raw SQL used as an operand, in parentheses unless it is one operand already (a
     name, a parameter, a call, a group, ``ANY (...)``): flag <> a AND b was read as
@@ -325,7 +339,7 @@ def _grouped(text: str) -> str:
         rest = inner
     words = {w.lower() for w in cast("list[str]", re.findall(r"\w+", rest))}
     one = _ONE_OPERAND.fullmatch(rest) and not words & _OPERATOR_WORDS
-    return text if one else f"({text})"
+    return text if one else f"({close_comment(text)})"
 
 
 def no_nul(text: str) -> str:
@@ -793,12 +807,12 @@ class Compiler:
         # Raw SQL is always parenthesized here, as before G32: sql("a OR b") ANDed with
         # another condition was read by PostgreSQL as "(x AND a) OR b" (B01).
         return f" {node.op} ".join(
-            f"({self.visit(item)})" if isinstance(item, Raw) else self.operand(item)
+            f"({close_comment(self.visit(item))})" if isinstance(item, Raw) else self.operand(item)
             for item in node.items
         )
 
     def visit_Not(self, node: Not) -> str:
-        return f"NOT ({self.visit(node.item)})"
+        return f"NOT ({close_comment(self.visit(node.item))})"
 
     def visit_Postfix(self, node: Postfix) -> str:
         return f"{self.operand_of(node.item)} {node.op}"  # a IS DISTINCT FROM b IS NULL (F24)
@@ -876,7 +890,7 @@ class Compiler:
         return f"GROUPING SETS ({', '.join(rendered)})"
 
     def visit_OrderBy(self, node: OrderBy) -> str:
-        text = f"{self.visit(node.expr)} {'DESC' if node.descending else 'ASC'}"
+        text = f"{close_comment(self.visit(node.expr))} {'DESC' if node.descending else 'ASC'}"
         return f"{text} NULLS {node.nulls.upper()}" if node.nulls else text
 
     def visit_Raw(self, node: Raw) -> str:

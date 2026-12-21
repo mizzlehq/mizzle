@@ -7,6 +7,7 @@ import uuid
 from collections.abc import Sequence
 from typing import cast
 
+from mizzle.core.compiler import close_comment
 from mizzle.core.errors import SchemaError
 from mizzle.core.naming import Casing
 from mizzle.core.schema.column import ColumnBase, Identity, ReferentialAction
@@ -316,7 +317,7 @@ def _index(constraint: Index, dialect: Dialect, casing: Casing | None) -> IndexS
     opclasses = constraint.opclasses(len(keys))
     if len(plain) != len(keys):  # an expression index; opclasses inline
         index["expression"] = ", ".join(
-            dialect.expression(k, casing) + (f" {op}" if op else "")
+            close_comment(dialect.expression(k, casing)) + (f" {op}" if op else "")
             for k, op in zip(keys, opclasses, strict=True)
         )
     elif any(opclasses):

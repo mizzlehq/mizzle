@@ -153,7 +153,9 @@ before retrying. This protects data and indexes added outside the migration hist
 
 Custom migrations run with foreign key actions such as `ON DELETE CASCADE` enabled.
 Generated rebuilds suspend those actions while replacing the table. Mizzle checks
-foreign keys before commit, including references to missing tables.
+foreign keys before commit, including references to missing tables. It refuses only
+the problems a migration adds: rows that already referred to a missing row stay as
+they are, unless the migration changes or renames the columns of that foreign key.
 Allow space for the copy and take a backup before changing a populated database.
 
 Give renames explicitly, for example `mizzle generate --rename users.name=nickname`.
@@ -225,15 +227,29 @@ The migration kit manages tables and indexes in `main`. Use custom SQL for views
 and triggers. Pull reports these objects and a rebuild stops if an existing trigger
 would be lost. Views and triggers of other tables that use a rebuilt table keep working
 while the columns they use remain. A rebuild that drops or renames such a column stops
-and names the view or trigger: drop it and recreate it in a custom migration. Pull and rebuild also stop for definitions Mizzle cannot reproduce,
+and names the view or trigger: drop it and recreate it in a custom migration. The check
+covers views and triggers that worked before the migration. One that already failed, for
+example because it uses a function, a collation or a module that only your application
+loads, is left alone, so check it yourself when you drop or rename a column it uses. The
+same goes for a view or trigger that writes a string in double quotes, `"text"`, and also
+names the column in double quotes: SQLite reads an unknown `"name"` as the string
+`'name'`. Write strings in single quotes.
+
+Pull and rebuild also stop for definitions Mizzle cannot reproduce,
 including constraint-level `ON CONFLICT` policies, `PRIMARY KEY DESC`, and sort or
 collation modifiers inside a `UNIQUE` key. Use a custom migration for these tables.
 Virtual tables (FTS5, R*Tree) and attached databases are outside schema management:
-pull, push and Studio skip virtual tables and their shadow tables.
+pull, push and Studio skip virtual tables and their shadow tables. When the module of a
+virtual table is not loaded, as with an extension such as sqlite-vec, SQLite cannot tell
+which tables are its shadow tables. Mizzle then skips every table whose name starts with
+the virtual table's name and an underscore, so give your own tables other names.
 Pull preserves external declarations such as `DECIMAL(12,2)` and `VARCHAR(80)`
 using `custom("DECIMAL(12,2)")` in Python or a backtick-quoted type in a schema
 file. These columns use the Python values returned by `sqlite3`. Review generated
 models before relying on a specific Python type.
+
+A `--` comment at the end of a raw `sql()` index key or condition is safe. Inside a
+function call, such as `lower(sql("name -- note"))`, use `/* note */` instead.
 
 PostgreSQL-specific features such as arrays, row locks, read replicas, `LISTEN`,
 `NOTIFY` and native `COPY` are unavailable. `contains()`, `contained_by()`,

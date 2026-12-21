@@ -17,6 +17,7 @@ from mizzle.core.snapshot import (
     empty_snapshot,
 )
 from mizzle.dialects.base import Connection
+from mizzle.dialects.sqlite.migrations import trimmed
 from mizzle.dialects.sqlite.types import identifier_key, rowid_column
 
 _TOKEN = re.compile(
@@ -97,7 +98,7 @@ def _default(text: str | None) -> str | None:
     return text
 
 
-def _parts(sql: str) -> Iterator[list[str]]:
+def key_parts(sql: str) -> Iterator[list[str]]:
     body = next(t for t in tokens(sql) if t.startswith("("))
     part: list[str] = []
     for token in tokens(body[1:-1]):
@@ -115,7 +116,7 @@ def _constraints(table: TableSnap, sql: str) -> None:
     refs = iter(reversed(list(table["foreign_keys"].values())))
     table["foreign_keys"] = {}
     columns = {identifier_key(n): n for n in table["columns"]}
-    for part in _parts(sql):
+    for part in key_parts(sql):
         upper = [t.upper() for t in part]
         field = unquote(part[0])
         # A quoted column named "UNIQUE" can coexist with UNIQUE(a, b).
@@ -151,7 +152,7 @@ def _constraints(table: TableSnap, sql: str) -> None:
             elif token == "UNIQUE":
                 cols = [field]
                 if column is None:
-                    keys = list(_parts(part[i + 1]))
+                    keys = list(key_parts(part[i + 1]))
                     if any(len(k) > 1 for k in keys):
                         table["sqlite_unsupported"] = (
                             "a UNIQUE key with sort or collation modifiers"
@@ -285,7 +286,17 @@ async def _table(conn: Connection, name: str, sql: str) -> TableSnap:
         else:
             index["expression"] = group[1:-1]
         table["indexes"][str(idx)] = index
-    return table
+    return trimmed(table)
+
+
+def _virtual(sql: str) -> tuple[str, str]:
+    """The module of a CREATE VIRTUAL TABLE and its FTS ``content`` option, if any."""
+    words = list(tokens(sql))
+    at = [w.upper() for w in words].index("USING") + 1
+    for part in key_parts(words[at + 1]) if words[at + 1 :] else ():
+        if len(part) == 3 and part[0].lower() == "content" and part[1] == "=":
+            return unquote(words[at]), unquote(part[2])
+    return unquote(words[at]), ""
 
 
 async def introspect(conn: Connection, schemas: Sequence[str]) -> Snapshot:
@@ -299,16 +310,25 @@ async def introspect(conn: Connection, schemas: Sequence[str]) -> Snapshot:
     )
     # Virtual tables (FTS5, R*Tree...) and the shadow tables that store them are not
     # managed: custom migrations create them (pull warns).
+    virtual = {identifier_key(str(name)): _virtual(str(sql)) for name, sql, v in rows if v}
+    shadow: set[str] = set()
+    modules: set[str] = set()
     if sqlite3.sqlite_version_info >= (3, 37):
         listed = await conn.fetch(
             "SELECT name FROM pragma_table_list WHERE schema='main' AND type='shadow'", []
         )
         shadow = {identifier_key(str(row[0])) for row in listed}
-    else:
-        # SQLite before 3.37 cannot list shadow tables: fall back to the name prefix, which
-        # also hides a user table named like "<virtual table>_...".
-        virtual = tuple(identifier_key(str(name)) + "_" for name, _, v in rows if v)
-        shadow = {k for name, _, _ in rows if (k := identifier_key(str(name))).startswith(virtual)}
+        loaded = await conn.fetch("SELECT name FROM pragma_module_list", [])
+        modules = {identifier_key(str(row[0])) for row in loaded}
+    # SQLite before 3.37 cannot list shadow tables, and no version can while the module (an
+    # extension such as sqlite-vec) is not loaded: fall back to the name prefix, which also
+    # hides a user table named like "<virtual table>_...".
+    prefixes = tuple(f"{n}_" for n, (m, _) in virtual.items() if identifier_key(m) not in modules)
+    shadow |= {k for name, _, _ in rows if (k := identifier_key(str(name))).startswith(prefixes)}
+    # FTS makes no <name>_content table when the user's own table is its external content.
+    shadow -= {
+        f"{n}_content" for n, (_, c) in virtual.items() if identifier_key(c) == f"{n}_content"
+    }
     for name, sql, is_virtual in rows:
         if is_virtual or identifier_key(str(name)) in shadow:
             continue
