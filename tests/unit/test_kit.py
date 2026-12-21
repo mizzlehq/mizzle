@@ -7,7 +7,7 @@ from typing import override
 
 import pytest
 
-from mizzle import Constraint, Table, policy, rls, role, sql
+from mizzle import Constraint, Table, index, policy, rls, role, sql
 from mizzle.core.errors import MigrationError, SchemaError
 from mizzle.core.snapshot import ForeignKeySnap, IndexSnap, Snapshot, empty_snapshot
 from mizzle.core.steps import (
@@ -1207,3 +1207,23 @@ def test_migration_with_invalid_utf8_names_the_file(tmp_path: Path) -> None:
     migration.sql_path.write_bytes(b"SELECT '\xff'")
     with pytest.raises(MigrationError, match=r"migration\.sql.*UTF-8"):
         migration.statements()
+
+
+def test_a_comment_in_an_index_key_ends_before_the_next_key() -> None:
+    class Words(Table, name="words"):
+        id = serial().primary_key()
+
+        @classmethod
+        @override
+        def config(cls) -> list[Constraint]:
+            return [
+                index("plain").on(sql("replace(s, '--', '')"), cls.id),
+                index("noted")
+                .on(sql("lower(s) -- fold"), cls.id)
+                .using("btree", ("text_pattern_ops", None)),
+            ]
+
+    indexes = build_snapshot([Words], dialect)["tables"]["public.words"]["indexes"]
+    # The same text as before: another would be a change in every existing project.
+    assert indexes["plain"].get("expression") == "replace(s, '--', ''), \"id\""
+    assert indexes["noted"].get("expression") == 'lower(s) -- fold\n text_pattern_ops, "id"'

@@ -231,3 +231,20 @@ def test_any_on_the_left_is_moved_to_the_right() -> None:
     assert compile_(lt(any_([1, 2]), Users.id)) == ('"users"."id" > ANY ($1)', ([1, 2],))
     with pytest.raises(QueryError, match="ANY"):
         compile_(ilike(any_(["a"]), Users.email))
+
+
+def test_raw_comment_does_not_swallow_the_parenthesis() -> None:
+    cond = and_(sql("a > 0 -- it's"), not_(sql("b")), eq(Users.id, sql("1 -- d")))
+    assert compile_(cond) == (
+        '(a > 0 -- it\'s\n) AND (NOT (b)) AND "users"."id" = (1 -- d\n)',
+        (),
+    )
+    assert compile_(desc(sql("a -- b"))) == ("a -- b\n DESC", ())
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["a <> '--'", "a = E'\\'--'", "a = $x$--$x$", '"--" = 1', "a /* -- */ > 1", "a -- b\n > 1"],
+)
+def test_raw_without_an_open_comment_keeps_its_text(text: str) -> None:
+    assert compile_(and_(sql(text), sql("b"))) == (f"({text}) AND (b)", ())

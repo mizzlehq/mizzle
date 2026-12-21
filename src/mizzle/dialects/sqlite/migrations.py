@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import re
 import sqlite3
+from collections import Counter
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, cast, override
@@ -96,7 +97,10 @@ def temporary_name(base: str, occupied: set[str]) -> str:
 
 def trimmed(table: TableSnap) -> TableSnap:
     """``table`` with expressions as SQLite stores and introspection reads them: without
-    surrounding whitespace. Snapshots keep the model's text, older ones included."""
+    surrounding whitespace, and without a UNIQUE that repeats the primary key, as
+    build_snapshot. Snapshots keep the model's text, older ones included."""
+    from mizzle.dialects.sqlite.introspect import key_parts, unquote
+
     table = copy.deepcopy(table)
     for column in table["columns"].values():
         if column["default"] is not None:
@@ -105,9 +109,22 @@ def trimmed(table: TableSnap) -> TableSnap:
             generated["expression"] = generated["expression"].strip()
     for check in table["checks"].values():
         check["expression"] = check["expression"].strip()
+    names = {identifier_key(n): n for n in table["columns"]}
     for index in table["indexes"].values():
         if index["where"] is not None:
             index["where"] = index["where"].strip()
+        if "expression" in index:
+            index["expression"] = index["expression"].strip()
+            # sql("name") as a key is that column.
+            keys = list(key_parts(f"({index['expression']}\n)"))
+            columns = [names.get(identifier_key(unquote(k[0]))) for k in keys if len(k) == 1]
+            if len(columns) == len(keys) and all(columns):
+                index["columns"] = [c for c in columns if c]
+                del index["expression"]
+    if pk := table["primary_key"]:
+        table["uniques"] = {
+            n: u for n, u in table["uniques"].items() if u["columns"] != pk["columns"]
+        }
     return table
 
 
@@ -290,22 +307,70 @@ def split_sql(text: str) -> list[str]:
     return [s for s in result if any(t != ";" for t in tokens(s))]
 
 
-async def check_foreign_keys(conn: Connection) -> None:
+type ForeignKeyProblem = tuple[str, str, object]  # child, parent, row or description
+
+_MISSING = "missing table"
+
+
+async def foreign_key_problems(conn: Connection) -> tuple[set[str], list[ForeignKeyProblem]]:
+    """The tables of the database, and the foreign keys that are broken in it."""
+    names = await conn.fetch("SELECT name FROM main.sqlite_schema WHERE type='table'", [])
+    tables = {identifier_key(str(name)) for (name,) in names}
+    problems: list[ForeignKeyProblem] = []
+    children: dict[str, dict[object, str]] = {}  # child -> foreign key id -> its columns
     # foreign_key_check only lists broken rows. An empty child table can
     # still refer to a dropped parent, making subsequent inserts fail.
-    if await conn.fetch("PRAGMA main.foreign_key_check", []):
-        raise MigrationError("SQLite foreign key check failed, rolling back schema changes")
-    missing = await conn.fetch(
-        """SELECT child.name, fk."table" FROM main.sqlite_schema AS child
+    for child, parent, number, seq, column in await conn.fetch(
+        """SELECT child.name, fk."table", fk.id, fk.seq, fk."from" FROM main.sqlite_schema AS child
            JOIN pragma_foreign_key_list(child.name, 'main') AS fk
-           LEFT JOIN main.sqlite_schema AS parent
-             ON parent.type='table' AND parent.name=fk."table" COLLATE NOCASE
-           WHERE child.type='table' AND parent.name IS NULL LIMIT 1""",
+           WHERE child.type='table' ORDER BY child.name, fk.id, fk.seq""",
         [],
-    )
-    if missing:
-        child, parent = missing[0]
-        raise MigrationError(f"SQLite foreign key from {child} refers to missing table {parent}")
+    ):
+        columns = children.setdefault(str(child), {})
+        columns[number] = columns.get(number, "") + quote(identifier_key(str(column)))
+        if seq == 0 and identifier_key(str(parent)) not in tables:
+            problems.append((str(child), str(parent), _MISSING))
+    for child, columns in children.items():
+        try:
+            rows = await conn.fetch(f"PRAGMA main.foreign_key_check({quote(child)})", [])
+        except QueryTimeout:
+            raise
+        except DatabaseError as exc:  # the parent has no unique index on the columns
+            problems.append((child, "", str(exc.original or exc)))
+        else:
+            problems += [(child, str(p), (rowid, columns[n])) for _, rowid, p, n in rows]
+    return tables, problems
+
+
+async def check_foreign_keys(
+    conn: Connection, before: tuple[set[str], list[ForeignKeyProblem]]
+) -> None:
+    """Refuse the foreign keys broken since ``before``; older ones are not the migration's."""
+    tables, problems = await foreign_key_problems(conn)
+    moved = tables ^ before[0]  # a renamed table keeps its broken rows
+
+    def key(problem: ForeignKeyProblem) -> ForeignKeyProblem:
+        child, parent, what = problem
+        child, parent = identifier_key(child), identifier_key(parent)
+        return (
+            "" if child in moved else child,
+            "" if parent in moved and what != _MISSING else parent,
+            what,
+        )
+
+    new = Counter(map(key, problems)) - Counter(map(key, before[1]))
+    for problem in problems:
+        if key(problem) not in new:
+            continue
+        child, parent, what = problem
+        if what == _MISSING:
+            raise MigrationError(
+                f"SQLite foreign key from {child} refers to missing table {parent}"
+            )
+        raise MigrationError(
+            "SQLite foreign key check failed, rolling back schema changes: "
+            + (f"{child} has rows that refer to no row of {parent}" if parent else str(what))
+        )
 
 
 class SQLiteMigrations:
@@ -430,41 +495,94 @@ async def check_table_drops(
                 )
 
 
-async def check_views_and_triggers(conn: Connection) -> None:
-    """legacy_alter_table skips SQLite's check of views and triggers. Compiling a
-    statement, without running it, compiles the views it reads and the triggers it fires."""
+type _Dependents = dict[tuple[str, str, bool], str | None]
+
+
+def _compile_dependents(db: sqlite3.Connection) -> _Dependents:
+    """The error of every view and trigger, or None if it works. Compiling a statement,
+    without running it, compiles the views it reads and the triggers it fires.
+
+    Each is compiled as the database runs it, then (True in the key) without SQLite's
+    reading of an unknown "name" as the string 'name', which hides a dropped column. Only
+    one trigger exists at a time: a broken one must not hide what another does."""
     from mizzle.dialects.sqlite.introspect import tokens
 
-    rows = await conn.fetch(
-        "SELECT type, name, tbl_name, sql FROM main.sqlite_schema "
-        "WHERE type IN ('view', 'trigger') ORDER BY type DESC",  # views first
-        [],
+    result: _Dependents = {}
+    rows = cast(
+        list[tuple[str, str, str, str]],
+        db.execute(
+            "SELECT type, name, tbl_name, sql FROM main.sqlite_schema "
+            "WHERE type IN ('view', 'trigger') ORDER BY type DESC"  # views first
+        ).fetchall(),
     )
-    for kind, name, table, definition in rows:
-        target = f"main.{quote(str(table))}"
-        # The first INSERT, UPDATE or DELETE keyword is the trigger's event.
-        words = [w.upper() for w in tokens(str(definition))]
-        event = next((w for w in words if w in ("INSERT", "UPDATE", "DELETE")), None)
-        if kind == "view":
-            probe = f"SELECT * FROM {target}"
-        elif event == "INSERT":
-            probe = f"INSERT INTO {target} DEFAULT VALUES"
-        elif event == "DELETE":
-            probe = f"DELETE FROM {target}"
-        else:
-            columns = await conn.fetch(
-                "SELECT name FROM pragma_table_xinfo(?, 'main') WHERE hidden = 0", [table]
-            )
-            probe = f"UPDATE {target} SET " + ", ".join(
-                f"{quote(str(c))} = {quote(str(c))}" for (c,) in columns
-            )
-        try:
-            await conn.fetch(f"EXPLAIN {probe}", [])
-        except DatabaseError as exc:
+    option = sqlite3.SQLITE_DBCONFIG_DQS_DML
+    previous = db.getconfig(option)
+    drops = {n: f"DROP TRIGGER IF EXISTS main.{quote(n)}" for k, n, *_ in rows if k == "trigger"}
+    db.execute("SAVEPOINT mizzle_dependents")
+    try:
+        for drop in drops.values():
+            db.execute(drop)
+        for strict in (False, True):
+            if strict:
+                db.setconfig(option, False)
+            for kind, name, table, definition in rows:
+                target = f"main.{quote(table)}"
+                # The first INSERT, UPDATE or DELETE keyword is the trigger's event.
+                words = [w.upper() for w in tokens(definition)]
+                event = next((w for w in words if w in ("INSERT", "UPDATE", "DELETE")), None)
+                error = None
+                try:
+                    if kind == "trigger":
+                        db.execute(definition)
+                    if kind == "view":
+                        probe = f"SELECT * FROM {target}"
+                    elif event == "INSERT":
+                        probe = f"INSERT INTO {target} DEFAULT VALUES"
+                    elif event == "DELETE":
+                        probe = f"DELETE FROM {target}"
+                    else:
+                        found = db.execute(
+                            "SELECT name FROM pragma_table_xinfo(?, 'main') WHERE hidden = 0",
+                            [table],
+                        ).fetchall()
+                        columns = [quote(c) for (c,) in cast(list[tuple[str]], found)]
+                        probe = f"UPDATE {target} SET " + ", ".join(f"{c} = {c}" for c in columns)
+                    db.execute(f"EXPLAIN {probe}").close()
+                except sqlite3.Error as exc:
+                    if exc.sqlite_errorcode == sqlite3.SQLITE_INTERRUPT:
+                        raise
+                    error = str(exc)
+                if kind == "trigger":
+                    db.execute(drops[name])
+                result[kind, name, strict] = error
+    finally:
+        db.setconfig(option, previous)
+        if db.in_transaction:  # an interrupted write can end it
+            db.execute("ROLLBACK TO mizzle_dependents")
+            db.execute("RELEASE mizzle_dependents")
+    return result
+
+
+async def _dependents(conn: Connection) -> _Dependents:
+    from mizzle.dialects.sqlite.driver import SQLiteConnection
+
+    assert isinstance(conn, SQLiteConnection)
+    db = conn._db  # pyright: ignore[reportPrivateUsage]
+    return await conn._run(  # pyright: ignore[reportPrivateUsage]
+        "EXPLAIN", lambda: _compile_dependents(db)
+    )
+
+
+async def check_views_and_triggers(conn: Connection, before: _Dependents) -> None:
+    """legacy_alter_table skips SQLite's check of views and triggers. Refuse those that
+    worked before the migration only: one may need a function that only the application
+    registers, or a table that a later migration creates."""
+    for (kind, name, strict), error in (await _dependents(conn)).items():
+        if error and before.get((kind, name, strict), "") is None:
             raise MigrationError(
-                f"SQLite {kind} {name} no longer works ({exc.original or exc}). Drop it "
+                f"SQLite {kind} {name} no longer works ({error}). Drop it "
                 "before the change and recreate it after, in a custom migration"
-            ) from exc
+            )
 
 
 async def apply_sqlite(
@@ -474,9 +592,10 @@ async def apply_sqlite(
 
     # A rebuild sets legacy_alter_table, and a failed transaction does not undo a PRAGMA.
     [(legacy,)] = await conn.fetch("PRAGMA legacy_alter_table", [])
-    relaxed = False
+    relaxed = any("legacy_alter_table" in s.sql.lower() for s in statements)
     try:
         async with conn.transaction():
+            before = await _dependents(conn) if relaxed else {}
             for statement in statements:
                 if not statement.transactional:
                     raise MigrationError("SQLite migrations must be transactional")
@@ -499,11 +618,8 @@ async def apply_sqlite(
                                 f"{name} has triggers, use a custom migration to preserve them"
                             )
                     await conn.execute(sql, [])
-                    relaxed |= words[0].upper() == "PRAGMA" and any(
-                        w.lower() == "legacy_alter_table" for w in words
-                    )
             if relaxed:
-                await check_views_and_triggers(conn)
+                await check_views_and_triggers(conn, before)
             if after is not None:
                 await conn.execute(*after)
     finally:

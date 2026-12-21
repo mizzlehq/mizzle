@@ -24,13 +24,17 @@ async def migration_lock(
     try:
         if dialect.name == "sqlite":
             from mizzle.dialects.sqlite.driver import SQLiteConnection
-            from mizzle.dialects.sqlite.migrations import check_foreign_keys
+            from mizzle.dialects.sqlite.migrations import check_foreign_keys, foreign_key_problems
 
             assert isinstance(conn, SQLiteConnection)
+            changes = "SELECT total_changes(), schema_version FROM pragma_schema_version"
+            start = await conn.fetch(changes, [])
+            before = await foreign_key_problems(conn)
             # DROP TABLE during a rebuild must never cascade into child tables.
             async with conn.foreign_keys(False):
                 yield
-            await check_foreign_keys(conn)
+            if await conn.fetch(changes, []) != start:
+                await check_foreign_keys(conn, before)
             await conn.execute("COMMIT", [])
         else:
             yield
@@ -221,8 +225,12 @@ async def baseline_present(conn: Connection, dialect: Dialect, migration: Migrat
     for kind in _BASELINE_KINDS:
         for name in want.get(kind, {}):
             if name in have.get(kind, {}):
-                if dialect.name == "sqlite" and have[kind][name] != want[kind][name]:
-                    raise MigrationError(f"{name} differs from the pulled SQLite baseline")
+                if dialect.name == "sqlite":
+                    from mizzle.dialects.sqlite.migrations import trimmed
+
+                    # An older version pulled the text untrimmed.
+                    if trimmed(live["tables"][name]) != trimmed(snapshot["tables"][name]):
+                        raise MigrationError(f"{name} differs from the pulled SQLite baseline")
                 found = True
             else:
                 missing.append(f"{kind[:-1]} {name}")

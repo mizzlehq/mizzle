@@ -11,6 +11,7 @@ from pathlib import Path
 import pytest
 
 from mizzle import Database, Table, sql
+from mizzle.core.errors import MigrationError
 from mizzle.kit import migrate
 from mizzle.kit.journal import MigrationsDir
 from mizzle.kit.snapshot import build_snapshot
@@ -1031,3 +1032,232 @@ def test_sqlite_language_now_default_on_date(tmp_path: Path) -> None:
         db.execute("INSERT INTO events(id) VALUES (1)")
         [(day,)] = db.execute("SELECT day FROM events").fetchall()
     assert len(day) == 10, day  # YYYY-MM-DD, as date() stores and reads it
+
+
+INDEXED = """from typing import override
+from mizzle import Constraint, Table, and_, check, desc, index, sql, unique_index
+from mizzle.sqlite import integer, text
+class T(Table, name="t"):
+    id = integer().primary_key()
+    s = text()
+    n = text()
+    @classmethod
+    @override
+    def config(cls) -> list[Constraint]:
+        return [KEYS]
+"""
+
+
+@pytest.mark.parametrize(
+    "keys",
+    [
+        """index("ix").on(sql("replace(s, '--', '')"))""",
+        """index("ix").on(sql(" lower(s) -- fold"))""",
+        """index("ix").on(sql("s -- plain"), cls.n)""",
+        """index("ix").on(sql("S"))""",
+    ],
+)
+def test_sqlite_index_expression_settles(tmp_path: Path, keys: str) -> None:
+    cli(tmp_path, "init", "--dialect", "sqlite")
+    (tmp_path / "db/schema.py").write_text(INDEXED.replace("KEYS", keys))
+    cli(tmp_path, "generate")
+    cli(tmp_path, "migrate")
+    assert "up to date" in cli(tmp_path, "push", "--dry-run")
+    cli(tmp_path, "doctor")
+    assert "No schema changes" in cli(tmp_path, "generate", "--sql")
+
+
+def test_sqlite_comment_does_not_swallow_what_follows(tmp_path: Path) -> None:
+    cli(tmp_path, "init", "--dialect", "sqlite")
+    keys = """
+            unique_index("ix").on(sql("lower(s) -- fold"), cls.n),
+            index("down").on(desc(sql("lower(s) -- fold"))),
+            check("c", and_(sql("s <> '' -- some"), sql("n <> ''"))),
+        """
+    (tmp_path / "db/schema.py").write_text(INDEXED.replace("KEYS", keys))
+    cli(tmp_path, "generate")
+    cli(tmp_path, "migrate")
+    assert "up to date" in cli(tmp_path, "push", "--dry-run")
+    with sqlite3.connect(tmp_path / "data.db") as db:
+        db.execute("INSERT INTO t(s, n) VALUES ('a', '1')")
+        db.execute("INSERT INTO t(s, n) VALUES ('A', '2')")
+        with pytest.raises(sqlite3.IntegrityError, match="'ix'"):
+            db.execute("INSERT INTO t(s, n) VALUES ('A', '1')")
+        with pytest.raises(sqlite3.IntegrityError, match="CHECK"):
+            db.execute("INSERT INTO t(s, n) VALUES ('b', '')")
+        assert db.execute("""SELECT "desc" FROM pragma_index_xinfo('down')""").fetchone() == (1,)
+
+
+PARENT_LOG = """from mizzle import Table
+from mizzle.sqlite import integer, text
+class Parent(Table, name="parent"):
+    id = integer().primary_key()
+    name = text()
+class Log(Table, name="log"):
+    id = integer().primary_key()
+    msg = text()
+"""
+
+
+def parent_log(root: Path, *ddl: str) -> Path:
+    cli(root, "init", "--dialect", "sqlite")
+    path = root / "db/schema.py"
+    path.write_text(PARENT_LOG)
+    cli(root, "generate")
+    cli(root, "migrate")
+    with sqlite3.connect(root / "data.db") as db:
+        db.create_function("slugify", 1, str)
+        db.create_collation("nat", lambda a, b: (a > b) - (a < b))
+        db.execute("INSERT INTO parent VALUES (1, 'Ada')")
+        for statement in ddl:
+            db.execute(statement)
+    return path
+
+
+@pytest.mark.parametrize("rename", [False, True])
+@pytest.mark.parametrize(
+    "dependents",
+    [
+        ['CREATE VIEW dep AS SELECT "id", "name" FROM parent'],
+        [
+            # Fires with dep, and fails here: it must not hide dep.
+            "CREATE TRIGGER other AFTER INSERT ON log BEGIN SELECT slugify(new.msg); END",
+            "CREATE TRIGGER dep AFTER INSERT ON log BEGIN "
+            'UPDATE log SET msg = (SELECT "name" FROM parent); END',
+        ],
+    ],
+)
+async def test_sqlite_rebuild_checks_double_quoted_names(
+    tmp_path: Path, dependents: list[str], rename: bool
+) -> None:
+    path = parent_log(tmp_path, *dependents)
+    if rename:
+        path.write_text(PARENT_LOG.replace("name = text()", "nickname = text()"))
+        cli(tmp_path, "generate", "--rename", "parent.name=nickname")
+    else:
+        path.write_text(PARENT_LOG.replace("    name = text()\n", ""))
+        cli(tmp_path, "generate", "--allow-data-loss")
+    async with await Database.connect(f"sqlite:///{tmp_path / 'data.db'}") as db:
+        with pytest.raises(MigrationError, match=r'dep no longer works.*"name"'):
+            await migrate(db, tmp_path / "migrations")
+        # The connection reads double-quoted strings as it did before.
+        assert len(await db.execute(sql("""SELECT "zz" FROM parent"""))) == 1
+        kept = await db.execute(
+            sql("SELECT sql FROM sqlite_schema WHERE type IN ('view', 'trigger') ORDER BY rowid")
+        )
+        assert [row["sql"] for row in kept] == dependents
+
+
+def test_sqlite_rebuild_ignores_dependents_that_already_failed(tmp_path: Path) -> None:
+    path = parent_log(
+        tmp_path,
+        "CREATE VIEW func AS SELECT slugify(msg) FROM log",
+        "CREATE VIEW coll AS SELECT msg FROM log ORDER BY msg COLLATE nat",
+        "CREATE VIEW broken AS SELECT * FROM gone",
+        "CREATE TRIGGER func_trigger AFTER INSERT ON log BEGIN SELECT slugify(new.msg); END",
+        "CREATE TRIGGER on_broken INSTEAD OF UPDATE ON broken BEGIN SELECT 1; END",
+        """CREATE VIEW literal AS SELECT id, "text" FROM parent""",
+    )
+    path.write_text(PARENT_LOG.replace("name = text()", "name = text().default('x')"))
+    cli(tmp_path, "generate")
+    cli(tmp_path, "migrate")
+    # reset replays the rebuild before the migration that adds what the view reads.
+    path.write_text(path.read_text() + "    extra = text()\n")
+    cli(tmp_path, "generate")
+    cli(tmp_path, "migrate")
+    with sqlite3.connect(tmp_path / "data.db") as db:
+        db.execute("CREATE VIEW later AS SELECT extra FROM log")
+    cli(tmp_path, "reset", "--force", "--database", "data.db")
+
+
+def test_sqlite_shadow_tables_of_an_unloaded_module(tmp_path: Path) -> None:
+    cli(tmp_path, "init", "--dialect", "sqlite")
+    cli(tmp_path, "generate")
+    cli(tmp_path, "migrate")
+    with sqlite3.connect(tmp_path / "data.db") as db:
+        db.execute("CREATE VIRTUAL TABLE docs USING fts5(body)")
+        db.execute("CREATE VIRTUAL TABLE notes USING fts5(body)")
+        db.execute("CREATE TABLE notes_mine (id INTEGER PRIMARY KEY)")
+        db.execute("PRAGMA writable_schema = ON")
+        db.execute("UPDATE sqlite_schema SET sql = replace(sql, 'fts5', 'vec0') WHERE name='docs'")
+    output = cli(tmp_path, "push", "--dry-run")
+    assert "docs" not in output
+    assert "notes_mine" in output
+
+
+def test_sqlite_external_content_table_named_like_a_shadow_table(tmp_path: Path) -> None:
+    cli(tmp_path, "init", "--dialect", "sqlite")
+    (tmp_path / "db/schema.py").write_text("""from mizzle import Table
+from mizzle.sqlite import integer, text
+class Content(Table, name="page_content"):
+    id = integer().primary_key()
+    body = text()
+""")
+    cli(tmp_path, "generate")
+    cli(tmp_path, "migrate")
+    with sqlite3.connect(tmp_path / "data.db") as db:
+        db.execute(
+            "CREATE VIRTUAL TABLE page USING fts5(body, content='page_content', content_rowid='id')"
+        )
+        db.execute("CREATE VIRTUAL TABLE own USING fts5(body)")
+        db.execute("CREATE VIRTUAL TABLE two USING fts5(body, content='own_content')")
+    cli(tmp_path, "doctor")
+    assert "up to date" in cli(tmp_path, "push", "--force")
+
+
+def test_sqlite_unique_that_repeats_the_primary_key(tmp_path: Path) -> None:
+    cli(tmp_path, "init", "--dialect", "sqlite")
+    (tmp_path / "db/schema.py").unlink()
+    with sqlite3.connect(tmp_path / "data.db") as db:
+        db.execute(
+            "CREATE TABLE users (id INTEGER NOT NULL UNIQUE, name TEXT,"
+            " PRIMARY KEY(id AUTOINCREMENT))"
+        )
+        db.execute("CREATE INDEX folded ON users ( lower(name) )")
+        db.execute("CREATE TRIGGER g AFTER INSERT ON users BEGIN SELECT 1; END")
+    cli(tmp_path, "pull")
+    # A baseline that an older version pulled has the constraint and the spaces.
+    [path] = (tmp_path / "migrations").glob("0001*/snapshot.json")
+    snapshot = json.loads(path.read_text())
+    table = snapshot["tables"]["main.users"]
+    table["uniques"] = {"users_id_key": {"name": "users_id_key", "columns": ["id"]}}
+    table["indexes"]["folded"]["expression"] = " lower(name) "
+    path.write_text(json.dumps(snapshot))
+    cli(tmp_path, "migrate")
+    assert "No schema changes" in cli(tmp_path, "generate", "--sql")
+    assert "up to date" in cli(tmp_path, "push", "--force")
+
+
+def test_sqlite_migrate_with_older_orphan_rows(tmp_path: Path) -> None:
+    cli(tmp_path, "init", "--dialect", "sqlite")
+    path = tmp_path / "db/schema.py"
+    path.write_text("""from mizzle import Table
+from mizzle.sqlite import integer, text
+class Parent(Table, name="parent"):
+    id = integer().primary_key()
+class Child(Table, name="child"):
+    id = integer().primary_key()
+    parent = integer().references(lambda: Parent.id)
+    other = integer()
+""")
+    cli(tmp_path, "generate")
+    cli(tmp_path, "migrate")
+    with sqlite3.connect(tmp_path / "data.db") as db:
+        db.execute("INSERT INTO child VALUES (1, 99, 98)")
+        # A foreign key without a unique parent key: foreign_key_check itself fails.
+        db.execute("CREATE TABLE plain (x)")
+        db.execute("CREATE TABLE mismatch (x REFERENCES plain(x))")
+        db.execute("INSERT INTO mismatch VALUES (1)")
+    assert "up to date" in cli(tmp_path, "migrate")
+    path.write_text(path.read_text().replace('"child"', '"kid"') + "    note = text()\n")
+    cli(tmp_path, "generate", "--rename", "child=kid")
+    cli(tmp_path, "migrate")
+    # The same row, broken by another column.
+    path.write_text(
+        path.read_text()
+        .replace(".references(lambda: Parent.id)", "")
+        .replace("other = integer()", "other = integer().references(lambda: Parent.id)")
+    )
+    cli(tmp_path, "generate")
+    output = cli(tmp_path, "migrate", fails=True)
+    assert "kid has rows that refer to no row of parent" in output
