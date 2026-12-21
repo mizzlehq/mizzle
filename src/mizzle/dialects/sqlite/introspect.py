@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import sqlite3
 from collections.abc import Iterator, Sequence
 from typing import cast
 
@@ -298,10 +299,18 @@ async def introspect(conn: Connection, schemas: Sequence[str]) -> Snapshot:
     )
     # Virtual tables (FTS5, R*Tree...) and the shadow tables that store them are not
     # managed: custom migrations create them (pull warns).
-    # ponytail: shadow tables by name prefix; pragma_table_list type='shadow' needs 3.37.
-    virtual = tuple(identifier_key(str(name)) + "_" for name, _, v in rows if v)
+    if sqlite3.sqlite_version_info >= (3, 37):
+        listed = await conn.fetch(
+            "SELECT name FROM pragma_table_list WHERE schema='main' AND type='shadow'", []
+        )
+        shadow = {identifier_key(str(row[0])) for row in listed}
+    else:
+        # SQLite before 3.37 cannot list shadow tables: fall back to the name prefix, which
+        # also hides a user table named like "<virtual table>_...".
+        virtual = tuple(identifier_key(str(name)) + "_" for name, _, v in rows if v)
+        shadow = {k for name, _, _ in rows if (k := identifier_key(str(name))).startswith(virtual)}
     for name, sql, is_virtual in rows:
-        if is_virtual or identifier_key(str(name)).startswith(virtual):
+        if is_virtual or identifier_key(str(name)) in shadow:
             continue
         result["tables"][f"main.{name}"] = await _table(conn, str(name), str(sql))
     tables = {identifier_key(t["name"]): t for t in result["tables"].values()}

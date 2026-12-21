@@ -913,6 +913,15 @@ def test_sqlite_virtual_tables_are_skipped(tmp_path: Path) -> None:
     with sqlite3.connect(tmp_path / "data.db") as db:
         db.execute("CREATE VIRTUAL TABLE docs USING fts5(body)")
         db.execute("CREATE VIRTUAL TABLE boxes USING rtree(id, minx, maxx)")
+        # A user table whose name starts like a shadow table is still a user table.
+        db.execute("CREATE TABLE docs_notes (id INTEGER PRIMARY KEY)")
+    cli(tmp_path, "pull", "--out", "check.py")
+    assert "docs_notes" in (tmp_path / "check.py").read_text()
+    (tmp_path / "check.py").unlink()
+    db_drop = sqlite3.connect(tmp_path / "data.db")
+    db_drop.execute("DROP TABLE docs_notes")
+    db_drop.commit()
+    db_drop.close()
     assert "up to date" in cli(tmp_path, "push", "--force")
     cli(tmp_path, "doctor")
     output = cli(tmp_path, "pull", "--out", "pulled.py")
