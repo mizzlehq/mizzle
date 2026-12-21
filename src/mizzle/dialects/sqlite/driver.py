@@ -229,6 +229,11 @@ class SQLiteConnection:
             raise cancel
         return future.result()
 
+    async def restore_pragma(self, name: str, value: object) -> None:
+        """Put a setting back. A cancel cannot skip it."""
+        pragma = f"PRAGMA {name} = {value}"
+        await self._finish(pragma, lambda: self._db.execute(pragma).close())
+
     async def _undo(self, *statements: str) -> None:
         def undo() -> None:
             self._broken = True  # until every statement worked

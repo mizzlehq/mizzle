@@ -61,6 +61,8 @@ from mizzle.core.errors import (
 from mizzle.core.schema.column import ColumnBase
 from mizzle.core.schema.constraints import Constraint
 from mizzle.core.sql.nodes import Expr
+from mizzle.core.steps import Statement
+from mizzle.kit.migrate import apply_statements, migration_lock
 from mizzle.sqlite import (
     SQLiteDialect,
     blob,
@@ -1131,9 +1133,15 @@ async def _foreign_keys(db: Database) -> None:
         await conn.fetch("SELECT 1", [])
 
 
+async def _migration(db: Database) -> None:
+    async with db.driver.acquire() as conn, migration_lock(conn, db.dialect, 9):
+        rebuild = [Statement("PRAGMA legacy_alter_table = ON"), Statement("SELECT 1")]
+        await apply_statements(conn, rebuild)
+
+
 @pytest.mark.parametrize("cancels", [1, 2, 3])
 @pytest.mark.parametrize(
-    "work", [_stream, _stream_in_transaction, _savepoint, _readonly, _foreign_keys]
+    "work", [_stream, _stream_in_transaction, _savepoint, _readonly, _foreign_keys, _migration]
 )
 async def test_sqlite_cancel_at_every_tick(
     tmp_path: Path, work: Callable[[Database], Awaitable[None]], cancels: int
@@ -1145,6 +1153,7 @@ async def test_sqlite_cancel_at_every_tick(
     ):
         await create_all(db)
         await db.insert_many(Authors, [{"name": str(i)} for i in range(3)])
+        busy = await db.execute(sql("PRAGMA busy_timeout"))
         for ticks in range(1, 200):
             task = asyncio.ensure_future(work(db))
             for _ in range(ticks):
@@ -1163,6 +1172,9 @@ async def test_sqlite_cancel_at_every_tick(
             saved = other.select().from_(Authors).where(eq(Authors.name, f"after {ticks}"))
             assert len(await saved) == 1
             assert await db.execute(sql("PRAGMA foreign_keys")) == [{"foreign_keys": 1}]
+            legacy = await db.execute(sql("PRAGMA legacy_alter_table"))
+            assert legacy == [{"legacy_alter_table": 0}]
+            assert await db.execute(sql("PRAGMA busy_timeout")) == busy
             await db.delete(Authors).where(in_(Authors.name, ["cancelled", f"after {ticks}"]))
         else:
             pytest.fail("the work never ended")

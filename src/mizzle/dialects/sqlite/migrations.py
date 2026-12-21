@@ -379,14 +379,17 @@ class SQLiteMigrations:
         return render_steps(steps)
 
     async def acquire_migration_lock(self, conn: Connection, timeout: float) -> None:
+        from mizzle.dialects.sqlite.driver import SQLiteConnection
+
+        assert isinstance(conn, SQLiteConnection)
         [(busy,)] = await conn.fetch("PRAGMA busy_timeout", [])
         milliseconds = max(0, min(2147483647, int(timeout * 1000)))
         try:
-            await conn.execute(f"PRAGMA busy_timeout = {milliseconds}", [])
             try:
+                await conn.execute(f"PRAGMA busy_timeout = {milliseconds}", [])
                 await conn.execute("BEGIN IMMEDIATE", [], timeout if timeout > 0 else None)
             finally:
-                await conn.execute(f"PRAGMA busy_timeout = {busy}", [])
+                await conn.restore_pragma("busy_timeout", busy)
         except BaseException as exc:
             await self.release_migration_lock(conn)
             if isinstance(exc, QueryTimeout) or (
@@ -588,8 +591,10 @@ async def check_views_and_triggers(conn: Connection, before: _Dependents) -> Non
 async def apply_sqlite(
     conn: Connection, statements: Sequence[Statement], after: tuple[str, list[object]] | None
 ) -> None:
+    from mizzle.dialects.sqlite.driver import SQLiteConnection
     from mizzle.dialects.sqlite.introspect import tokens
 
+    assert isinstance(conn, SQLiteConnection)
     # A rebuild sets legacy_alter_table, and a failed transaction does not undo a PRAGMA.
     [(legacy,)] = await conn.fetch("PRAGMA legacy_alter_table", [])
     relaxed = any("legacy_alter_table" in s.sql.lower() for s in statements)
@@ -623,4 +628,4 @@ async def apply_sqlite(
             if after is not None:
                 await conn.execute(*after)
     finally:
-        await conn.execute(f"PRAGMA legacy_alter_table = {int(cast(int, legacy))}", [])
+        await conn.restore_pragma("legacy_alter_table", legacy)
