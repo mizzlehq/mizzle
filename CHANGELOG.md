@@ -90,6 +90,25 @@
   query of a `UNION` covers all of them.
 - Fixed: `mizzle format` gives the same result on a second run, and writes one
   kind of line ending.
+- Changed: a `datetime` for a `date()` column is refused on PostgreSQL too.
+  Before, its time was lost without an error.
+- Fixed: a query that times out or is cancelled outside a transaction is
+  cancelled on the server. Before, a write could still commit.
+- Fixed: `ROLLBACK` and `copy_into()` no longer hang when the server stops
+  answering or the connection is lost.
+- Fixed: database URLs with several hosts and with common options such as
+  `connect_timeout`.
+- Fixed: arrays of composites inside related rows came back in the wrong order
+  and with only one field.
+- Fixed: `push`, `pull --update` and `doctor` no longer report the same change
+  every time for `varchar IN (...)`, index keys such as `asc(col)`, and
+  expressions that name their table.
+- Fixed: an index that PostgreSQL marks INVALID (a failed `CREATE INDEX
+  CONCURRENTLY`) no longer counts as present.
+- Fixed: `bpchar` without a length is no longer changed to `character(1)`.
+- Fixed: settings changed by one migration no longer reach the next; views are
+  created in the right order; empty chunks and a byte order mark are skipped.
+- Fixed: long conditions and unions built in a loop work.
 
 ## 0.4.2
 
