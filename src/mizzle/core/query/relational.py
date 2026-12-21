@@ -17,7 +17,7 @@ from dataclasses import dataclass, field
 from decimal import Decimal
 from typing import TypedDict, cast, override
 
-from mizzle.core.compiler import CompiledQuery
+from mizzle.core.compiler import CompiledQuery, page_count
 from mizzle.core.errors import DatabaseError, QueryError
 from mizzle.core.query.base import (
     Converter,
@@ -66,14 +66,6 @@ def _order(arg: OrderArg) -> tuple[OrderItem, ...]:
     if isinstance(arg, ExprBase | OrderBy):
         return (arg,)
     return tuple(arg)
-
-
-def _count(name: str, value: object) -> int | None:
-    if value is None:
-        return None
-    if not isinstance(value, int) or isinstance(value, bool) or value < 0:
-        raise QueryError(f"{name} must be a non-negative int; got {value!r}")
-    return value
 
 
 def _with_map(value: object) -> With:
@@ -153,8 +145,8 @@ def build_plan(
         _columns(table, columns),
         where,
         _order(order_by),
-        _count("limit", limit),
-        _count("offset", offset),
+        page_count("limit", limit) if limit is not None else None,
+        page_count("offset", offset) if offset is not None else None,
         tuple(children),
     )
 

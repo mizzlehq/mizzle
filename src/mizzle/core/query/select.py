@@ -12,7 +12,7 @@ from dataclasses import dataclass, field, replace
 from decimal import Decimal
 from typing import Literal, Self, cast, overload, override
 
-from mizzle.core.compiler import CompiledQuery
+from mizzle.core.compiler import CompiledQuery, page_count
 from mizzle.core.errors import QueryError
 from mizzle.core.query.base import (
     Executable,
@@ -222,10 +222,8 @@ def _check_row_types(shape: type[object], projection: Mapping[str, object]) -> N
 
 def _count(name: str, value: int | Expr[int]) -> int | Placeholder:
     if isinstance(value, Placeholder):
-        return value
-    if not isinstance(value, int) or isinstance(value, bool) or value < 0:
-        raise QueryError(f"{name}() needs a non-negative int or placeholder(); got {value!r}")
-    return value
+        return replace(value, page_count=name)
+    return page_count(name, value)
 
 
 @dataclass(frozen=True, eq=False)
@@ -781,7 +779,12 @@ class Select[R](SelectBase, Executable[list[R]], SetOps[R]):
         """Exactly one row. Raises ``QueryError`` when there are none or more than one."""
         # Keep a stricter limit the caller set (limit(0) or limit(1) is already exact).
         limit = self.limit_
-        rows = await (self if isinstance(limit, int) and limit <= 2 else self.limit(2))
+        # Keep an unbound placeholder so normal execution rejects it.
+        rows = await (
+            self
+            if isinstance(limit, Placeholder) or (limit is not None and limit <= 2)
+            else self.limit(2)
+        )
         if not rows:
             raise QueryError("one() found no rows; use first() for an optional row")
         if len(rows) > 1:

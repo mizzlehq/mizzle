@@ -203,3 +203,68 @@ async def test_upsert_hook_only_runs_for_real_batches(db: Database) -> None:
     await db.insert_many(Item, values)
     result = await db.insert_many(Item, values, on_conflict=template, returning=True, batch_size=1)
     assert [item.label for item in result] == ["1", "2"]
+
+
+@pytest.mark.parametrize("invalid", [None, "row", 7])
+@pytest.mark.parametrize("position", [0, 1])
+async def test_copy_refuses_invalid_rows_atomically(
+    db: Database, invalid: Any, position: int
+) -> None:
+    items: list[Any] = [{"n": 1, "label": "ok"}]
+    items.insert(position, invalid)
+    with pytest.raises(QueryError, match="mapping or model"):
+        await db.copy_into(Rows, iter(items))
+    assert await count(db) == 0
+
+
+@pytest.mark.parametrize("bad", [True, 1.5, "2", float("nan")])
+async def test_invalid_batch_size_is_rejected_before_writing(db: Database, bad: Any) -> None:
+    with pytest.raises(QueryError, match="batch_size"):
+        await db.insert_many(Rows, rows(3), batch_size=bad)
+    assert await count(db) == 0
+    with pytest.raises(QueryError, match="batch_size"):
+        [item async for item in db.select().from_(Rows).stream(bad)]
+
+
+@pytest.mark.parametrize("bad", [True, 1.5, "2", float("nan")])
+async def test_retry_refuses_non_integer_attempts(db: Database, bad: Any) -> None:
+    async def change() -> None:
+        await db.insert(Rows).values(n=1, label="changed")
+
+    with pytest.raises(QueryError, match="attempts"):
+        await db.retry(change, attempts=bad)
+    assert await count(db) == 0
+
+
+@pytest.mark.parametrize("bad", [-1.0, float("nan"), float("inf")])
+async def test_retry_rejects_invalid_delays(db: Database, bad: float) -> None:
+    async def change() -> None:
+        await db.insert(Rows).values(n=1, label="changed")
+
+    with pytest.raises(QueryError, match="backoff"):
+        await db.retry(change, backoff=bad)
+    assert await count(db) == 0
+
+
+@pytest.mark.parametrize(
+    "values", [[[2]], [[]], [[None]], [1.5], "12", b"12", [set()], [range(2)], memoryview(b"")]
+)
+async def test_prepared_not_in_cannot_delete_on_malformed_lists(
+    db: Database, values: object
+) -> None:
+    from mizzle import not_in, placeholder
+
+    await db.insert_many(Rows, rows(3))
+    remove = db.delete(Rows).where(not_in(Rows.n, placeholder("keep"))).prepare()
+    with pytest.raises(QueryError):
+        await remove.execute(keep=values)
+    assert await count(db) == 3
+
+
+async def test_prepared_membership_can_match_a_json_document(db: Database) -> None:
+    from mizzle import in_, placeholder
+
+    await db.insert(Rows).values(n=5, label="x", doc=[1, None, 3])
+    query = db.select(Rows.n).from_(Rows).where(in_(Rows.doc, placeholder("docs"))).prepare()
+    assert await query.execute(docs=[[1, None, 3]]) == [(5,)]
+    assert await query.execute(docs=[]) == []

@@ -378,3 +378,31 @@ def test_bad_relation_mapping_raises_query_error(qb: QueryBuilder, invalid: Any)
         qb.query(Users).find_many(with_=invalid)
     with pytest.raises(QueryError, match="with_"):
         qb.query(Users).find_many(with_={"posts": {"with_": invalid}})
+
+
+@pytest.mark.parametrize(
+    "column, invalid",
+    [
+        (Kinds.day, datetime.datetime(2026, 1, 1, 12, 30)),
+        (Kinds.amount, 0.1),
+        (Kinds.ratio, True),
+    ],
+)
+def test_quantified_values_reject_the_same_coercions_as_scalar_filters(
+    qb: QueryBuilder, column: Any, invalid: Any
+) -> None:
+    from mizzle import any_, in_, placeholder
+
+    query = qb.select(Kinds.id).from_(Kinds)
+    with pytest.raises(QueryError):
+        query.where(eq(column, any_([invalid]))).to_sql()
+    with pytest.raises(QueryError):
+        query.where(in_(column, placeholder("items"))).prepare().compiled.bind({"items": [invalid]})
+
+
+@pytest.mark.parametrize("value", [memoryview(b""), bytearray(), {}])
+def test_not_in_refuses_a_single_buffer_or_mapping(value: Any) -> None:
+    from mizzle import not_in
+
+    with pytest.raises(QueryError, match="sequence of values"):
+        not_in(Users.id, value)

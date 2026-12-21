@@ -859,3 +859,51 @@ async def test_sqlite_child_offset_without_limit(lite: Database) -> None:
     )
     assert [p.title for p in a.posts] == ["b", "c"]
     assert b.posts == []
+
+
+async def test_sqlite_negative_prepared_limit_cannot_return_all_rows(lite: Database) -> None:
+    await lite.insert_many(Authors, [{"name": "A"}, {"name": "B"}])
+    page = (
+        lite.select(Authors.id)
+        .from_(Authors)
+        .order_by(Authors.id)
+        .limit(placeholder("n"))
+        .prepare()
+    )
+    with pytest.raises(QueryError, match="limit"):
+        await page.execute(n=-1)
+    assert await page.execute(n=0) == []
+    assert await page.execute(n=1) == [(1,)]
+
+
+@pytest.mark.parametrize("value", [4.133602240955131e220, 1.582134625984173e-54])
+async def test_sqlite_prepared_real_membership_is_exact(lite: Database, value: float) -> None:
+    from mizzle import not_in
+
+    await lite.insert(Authors).values(name="A")
+    await lite.insert(Posts).values(authorId=1, title="keep", score=value)
+    remove = lite.delete(Posts).where(not_in(Posts.score, placeholder("keep"))).prepare()
+    assert await remove.execute(keep=[value]) == 0
+    assert await lite.select(Posts.score).from_(Posts) == [(value,)]
+
+
+async def test_sqlite_custom_list_distinguishes_reals_and_text() -> None:
+    from mizzle.sqlite import custom
+
+    class Items(Table, name="items", storage={"strict": True}):
+        id = integer().primary_key()
+        data = custom("ANY")
+
+    value = 4.133602240955131e220
+    async with await Database.connect("sqlite:///:memory:", schema=[Items]) as db:
+        await create_all(db)
+        await db.insert_many(Items, [{"data": v} for v in [value, str(value), 7, "7"]])
+        find = (
+            db.select(Items.id)
+            .from_(Items)
+            .where(in_(Items.data, placeholder("items")))
+            .order_by(Items.id)
+            .prepare()
+        )
+        assert await find.execute(items=[value, "7"]) == [(1,), (4,)]
+        assert await find.execute(items=[str(value), 7]) == [(2,), (3,)]

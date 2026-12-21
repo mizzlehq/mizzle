@@ -853,6 +853,10 @@ def _row_sql(base: Mapping[str, str], texts: Collection[str] = ()) -> str:
 
 
 def _exact_int(text: str) -> int | str:
+    # A numeric inside a composite can exceed Python's decimal conversion
+    # limit. A signed integer this long already exceeds the browser's exact range.
+    if len(text) > 17:
+        return text
     value = int(text)
     return value if abs(value) <= _EXACT_INT else text
 

@@ -180,3 +180,26 @@ async def test_cancelled_shutdown_closes_all_drivers() -> None:
     resume.set()
     await db.close()
     assert sorted(closed) == ["primary", "replica"]
+
+
+@pytest.mark.parametrize(
+    "name, value",
+    [
+        ("pool_size", 1.5),
+        ("pool_min_size", True),
+        ("connect_retries", 1.5),
+        ("statement_cache_size", 2.5),
+        ("connect_backoff", float("inf")),
+        ("max_idle", float("inf")),
+        ("connect_timeout", None),
+        ("acquire_timeout", True),
+        ("query_timeout", "2"),
+    ],
+)
+async def test_connection_settings_checked_before_opening(name: str, value: object) -> None:
+    from typing import Any
+
+    options: dict[str, Any] = {name: value}
+    with pytest.raises(QueryError, match=name):
+        async with await Database.connect("sqlite:///:memory:", **options):
+            pass

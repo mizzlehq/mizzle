@@ -393,3 +393,32 @@ def test_recursive_helper(qb: QueryBuilder) -> None:
         'WHERE "walk"."n" > $3)) SELECT "walk"."n" FROM "walk" ORDER BY "walk"."n" DESC',
         (3, 1, 1),
     )
+
+
+@pytest.mark.parametrize("value", [-1, True, None, 1.5, "3", 2**63])
+async def test_prepared_page_counts_are_checked_before_execution(
+    qb: QueryBuilder, runner: FakeRunner, value: object
+) -> None:
+    base = qb.select(Users.id).from_(Users)
+    for query in (base, base.union_all(base)):
+        page = query.limit(placeholder("take")).offset(placeholder("skip")).prepare()
+        with pytest.raises(QueryError, match="limit"):
+            await page.execute(take=value, skip=0)
+        with pytest.raises(QueryError, match="offset"):
+            await page.execute(take=0, skip=value)
+    assert not runner.executed
+
+
+async def test_one_cannot_discard_a_limit_placeholder(qb: QueryBuilder, runner: FakeRunner) -> None:
+    runner.rows = [(1,)]
+    with pytest.raises(QueryError, match="prepare"):
+        await qb.select(Users.id).from_(Users).limit(placeholder("take")).one()
+    assert not runner.executed
+
+
+def test_literal_page_counts_cannot_overflow_database_integer(qb: QueryBuilder) -> None:
+    base = qb.select(Users.id).from_(Users)
+    with pytest.raises(QueryError, match="limit"):
+        base.limit(2**63)
+    with pytest.raises(QueryError, match="offset"):
+        qb.query(Users).find_many(offset=2**63)

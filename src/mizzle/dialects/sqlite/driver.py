@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import math
 import sqlite3
 import threading
@@ -415,6 +416,7 @@ class SQLiteDriver:
                 # can preserve. repr round-trips a binary64 through JSON text.
                 try:
                     db.create_function("__mizzle_real_text", 1, repr, deterministic=True)
+                    db.create_function("__mizzle_list_scalar", 1, json.loads, deterministic=True)
                 except BaseException:
                     db.close()
                     raise

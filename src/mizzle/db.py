@@ -129,10 +129,21 @@ class _Tx:
         self.closed: str | None = None  # why statements are refused
 
 
+def _count_ok(value: object, minimum: int) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= minimum
+
+
+def _duration_ok(value: object, *, allow_zero: bool = False) -> bool:
+    if not isinstance(value, int | float) or isinstance(value, bool):
+        return False
+    try:
+        return math.isfinite(value) and (value >= 0 if allow_zero else value > 0)
+    except OverflowError:  # an integer too large to express in seconds
+        return False
+
+
 def _timeout_ok(seconds: float | None) -> bool:
-    """A timeout is a finite number of seconds > 0, or None. 0, a negative, NaN or inf
-    failed every statement or meant no limit at all (R4-6)."""
-    return seconds is None or (math.isfinite(seconds) and seconds > 0)
+    return seconds is None or _duration_ok(seconds)
 
 
 def _busy(driver: Driver) -> bool:
@@ -302,7 +313,7 @@ class Session(QueryBuilder):
     async def stream(
         self, query: CompiledQuery, batch_size: int, *, read_only: bool = False
     ) -> AsyncGenerator[list[Row]]:
-        if batch_size < 1:
+        if not _count_ok(batch_size, 1):
             raise QueryError("stream() needs batch_size >= 1")
         safe = query.session_safe
         # Traced per batch, not around the loop: a span made current here stayed current in
@@ -460,8 +471,9 @@ class Session(QueryBuilder):
         ``custom()`` or vector column is loaded with ``insert_many()`` instead (COPY sends
         binary values, which those types may not have)."""
         it = iter(rows)
-        first = next(it, None)
-        if first is None:
+        try:
+            first = next(it)
+        except StopIteration:
             return 0
         # COPY has no AS clause. Keep the alias for column validation only (B27).
         info = real_table(table).__table__
@@ -571,7 +583,7 @@ class Session(QueryBuilder):
         ``.on_conflict_do_update(...)``. Rows skipped by DO NOTHING are not counted or
         returned. Two rows with the same key in one batch fail with DO UPDATE (PostgreSQL
         cannot update a row twice in one statement)."""
-        if batch_size is not None and batch_size < 1:
+        if batch_size is not None and not _count_ok(batch_size, 1):
             raise QueryError("insert_many() needs batch_size >= 1")
         template = Insert[T](self, table) if on_conflict is None else on_conflict
         if template.table is not table:
@@ -696,8 +708,10 @@ class Session(QueryBuilder):
         """
         if self._conn is not None:
             raise QueryError("retry() inside a transaction cannot work: the transaction is aborted")
-        if attempts < 1:
+        if not _count_ok(attempts, 1):
             raise QueryError("retry() needs attempts >= 1")
+        if not _duration_ok(backoff, allow_zero=True):
+            raise QueryError("retry() needs a finite backoff >= 0")
         for attempt in itertools.count(1):
             try:
                 return await fn()
@@ -1355,14 +1369,16 @@ class Database(Session):
         statements survive it."""
         # Checked here: asyncpg raises a bare ValueError, or hangs (R11).
         rules = {
-            "pool_size >= 1": pool_size >= 1,
-            "0 <= pool_min_size <= pool_size": 0 <= pool_min_size <= pool_size,
-            "max_idle >= 0": max_idle >= 0,
+            "pool_size >= 1": _count_ok(pool_size, 1),
+            "0 <= pool_min_size <= pool_size": _count_ok(pool_min_size, 0)
+            and _count_ok(pool_size, 1)
+            and pool_min_size <= pool_size,
+            "max_idle >= 0": _duration_ok(max_idle, allow_zero=True),
             "query_timeout > 0 or None": _timeout_ok(query_timeout),
-            "statement_cache_size >= 0": statement_cache_size >= 0,
-            "connect_retries >= 0": connect_retries >= 0,
-            "connect_backoff >= 0": connect_backoff >= 0,
-            "connect_timeout > 0": _timeout_ok(connect_timeout),
+            "statement_cache_size >= 0": _count_ok(statement_cache_size, 0),
+            "connect_retries >= 0": _count_ok(connect_retries, 0),
+            "connect_backoff >= 0": _duration_ok(connect_backoff, allow_zero=True),
+            "connect_timeout > 0": _duration_ok(connect_timeout),
             "acquire_timeout > 0 or None": _timeout_ok(acquire_timeout),
         }
         for rule, ok in rules.items():
@@ -1467,7 +1483,7 @@ class Database(Session):
             raise QueryError("listen() needs at least one channel")
         for channel in channels:
             _check_channel(channel)
-        if max_queue < 1 or not _timeout_ok(keepalive):
+        if not _count_ok(max_queue, 1) or not _duration_ok(keepalive):
             raise QueryError("listen() needs max_queue >= 1 and keepalive > 0")
         return self._require_driver().listen(
             channels, decode, url=url, max_queue=max_queue, keepalive=keepalive

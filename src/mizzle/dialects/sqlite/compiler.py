@@ -251,6 +251,10 @@ class SQLiteCompiler(Compiler):
                 if column is None or column.accepts == (bytes,):
                     raise QueryError("SQLite list placeholders need a non-blob column")
                 array = column.array_column()
+                # Older json_each versions round some binary64 values. Carry each
+                # scalar as JSON text for Python to parse, preserving mixed types
+                # in custom columns as well as the exact value of REALs.
+                exact = column.sql_type == "real" or isinstance(column, custom)
 
                 def encode(items: object) -> str:
                     if not isinstance(items, list | tuple):
@@ -258,12 +262,16 @@ class SQLiteCompiler(Compiler):
                     entries = cast(Sequence[object], items)
                     for entry in entries:
                         column.validate(entry)
-                    return encode_json([column.encode(v) for v in entries])
+                    values = [column.encode(v) for v in entries]
+                    if exact:
+                        return encode_json([encode_json(v) for v in values])
+                    return encode_json(values)
 
                 array.encoder = encode
                 op = "IN" if node.op == "=" else "NOT IN"
                 arg = self.visit(replace(value, column=array))
-                return f"{self.operand_of(node.left)} {op} (SELECT value FROM json_each({arg}))"
+                item = "__mizzle_list_scalar(value)" if exact else "value"
+                return f"{self.operand_of(node.left)} {op} (SELECT {item} FROM json_each({arg}))"
             raise QueryError("SQLite does not support ANY or ALL comparisons")
         if isinstance(node.left, AnyAll) or node.op in ("ILIKE", "NOT ILIKE"):
             raise QueryError("SQLite does not support ANY, ALL or ILIKE")

@@ -2500,3 +2500,18 @@ def test_meta_names_the_schemas_a_table_may_be_created_in(
     # H23: "New table" always sent schema "public", refused by a Studio showing only "app".
     with make_client(pg_url, schemas=("app", "public")) as c:
         assert c.get("/api/meta", headers=AUTH).json()["schemas"] == ["app", "public"]
+
+
+def test_grid_keeps_very_large_composite_numbers(client: TestClient) -> None:
+    _sql(
+        client,
+        """
+        CREATE TYPE st_pair AS (amount numeric, n int);
+        CREATE TABLE st_num(id int primary key, detail st_pair);
+        INSERT INTO st_num VALUES(1, ROW(1e5000::numeric,7)::st_pair);
+    """,
+    )
+    response = client.get("/api/tables/public/st_num/rows", headers=AUTH)
+    assert response.status_code == 200, response.text
+    [row] = response.json()["rows"]
+    assert row["detail"] == {"amount": "1" + "0" * 5000, "n": 7}

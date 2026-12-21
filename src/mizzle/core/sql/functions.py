@@ -13,7 +13,7 @@ import enum
 import math
 import re
 import uuid
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from dataclasses import replace as _replace
 from decimal import Decimal
@@ -74,14 +74,24 @@ def sql_type_of(value: object) -> str | None:
     return next((name for kind, name in _SQL_TYPES if isinstance(value, kind)), None)
 
 
-def no_none(values: object) -> None:
-    """Refuse None in an in_()/not_in() list: NOT IN with a NULL is never true (F25)."""
-    items = _cast("Sequence[object]", values) if isinstance(values, list | tuple) else ()
+SCALAR_CONTAINERS = (str, bytes, bytearray, memoryview, Mapping)
+
+
+def membership_values(values: Iterable[object]) -> list[object]:
+    """A single string, buffer or mapping must not become a sequence of candidates."""
+    if isinstance(values, SCALAR_CONTAINERS):
+        raise QueryError(
+            "in_()/not_in() take a sequence of values, not a string, buffer or mapping; "
+            "wrap it in a list"
+        )
+    items = list(values)
+    # NOT IN with a NULL is never true (F25).
     if any(v is None for v in items):
         raise QueryError(
             "None in an in_()/not_in() list never matches NULL in SQL; "
             "use is_null() (or_(in_(...), is_null(...)))"
         )
+    return items
 
 
 _NUMBERS = ("bigint", "double precision", "numeric")  # narrowest first

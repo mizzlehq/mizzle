@@ -39,6 +39,8 @@ def as_mapping(value: RowLike, table: type[Table]) -> Mapping[str, object]:
     ``py_type=`` stays one for ``encode=`` (Q8-3)."""
     if isinstance(value, Mapping):
         return value
+    if not callable(getattr(value, "model_dump", None)) or not hasattr(value, "model_fields_set"):
+        raise QueryError(f"{table.__name__} needs a mapping or model for each row")
     columns = table.__table__.columns
     out: dict[str, object] = {}
     # model_fields_set always contains Python names, even with serialize_by_alias.

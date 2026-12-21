@@ -16,7 +16,7 @@ from mizzle.core.sql.functions import (
     array_type_of,
     bind,
     column_of,
-    no_none,
+    membership_values,
     path_keys,
     sql_type_of,
     typed_case,
@@ -157,12 +157,7 @@ def _in(left: ExprBase, values: Iterable[object] | Node, negate: bool) -> Expr[b
         return BinaryOp(left, "<>" if negate else "=", quantified)
     if isinstance(values, Node):  # subquery
         return InList(left, values, negate)
-    if isinstance(values, (str, bytes)):  # a str is an Iterable[str]: "abc" is not a list (C36)
-        raise QueryError(
-            "in_()/not_in() take a sequence of values, not a string; wrap it in a list"
-        )
-    items = tuple(values)
-    no_none(items)
+    items = membership_values(values)
     return InList(left, tuple(_wrap(v, left) for v in items), negate)
 
 

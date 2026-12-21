@@ -11,7 +11,7 @@ import json
 import math
 import re
 import uuid
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, replace
 from decimal import Decimal
 from typing import TYPE_CHECKING, cast
@@ -20,7 +20,14 @@ from mizzle.core.errors import QueryError
 from mizzle.core.naming import Casing
 from mizzle.core.schema.column import MISSING, ColumnBase
 from mizzle.core.sql.alias import TableAlias
-from mizzle.core.sql.functions import CaseBase, array_type_of, column_of, no_none, typed_case
+from mizzle.core.sql.functions import (
+    SCALAR_CONTAINERS,
+    CaseBase,
+    array_type_of,
+    column_of,
+    membership_values,
+    typed_case,
+)
 from mizzle.core.sql.nodes import (
     Aggregate,
     AnyAll,
@@ -61,6 +68,13 @@ if TYPE_CHECKING:
     from mizzle.core.query.select import CompoundBase, Cte, SelectBase, Slot, Source
     from mizzle.core.query.update import Delete, Update
     from mizzle.core.schema.table import Table
+
+
+def page_count(name: str, value: object) -> int:
+    """Both databases bind LIMIT and OFFSET as signed 64-bit integers."""
+    if not isinstance(value, int) or isinstance(value, bool) or not 0 <= value < 2**63:
+        raise QueryError(f"{name} must be a non-negative int within signed 64-bit range")
+    return value
 
 
 @dataclass(frozen=True)
@@ -111,10 +125,10 @@ class CompiledQuery:
         for value, p in zip(self.params, self.placeholders, strict=True):
             if p is not None:
                 value = values[p.name]
+                if p.page_count is not None:
+                    value = page_count(p.page_count, value)
                 if p.in_list:  # as a literal list (G28)
-                    if value is None:
-                        raise QueryError("in_()/not_in() need a sequence, got None")
-                    no_none(value)
+                    value = _list_values(p.column, value)
                 if p.validate_write and p.column is not None:
                     p.column.validate(value)
                 value = _bound(p.column, value) if p.column else value
@@ -203,6 +217,23 @@ def _name(column: ColumnBase) -> str:
     return (column if column.table is not None else column.base_column()).qualified_name
 
 
+def _list_values(column: ColumnBase | None, value: object) -> Sequence[object]:
+    """A list of candidates, not a multidimensional array PostgreSQL would flatten."""
+    if not isinstance(value, Collection):
+        raise QueryError("in_()/not_in() need a sequence of values")
+    items = membership_values(value)
+    # JSON arrays and vectors can themselves be individual candidates.
+    accepts = column.base_column().accepts if column is not None else ()
+    if accepts is not None and any(
+        isinstance(v, Collection)
+        and not isinstance(v, SCALAR_CONTAINERS)
+        and (object in accepts or not isinstance(v, accepts))
+        for v in items
+    ):
+        raise QueryError("in_()/not_in() need a flat list of values")
+    return items
+
+
 def _bound(column: ColumnBase, value: object) -> object:
     """A placeholder's value. Its type was fixed at compile time, so an int too big for the
     integer column cannot be cast as a literal is (F28): a clear error, not a DataError."""
@@ -233,22 +264,25 @@ def _encode(column: ColumnBase, value: object) -> object:
             )
     if limit is not None:
         return column.encode(_as_ints(value))
-    base = column.base_column()
-    accepts = base.accepts
-    if (
-        accepts is not None
-        and object not in accepts
-        and isinstance(value, bool | float | datetime.date)
-    ):
-        coerced = (
-            (isinstance(value, bool) and bool not in accepts)
-            or (isinstance(value, float) and float not in accepts)
-            or (isinstance(value, datetime.datetime) and datetime.datetime not in accepts)
-        )
-        if coerced:
-            expected = " | ".join(t.__name__ for t in accepts)
-            raise QueryError(f"{_name(column)} expects {expected}; got {type(value).__name__}")
+    accepts = column.base_column().accepts
+    if accepts is not None and object not in accepts:
+        _check_coercion(column, accepts, value)
     return column.encode(value)
+
+
+def _check_coercion(column: ColumnBase, accepts: tuple[type, ...], value: object) -> None:
+    if column.item is not None and isinstance(value, list | tuple):
+        for item in cast(Sequence[object], value):
+            if isinstance(item, accepts) and isinstance(item, list | tuple):
+                continue  # vectors and other list-valued scalar types
+            _check_coercion(column, accepts, item)
+    elif (
+        (isinstance(value, bool) and bool not in accepts)
+        or (isinstance(value, float) and float not in accepts)
+        or (isinstance(value, datetime.datetime) and datetime.datetime not in accepts)
+    ):
+        expected = " | ".join(t.__name__ for t in accepts)
+        raise QueryError(f"{_name(column)} expects {expected}; got {type(value).__name__}")
 
 
 def _wider_int(column: ColumnBase, value: object) -> str | None:
