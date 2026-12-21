@@ -534,21 +534,43 @@ WHERE t.typtype OPERATOR(pg_catalog.<>) 'd' AND t.typcategory OPERATOR(pg_catalo
 _JSON_TYPE = re.compile(r"jsonb?")
 
 
+def _hex(value: object) -> bytes | None:
+    """The bytes of a ``\\x`` hex string, the grid's form of a SQLite blob."""
+    if isinstance(value, str) and value.startswith("\\x"):
+        try:
+            return bytes.fromhex(value[2:])
+        except ValueError:
+            pass
+    return None
+
+
+def _blob_affinity(base: str) -> bool:
+    """SQLite's BLOB affinity rule, for a cell with no value yet. An untyped column also has
+    it, but there a typed value stays text, as it does in SQL."""
+    t = base.upper()
+    return "BLOB" in t and not any(s in t for s in ("INT", "CHAR", "CLOB", "TEXT"))
+
+
 def _param(
-    params: list[object], type_name: str, value: object, base: str, sqlite: bool = False
+    params: list[object],
+    type_name: str,
+    value: object,
+    base: str,
+    sqlite: bool = False,
+    blob: bool = False,
 ) -> str:
     """``value`` cast to ``type_name``: the column's type for a value written,
-    ``_compared_type`` for one compared."""
+    ``_compared_type`` for one compared. ``blob``: the SQLite cell written holds a blob, so
+    ``value`` is its ``\\x`` hex (decided by storage class: SQLite's declared type does not
+    fix it, and the grid shows every blob as hex)."""
     if sqlite:
         if isinstance(value, dict | list):
             value = json.dumps(value)
-        if base == "BLOB" and isinstance(value, str):
+        if blob and isinstance(value, str):
             if not value.startswith("\\x"):
                 raise StudioError("enter binary values as hexadecimal with a backslash-x prefix")
-            try:
-                value = bytes.fromhex(value[2:])
-            except ValueError:
-                raise StudioError("invalid hexadecimal value") from None
+            if (value := _hex(value)) is None:
+                raise StudioError("invalid hexadecimal value")
         if (
             base.startswith("BOOL")
             and isinstance(value, str)
@@ -611,19 +633,29 @@ def _where(
         op = f.get("op")
         if isinstance(op, str) and op in _COMPARE:
             b = base[column["name"]]
-            value = _param(params, _compared_type(column, b), f.get("value"), b, sqlite)
             if sqlite:
                 operator = {"eq": "=", "ne": "<>", "lt": "<", "lte": "<=", "gt": ">", "gte": ">="}[
                     op
                 ]
-                parts.append(f"{ref} {operator} {value}")
+                parts.append(_sqlite_compare(params, ref, operator, f.get("value"), b))
                 continue
+            value = _param(params, _compared_type(column, b), f.get("value"), b)
             parts.append(_compare(op, ref, value, ops.get(column["name"])))
         elif op in ("like", "ilike"):
-            params.append(_as_text(f.get("value")) or "")
+            pattern = _as_text(f.get("value")) or ""
             if sqlite:
-                parts.append(f"{ref} LIKE ?{len(params)} ESCAPE '\\'")
+                # A blob matches as the grid shows it. LIKE ignores ASCII case; GLOB keeps it.
+                params.append(pattern if op == "ilike" else _glob(pattern))
+                shown = (
+                    f"CASE WHEN typeof({ref}) = 'blob' THEN '\\x' || lower(hex({ref}))"
+                    f" ELSE {ref} END"
+                )
+                match = (
+                    f"LIKE ?{len(params)} ESCAPE '\\'" if op == "ilike" else f"GLOB ?{len(params)}"
+                )
+                parts.append(f"{shown} {match}")
                 continue
+            params.append(pattern)
             like = "~~" if op == "like" else "~~*"
             pattern = f"${len(params)}::pg_catalog.text"
             parts.append(f"{ref}::pg_catalog.text OPERATOR(pg_catalog.{like}) {pattern}")
@@ -634,6 +666,35 @@ def _where(
         else:
             raise StudioError(f"unknown filter operator {op!r}")
     return f" WHERE {' AND '.join(parts)}" if parts else ""
+
+
+def _sqlite_compare(params: list[object], ref: str, operator: str, value: object, base: str) -> str:
+    """``ref <operator> value``. A ``\\x`` hex value is compared as its bytes with a blob cell
+    and as text with any other: the grid shows a blob as hex, and text may look the same."""
+    text = _param(params, base, value, base, True)
+    if (blob := _hex(value)) is None:
+        return f"{ref} {operator} {text}"
+    params.append(blob)
+    return (
+        f"CASE WHEN typeof({ref}) = 'blob' THEN {ref} {operator} ?{len(params)}"
+        f" ELSE {ref} {operator} {text} END"
+    )
+
+
+_GLOB_LITERAL = {"*": "[*]", "?": "[?]", "[": "[[]"}
+
+
+def _glob(like: str) -> str:
+    """A LIKE pattern (``\\`` escapes) as the case-sensitive GLOB pattern that matches the same."""
+    out: list[str] = []
+    chars = iter(like)
+    for ch in chars:
+        if ch == "\\":
+            ch = next(chars, ch)
+            out.append(_GLOB_LITERAL.get(ch, ch))
+        else:
+            out.append({"%": "*", "_": "?"}.get(ch) or _GLOB_LITERAL.get(ch, ch))
+    return "".join(out)
 
 
 def _sqlite_key(value: object) -> JSON:
@@ -686,13 +747,15 @@ def _key_match(
     parts: list[str] = []
     for c in pk["columns"]:
         to = _compared_type(_column(table, c), base[c])
+        ref = f"t.{quote(c)}"
         if sqlite and isinstance(values[c], dict):
             params.append(_sqlite_key_value(values[c]))
-            param = f"?{len(params)}"
+            parts.append(f"{ref} IS ?{len(params)}")
+        elif sqlite:
+            parts.append(_sqlite_compare(params, ref, "IS", values[c], base[c]))
         else:
-            param = _param(params, to, values[c], base[c], sqlite)
-        ref = f"t.{quote(c)}"
-        parts.append(f"{ref} IS {param}" if sqlite else _compare("eq", ref, param, ops.get(c)))
+            param = _param(params, to, values[c], base[c])
+            parts.append(_compare("eq", ref, param, ops.get(c)))
     return " AND ".join(parts)
 
 
@@ -1117,7 +1180,14 @@ async def insert_row(studio: Studio, request: Request) -> Response:
         columns = [_column(table, c) for c in values]
         names = ", ".join(quote(c["name"]) for c in columns)
         placeholders = ", ".join(
-            _param(params, c["type"], values[c["name"]], base[c["name"]], studio.sqlite)
+            _param(
+                params,
+                c["type"],
+                values[c["name"]],
+                base[c["name"]],
+                studio.sqlite,
+                _blob_affinity(base[c["name"]]),
+            )
             for c in columns
         )
         sql = f"INSERT INTO {target} ({names}) VALUES ({placeholders}) RETURNING {returning}"
@@ -1141,15 +1211,25 @@ async def update_row(studio: Studio, request: Request) -> Response:
     params: list[object] = []
     match = _key_match(table, base, body.get("key"), params, studio.operators(table), studio.sqlite)
     key_params = list(params)  # the key's placeholders come first, so ``match`` reuses them
-    sets = ", ".join(
-        f"{quote(c['name'])} = "
-        f"{_param(params, c['type'], values[c['name']], base[c['name']], studio.sqlite)}"
-        for c in (_column(table, name) for name in values)
-    )
+    columns = [_column(table, name) for name in values]
     target = f"{_relation(table)} AS t"
     returning = studio.grid_projection(table, base)
-    sql = f"UPDATE {target} SET {sets} WHERE {match} RETURNING {returning}"
     async with studio.pool().acquire() as conn, conn.transaction():
+        blobs = [False] * len(columns)
+        if studio.sqlite:  # a cell's storage class, not its declared type, says it holds a blob
+            kinds = ", ".join(f"typeof(t.{quote(c['name'])})" for c in columns)
+            found = await conn.fetch(f"SELECT {kinds} FROM {target} WHERE {match}", key_params)
+            if found:
+                blobs = [
+                    k == "blob" or (k == "null" and _blob_affinity(base[c["name"]]))
+                    for c, k in zip(columns, found[0], strict=True)
+                ]
+        sets = ", ".join(
+            f"{quote(c['name'])} = "
+            f"{_param(params, c['type'], values[c['name']], base[c['name']], studio.sqlite, b)}"
+            for c, b in zip(columns, blobs, strict=True)
+        )
+        sql = f"UPDATE {target} SET {sets} WHERE {match} RETURNING {returning}"
         rows = await conn.fetch(sql, params)
         _one_row(len(rows))
         if not rows and await conn.fetch(f"SELECT 1 FROM {target} WHERE {match}", key_params):

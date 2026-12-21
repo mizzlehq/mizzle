@@ -180,8 +180,12 @@ pass `--dialect sqlite` to either command.
 Install `mizzle[studio]` and run `mizzle studio` from the project root. Use
 `mizzle studio --read-only` to open an existing file in SQLite's read-only mode.
 The grid supports filtering, sorting, editing by primary key and CSV or JSON export.
-Enter blobs as hexadecimal with a `\x` prefix. The SQL console, relationship diagram
-and structure editor use the configured SQLite database.
+The grid shows a blob as hexadecimal with a `\x` prefix. A cell that holds a blob, or
+an empty cell in a `BLOB` column, takes hexadecimal the same way; any other cell keeps
+the text you type. Filters compare a blob by that hexadecimal form. The "contains"
+filter ignores case only for ASCII letters, as SQLite's `LIKE` does, so `é` does not
+match `É`. The SQL console, relationship diagram and structure editor use the
+configured SQLite database.
 
 ## Connections and limits
 

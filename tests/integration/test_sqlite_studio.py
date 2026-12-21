@@ -360,3 +360,52 @@ def test_untyped_sqlite_cells_accept_text_without_relaxing_blob_checks(tmp_path:
         assert refused.status_code == 400
     with sqlite3.connect(path) as db:
         assert db.execute("SELECT value, data FROM items").fetchone() == ("edited", b"A")
+
+
+def test_sqlite_grid_writes_cells_by_storage_class(tmp_path: Path) -> None:
+    path = tmp_path / "blobs.db"
+    with sqlite3.connect(path) as db:
+        db.executescript("""
+            CREATE TABLE items(id INTEGER PRIMARY KEY, a LONGBLOB, b BYTEA, c STRING, d BLOB);
+            INSERT INTO items VALUES (1, X'CAFE', X'CAFE', X'CAFE', X'CAFE'),
+                (2, X'CAFE', 'x', 'x', 'A');
+        """)
+    with client(path) as c:
+        shown = c.get(ROWS).json()["rows"][0]
+        for column in "abcd":  # the grid shows every blob as \x hex: saving it keeps the blob
+            saved = c.patch(ROWS, json={"key": {"id": 1}, "values": {column: shown[column]}})
+            assert saved.status_code == 200, saved.text
+        # A text cell in a blob column takes text, and an = filter matches it.
+        assert c.patch(ROWS, json={"key": {"id": 2}, "values": {"d": "B"}}).status_code == 200
+        assert c.post(ROWS, json={"values": {"a": r"\xbeef"}}).status_code == 201
+        filters = json.dumps([{"column": "d", "op": "eq", "value": "B"}])
+        assert c.get(ROWS, params={"filters": filters}).json()["keys"] == [{"id": 2}]
+        filters = json.dumps([{"column": "c", "op": "eq", "value": r"\xcafe"}])
+        assert c.get(ROWS, params={"filters": filters}).json()["keys"] == [{"id": 1}]
+    with sqlite3.connect(path) as db:
+        assert db.execute("SELECT a, b, c, d FROM items").fetchall() == [
+            (b"\xca\xfe", b"\xca\xfe", b"\xca\xfe", b"\xca\xfe"),
+            (b"\xca\xfe", "x", "x", "B"),
+            (b"\xbe\xef", None, None, None),
+        ]
+
+
+def test_sqlite_grid_like_keeps_case_and_contains_matches_blob_hex(tmp_path: Path) -> None:
+    path = tmp_path / "like.db"
+    with sqlite3.connect(path) as db:
+        db.executescript("""
+            CREATE TABLE items(id INTEGER PRIMARY KEY, title TEXT, data BLOB);
+            INSERT INTO items VALUES (1, 'ABC', X'DEADBEEF'), (2, 'abc', 'dead'), (3, 'a*c', NULL);
+        """)
+
+    def ids(op: str, column: str, value: str) -> list[int]:
+        filters = json.dumps([{"column": column, "op": op, "value": value}])
+        return [r["id"] for r in c.get(ROWS, params={"filters": filters}).json()["rows"]]
+
+    with client(path) as c:
+        assert ids("like", "title", "abc") == [2]
+        assert ids("like", "title", "a_c") == [2, 3]
+        assert ids("like", "title", "a*c") == [3]
+        assert ids("ilike", "title", "abc") == [1, 2]
+        assert ids("ilike", "data", "%DEAD%") == [1, 2]
+        assert ids("ilike", "data", r"%\\xde%") == [1]
