@@ -1,22 +1,79 @@
 """SQLite runs locally, without any external database."""
 
 import asyncio
+import math
 import sqlite3
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
+from datetime import UTC, datetime, timedelta, timezone
+from datetime import date as _date
+from decimal import Decimal
 from pathlib import Path
 
 import pytest
 
-from mizzle import Database, Table, eq, excluded, in_, many, one, placeholder, sql
+from mizzle import (
+    Database,
+    Table,
+    alias,
+    avg,
+    between,
+    case_,
+    cast,
+    coalesce,
+    count,
+    current_date,
+    desc,
+    eq,
+    excluded,
+    get_field,
+    get_field_text,
+    gt,
+    gte,
+    in_,
+    is_distinct_from,
+    is_not_distinct_from,
+    length,
+    lower,
+    lt,
+    many,
+    max_,
+    mod,
+    ne,
+    not_in,
+    now,
+    nullable,
+    one,
+    placeholder,
+    round_,
+    row_number,
+    sql,
+    substring,
+)
 from mizzle.core.errors import (
+    CheckViolation,
     DatabaseError,
     ForeignKeyViolation,
     QueryError,
     QueryTimeout,
     UniqueViolation,
 )
-from mizzle.sqlite import SQLiteDialect, blob, boolean, create_all, integer, json, real, text
+from mizzle.core.schema.column import ColumnBase
+from mizzle.core.schema.constraints import Constraint
+from mizzle.core.sql.nodes import Expr
+from mizzle.sqlite import (
+    SQLiteDialect,
+    blob,
+    boolean,
+    create_all,
+    date,
+    integer,
+    json,
+    real,
+    text,
+    timestamp,
+    untyped,
+)
 
 
 class Authors(Table, name="authors"):
@@ -1296,3 +1353,293 @@ async def test_sqlite_prepared_in_list_carries_blobs() -> None:
         assert await query.execute(xs=["00ff", 5]) == [(2,)]
         with pytest.raises(QueryError, match="list"):
             await query.execute(xs=[["blob", "00ff"]])
+
+
+class Facts(Table, name="facts"):
+    id = integer().primary_key()
+    doc = json[object]()
+    n = integer()
+    r = real()
+    s = text()
+    b = boolean()
+    d = date()
+    at = timestamp()
+    tz = timestamp(tz=True)
+    u = untyped()
+
+
+@pytest.fixture
+async def facts() -> AsyncIterator[Database]:
+    async with await Database.connect("sqlite:///:memory:", schema=[Facts]) as db:
+        await create_all(db)
+        yield db
+
+
+async def _ids(db: Database, condition: object, **values: object) -> list[int]:
+    query = db.select(Facts.id).from_(Facts).where(condition).order_by(Facts.id)  # pyright: ignore[reportArgumentType]
+    return [i for (i,) in await query.prepare().execute(**values)]
+
+
+async def _one(db: Database, *exprs: object) -> tuple[object, ...]:
+    [row] = await db.select(*exprs).from_(Facts).limit(1)
+    return tuple(row)  # pyright: ignore[reportArgumentType]
+
+
+async def test_sqlite_json_integers_beyond_64_bits(facts: Database) -> None:
+    big = 2**63
+    await facts.insert_many(Facts, [{"id": i, "doc": {"v": big + i}} for i in (1, 2, 3)])
+    v = get_field(Facts.doc, "v")
+    assert await _ids(facts, eq(v, big + 1)) == [1]
+    assert await _ids(facts, ne(v, big + 1)) == [2, 3]
+    assert await _ids(facts, in_(v, [big + 2, 7])) == [2]
+    assert await _ids(facts, gt(v, placeholder("p")), p=big + 1) == [2, 3]
+
+
+async def test_sqlite_json_operands_share_one_order(facts: Database) -> None:
+    # PostgreSQL's order: [] first, then by type; arrays and objects by size, then content.
+    values: list[object] = [[], None, "", "ab", "b", -3, 1, 9, 10, False, True]
+    values += [[9], [1, 2], {"z": 1}, {"a": 2, "b": 1}]
+    rows = [{"id": i, "doc": {"v": v, "w": 1.0}} for i, v in enumerate(values, 1)]
+    await facts.insert_many(Facts, rows[::-1])
+    v, w = get_field(Facts.doc, "v"), get_field(Facts.doc, "w")
+    everything = list(range(1, len(rows) + 1))
+    query = facts.select(Facts.id).from_(Facts)
+    assert [i for (i,) in await query.order_by(v)] == everything
+    assert [i for (i,) in await query.order_by(desc(v))] == everything[::-1]
+    ranked = facts.select(Facts.id, row_number().over(order_by=v)).from_(Facts)
+    assert all(i == n for i, n in await ranked)
+    assert await _ids(facts, between(v, 1, 10)) == [7, 8, 9]
+    assert await _ids(facts, eq(v, w)) == [7]
+    assert await _ids(facts, gt(v, "ab")) == everything[4:]
+    assert await _ids(facts, lt(v, True)) == everything[:10]
+    assert await _ids(facts, gte(v, [1, 2])) == [13, 14, 15]
+    assert await _ids(facts, eq(v, {"b": 1.0, "a": 2})) == [15]
+    assert await _ids(facts, eq(nullable(v), 1.0)) == [7]
+    assert await _ids(facts, lt(coalesce(v, 0), 9)) == everything[:7]
+    assert await _ids(facts, is_not_distinct_from(v, 1.0)) == [7]
+    assert await _ids(facts, in_(v, placeholder("p")), p=[1.0, [1.0, 2]]) == [7, 13]
+    assert await _ids(facts, not_in(v, placeholder("p")), p=[{"b": 1, "a": 2}]) == everything[:-1]
+    other = alias(Facts, "other")
+    lookup = facts.select(get_field(other.doc, "w")).from_(other).where(eq(other.id, 1))
+    assert await _ids(facts, eq(v, lookup)) == [7]  # pyright: ignore[reportArgumentType, reportCallIssue]
+    assert await _ids(facts, in_(v, lookup)) == [7]
+    assert await _ids(facts, eq(Facts.doc, {"w": 1, "v": 9})) == [8]
+    assert await _one(facts, count(w, distinct=True)) == (1,)
+    with pytest.raises(QueryError, match="JSON with a text"):
+        await _ids(facts, eq(v, Facts.s))  # pyright: ignore[reportArgumentType, reportCallIssue]
+
+
+async def test_sqlite_json_checks_refuse_what_they_cannot_compare() -> None:
+    from mizzle import check
+
+    def table(condition: Callable[[ColumnBase], Expr[bool]]) -> type[Table]:
+        class Checked(Table, name="checked"):
+            id = integer().primary_key()
+            doc = json[object]()
+
+            @classmethod
+            def config(cls) -> list[Constraint]:
+                return [check("ok", condition(cls.doc))]
+
+        return Checked
+
+    allowed = table(lambda doc: between(nullable(get_field(doc, "n")), 1, 10))
+    async with await Database.connect("sqlite:///:memory:", schema=[allowed]) as db:
+        await create_all(db)
+        await db.insert(allowed).values(id=1, doc={"n": 9.5})
+        with pytest.raises(CheckViolation):
+            await db.insert(allowed).values(id=2, doc={"n": 11})
+    for refused in (
+        table(lambda doc: eq(get_field(doc, "n"), 2**63)),
+        table(lambda doc: gt(get_field(doc, "n"), "x")),
+        table(lambda doc: is_distinct_from(get_field(doc, "n"), 1)),
+        table(lambda doc: cast(get_field_text(doc, "n"), boolean())),  # pyright: ignore[reportArgumentType]
+    ):
+        async with await Database.connect("sqlite:///:memory:", schema=[refused]) as db:
+            with pytest.raises(QueryError, match="schema expression"):
+                await create_all(db)
+
+
+async def test_sqlite_cast_to_boolean(facts: Database) -> None:
+    docs = [{"v": True}, {"v": False}, {"v": None}]
+    rows = [(5, "off"), (0, " YES "), (1, "tr")]
+    await facts.insert_many(
+        Facts,
+        [
+            {"id": i, "doc": doc, "n": n, "s": s}
+            for i, (doc, (n, s)) in enumerate(zip(docs, rows, strict=True), 1)
+        ],
+    )
+    text_v = cast(get_field_text(Facts.doc, "v"), boolean())
+    query = facts.select(text_v, cast(get_field(Facts.doc, "v"), boolean())).from_(Facts)
+    assert await query.order_by(Facts.id) == [(True, True), (False, False), (None, None)]
+    assert await _ids(facts, eq(text_v, True)) == [1]
+    query = facts.select(cast(Facts.n, boolean()), cast(Facts.s, boolean())).from_(Facts)
+    assert await query.order_by(Facts.id) == [(True, False), (False, True), (True, True)]
+
+
+async def test_sqlite_cast_to_integer_and_text(facts: Database) -> None:
+    docs = [(0.5, 2.5), (1.5, -2.5), (-2.5, 7)]
+    await facts.insert_many(
+        Facts,
+        [
+            {"id": i, "r": r, "doc": {"x": x, "v": True}, "s": "off", "b": True}
+            for i, (r, x) in enumerate(docs, 1)
+        ],
+    )
+    # double precision rounds half to even, numeric (jsonb, avg()) half away from zero.
+    numbers = facts.select(cast(Facts.r, integer()), cast(get_field(Facts.doc, "x"), integer()))
+    assert await numbers.from_(Facts).order_by(Facts.id) == [(0, 3), (2, -3), (-2, 7)]
+    assert await _one(facts, cast(avg(Facts.id + 1) / 2, integer())) == (2,)
+    assert await _one(facts, cast(Facts.b, text())) == ("true",)
+    for bad in (cast(Facts.s, integer()), cast(get_field(Facts.doc, "v"), real())):
+        with pytest.raises(DatabaseError):
+            await facts.select(bad).from_(Facts)
+
+
+async def test_sqlite_cast_to_date_drops_the_time(facts: Database) -> None:
+    late = datetime(2024, 1, 5, 23, 59, 59, 999999)
+    east = datetime(2024, 1, 5, 1, tzinfo=timezone(timedelta(hours=5)))
+    await facts.insert(Facts).values(id=1, at=late, tz=east, d=late.date())
+    row = await _one(facts, cast(Facts.at, date()), cast(Facts.tz, date()))
+    assert row == (_date(2024, 1, 5), _date(2024, 1, 4))  # UTC
+    assert await _one(facts, cast(Facts.d, timestamp())) == (datetime(2024, 1, 5),)
+    assert await _ids(facts, eq(cast(Facts.at, date()), _date(2024, 1, 5))) == [1]
+    assert await _ids(facts, eq(cast(Facts.at, date()), Facts.d)) == [1]
+
+
+async def test_sqlite_date_arithmetic(facts: Database) -> None:
+    at = datetime(2024, 1, 3, 10, 30, 5, 123000)
+    aware = datetime(2024, 3, 1, 1, tzinfo=timezone(timedelta(hours=2)))
+    await facts.insert(Facts).values(id=1, d=_date(2024, 3, 1), at=at, tz=aware, n=1)
+    day = timedelta(days=1)
+    assert await _one(facts, Facts.d - _date(2023, 3, 1), Facts.at - datetime(2024, 1, 1)) == (
+        366,
+        timedelta(days=2, seconds=37805, microseconds=123000),
+    )
+    assert await _one(facts, Facts.d - day, Facts.at + day, day + Facts.at, Facts.tz - day) == (
+        datetime(2024, 2, 29),
+        at + day,
+        at + day,
+        datetime(2024, 2, 28, 23, tzinfo=UTC),
+    )
+    assert await _one(facts, max_(Facts.at - datetime(2024, 1, 3))) == (at - datetime(2024, 1, 3),)
+    elapsed = Facts.at - datetime(2024, 1, 1)
+    assert await _ids(facts, gt(elapsed, 2 * day)) == [1]
+    assert await _ids(facts, gt(elapsed, placeholder("p")), p=3 * day) == []
+    assert await _ids(facts, gt(Facts.tz, now() - day)) == []
+    assert await _ids(facts, in_(Facts.at + day, placeholder("p")), p=[at + day]) == [1]
+    assert await _ids(facts, eq(Facts.d + day, Facts.d)) == []  # pyright: ignore[reportArgumentType, reportCallIssue]
+    assert await facts.update(Facts).set(at=Facts.at + day).where(eq(Facts.id, 1)) == 1
+    assert await _one(facts, Facts.at) == (at + day,)
+    for wrong in (current_date() - 7, Facts.d + Facts.n, elapsed * 2):  # pyright: ignore[reportOperatorIssue]
+        with pytest.raises(QueryError, match="SQLite cannot compute"):
+            await facts.select(wrong).from_(Facts)
+
+
+async def test_sqlite_decimal_next_to_an_expression(facts: Database) -> None:
+    await facts.insert_many(Facts, [{"id": 1, "n": 4}, {"id": 2, "n": 5}, {"id": 3, "n": 9}])
+    assert await _ids(facts, eq(Facts.id + 1, Decimal("2"))) == [1]  # pyright: ignore[reportArgumentType, reportCallIssue]
+    assert await _ids(facts, gt(Facts.id + 1, Decimal("2.5"))) == [2, 3]  # pyright: ignore[reportArgumentType, reportCallIssue]
+    assert await _ids(facts, gt(Facts.id + 1, placeholder("p")), p=Decimal("3.5")) == [3]
+    means = facts.select(Facts.id).from_(Facts).group_by(Facts.id)
+    assert await means.having(gt(avg(Facts.n), Decimal("8.5"))) == [(3,)]
+    exact = Decimal(2**53 + 1)
+    assert await _ids(facts, eq(Facts.id + (2**53), exact)) == [1]  # pyright: ignore[reportArgumentType, reportCallIssue]
+    for lossy in (exact + Decimal("0.5"), Decimal("nan")):
+        with pytest.raises(QueryError, match="SQLite cannot hold"):
+            await _ids(facts, eq(Facts.id + 1, lossy))  # pyright: ignore[reportArgumentType, reportCallIssue]
+
+
+async def test_sqlite_compares_integers_beyond_64_bits(facts: Database) -> None:
+    low = -(2**63)
+    await facts.insert_many(Facts, [{"id": 1, "n": 4}, {"id": 2, "n": low}, {"id": 3, "n": 9}])
+    assert await _ids(facts, eq(Facts.n, 2**64)) == []
+    assert await _ids(facts, lt(Facts.n, 2**64)) == [1, 2, 3]
+    assert await _ids(facts, eq(Facts.n, low - 1)) == []  # as a REAL it would equal low
+    assert await _ids(facts, not_in(Facts.n, [2**64, 4])) == [2, 3]
+    with pytest.raises(QueryError, match="64 bits"):
+        await facts.select(Facts.n + 2**64).from_(Facts)
+
+
+async def test_sqlite_mod_with_real_divisor(facts: Database) -> None:
+    await facts.insert(Facts).values(id=7, n=2**62 + 1, r=2.5)
+    row = await _one(facts, mod(Facts.id, Facts.r), mod(Facts.n, 10))  # pyright: ignore[reportArgumentType]
+    assert row == (2.0, (2**62 + 1) % 10)
+    assert await _one(facts, mod(max_(Facts.id), avg(Facts.r))) == (2,)  # pyright: ignore[reportArgumentType]
+
+
+async def test_sqlite_round_to_negative_digits(facts: Database) -> None:
+    await facts.insert(Facts).values(id=1, n=-17, r=2.675)
+    big = cast(sql("{}", 2**62 + 1), integer())
+    row = await _one(facts, round_(Facts.n, -1), round_(Facts.n, -2), round_(Facts.r, 2))
+    assert row == (Decimal(-20), Decimal(0), Decimal("2.68"))
+    assert all(isinstance(v, Decimal) for v in row)
+    assert await _one(facts, round_(big, 1)) == (Decimal(2**62 + 1),)
+
+
+async def test_sqlite_substring_before_the_first_character(facts: Database) -> None:
+    await facts.insert(Facts).values(id=1, s="abcdef")
+    s = Facts.s
+    assert await _one(facts, substring(s, -1, 4), substring(s, 0), substring(s, -5, 3)) == (
+        "ab",
+        "abcdef",
+        "",
+    )
+    with pytest.raises(QueryError, match="negative"):
+        await _one(facts, substring(s, 2, -1))
+
+
+async def test_sqlite_literal_expressions_keep_their_types(facts: Database) -> None:
+    await facts.insert(Facts).values(id=1, s="abc")
+    yes = gt(Facts.id, 0)
+    row = await _one(
+        facts,
+        case_().when(yes, True).else_(False),
+        coalesce(gt(Facts.n, 3), False),
+        case_().when(yes, _date(2001, 1, 1)).else_(_date(2000, 1, 1)),
+        case_().when(yes, datetime(2001, 1, 1, 5, tzinfo=UTC)),
+        avg(Facts.id + 1),
+        avg(length(Facts.s)),
+    )
+    stamp = datetime(2001, 1, 1, 5, tzinfo=UTC)
+    assert row == (True, False, _date(2001, 1, 1), stamp, Decimal(2), Decimal(3))
+    assert [type(v) for v in row] == [bool, bool, _date, datetime, Decimal, Decimal]
+
+
+async def test_sqlite_prepared_list_on_an_expression(facts: Database) -> None:
+    await facts.insert_many(Facts, [{"id": i, "s": "Ab"} for i in (1, 2, 3)])
+    listed: Expr[object] = placeholder("p")
+    assert await _ids(facts, in_(Facts.id + 1, listed), p=[2, 4]) == [1, 3]
+    assert await _ids(facts, not_in(Facts.id + 1, listed), p=[2, 2**64]) == [2, 3]
+    assert await _ids(facts, in_(lower(Facts.s), listed), p=["ab"]) == [1, 2, 3]
+
+
+async def test_sqlite_prepared_list_holds_infinity(facts: Database) -> None:
+    values: list[object] = [math.inf, 1.5, "a"]
+    await facts.insert_many(Facts, [{"id": i, "u": v} for i, v in enumerate(values, 1)])
+    listed: Expr[object] = placeholder("p")
+    assert await _ids(facts, in_(Facts.u, listed), p=[math.inf, "a"]) == [1, 3]
+    assert await _ids(facts, in_(Facts.u, listed), p=[-math.inf]) == []
+    with pytest.raises(QueryError, match="NaN"):
+        await _ids(facts, in_(Facts.u, listed), p=[math.nan])
+
+
+def test_sqlite_plain_comparisons_keep_their_sql() -> None:
+    # An index can only serve a bare column.
+    db = Database(dialect=SQLiteDialect())
+    conditions = [
+        eq(Facts.n, 1),
+        between(Facts.d, _date(2024, 1, 1), _date(2024, 1, 2)),
+        in_(Facts.s, ["a", "b"]),
+        gt(Facts.tz, placeholder("p")),
+        eq(get_field_text(Facts.doc, "v"), "x"),
+    ]
+    sqls = [db.select(Facts.id).from_(Facts).where(c).to_sql()[0] for c in conditions]
+    assert [s.partition(" WHERE ")[2] for s in sqls[:4]] == [
+        '"facts"."n" = ?1',
+        '"facts"."d" BETWEEN ?1 AND ?2',
+        '"facts"."s" IN (?1, ?2)',
+        '"facts"."tz" > ?1',
+    ]
+    assert "__mizzle" not in sqls[4]

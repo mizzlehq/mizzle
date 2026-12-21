@@ -27,6 +27,7 @@ from mizzle.core.errors import (
 )
 from mizzle.core.query.base import Row
 from mizzle.dialects.base import Connection, IsolationLevel, PoolStats
+from mizzle.dialects.sqlite.functions import register
 
 _ERRORS: dict[int, type[DatabaseError]] = {
     sqlite3.SQLITE_CONSTRAINT_UNIQUE: UniqueViolation,
@@ -534,6 +535,7 @@ class SQLiteDriver:
                 # SQLite's printf loses the sign of -0.0, which ANY columns
                 # can preserve. repr round-trips a binary64 through JSON text.
                 try:
+                    register(db)
                     db.create_function("__mizzle_real_text", 1, repr, deterministic=True)
                     db.create_function("__mizzle_list_scalar", 1, _list_scalar, deterministic=True)
                     db.create_function("__mizzle_like_glob", 1, _like_glob, deterministic=True)

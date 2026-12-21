@@ -3,6 +3,9 @@
 Use SQLite for a local application, a test database or a small script. The driver uses
 Python's built-in `sqlite3`. The example uses `RETURNING` (SQLite 3.35 or later).
 Nested relationships and prepared lists need the SQLite JSON functions.
+JSON comparisons, casts, `round_()` and date arithmetic call functions that Mizzle adds to
+each connection. To run that generated SQL on a separate Python connection, call
+`register(conn)` from `mizzle.dialects.sqlite.functions` first.
 For nested reads of `real()` and `custom()` columns, Mizzle registers `__mizzle_real_text`
 on each connection to preserve floating-point precision and signed zero. To run that
 generated SQL directly on a separate Python connection, register the same function with
@@ -74,20 +77,48 @@ keys only up to the first NUL character. Mizzle rejects NULs in object keys on
 typed writes and lookups. Check existing documents imported through raw SQL
 for such keys before using these helpers.
 
-Comparing `get_field()` or `get_path()` with a list or a dict compares minified JSON
-text. Keys must appear in the same order as in the stored document. PostgreSQL's
-`jsonb` ignores key order. Numbers compare by value, so `1.0` equals `1`. Values of
-different JSON types sort as on PostgreSQL: null, string, number, boolean, array,
-object. Strings, arrays and objects of the same type sort by their JSON text, where
-PostgreSQL uses the collation for strings and size first for arrays and objects.
-PostgreSQL also sorts an empty array before every other value.
+JSON columns, `get_field()` and `get_path()` compare and sort as PostgreSQL's `jsonb`: `1.0`
+equals `1`, integers of any size stay exact, key order does not matter, and values of
+different types sort as null, string, number, boolean, array, object, with an empty array
+before all of them. Arrays and objects sort by size first. Strings sort by their UTF-8
+bytes, where PostgreSQL uses the database's collation. These comparisons read every row,
+so for a large table compare `get_field_text()` instead, which can use an index on the same
+expression. `distinct()` and `UNION` still compare the stored JSON text. JSON next to a text,
+boolean or date expression raises `QueryError`, as PostgreSQL has no such comparison.
+
+Dates and timestamps support this arithmetic, exact to the microsecond:
+
+| Expression | Result |
+| --- | --- |
+| `date - date` | `int`, the number of days |
+| `timestamp - timestamp` | `timedelta` |
+| `date` or `timestamp`, plus or minus a `timedelta` | `datetime` |
+
+Any other arithmetic on them raises `QueryError`. `date_trunc()` and `extract()` do not exist
+on SQLite. All timestamps with a time zone are UTC, so `cast(at, date())` gives the UTC day.
+
+`cast()` follows PostgreSQL: text such as `"yes"` or `"off"` casts to a boolean, a float rounds
+to the nearest integer (a half to the even one), and text that is not a number or a date
+raises an error. A float cast to text keeps its fraction (`2.0`, where PostgreSQL writes `2`).
+
+Integers have 64 bits. A bigger number can be compared, but raises `QueryError` in
+arithmetic, and so does a `Decimal` with a fraction that a float would round to a whole
+number. Division and `mod()` by zero give NULL instead of an error.
+
+NULLs sort first on SQLite and last on PostgreSQL. Pass `nulls="first"` or `nulls="last"` to
+`asc()` or `desc()` to get the same order on both.
+
+Schema expressions such as `check()` cannot call Mizzle's functions. There, a JSON field
+can only be compared by equality or with a number, a cast to an integer drops the fraction,
+and casts to a boolean or a date, date arithmetic and rounding to negative digits raise
+`QueryError` where SQLite alone would get them wrong.
 
 `like()` and `not_like()` are case-sensitive, as on PostgreSQL, and a backslash
 escapes `%`, `_` or itself. A pattern that ends in an unescaped backslash raises an
 error, as on PostgreSQL. `ilike()`, `lower()` and `upper()` fold ASCII letters only,
 so `ilike(name, "ä%")` does not match `"Ärger"`. `avg()` of integers and `round_()`
 with digits return a `Decimal` computed from a float, so they keep about 15 significant
-digits. `current_timestamp()` returns a UTC datetime with second precision.
+digits (`round_()` of an integer is exact). `current_timestamp()` returns a UTC datetime with second precision.
 
 SQLite assigns a row ID when an `integer().primary_key()` column is omitted on insert.
 Use `serial().primary_key()` when deleted IDs must never be reused. This enables
