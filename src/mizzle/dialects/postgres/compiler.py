@@ -306,12 +306,14 @@ class PostgresCompiler(Compiler):
             item = self.json_value("x.v", column.base_column())
             if item == "x.v":
                 return ref  # elements are exact in JSON already
+            source = f"unnest({ref}) WITH ORDINALITY AS x(v, n)"
+            if isinstance(column.base_column(), CustomColumn):
+                # In FROM, unnest splits a composite into one column per field.
+                numbers = f"generate_series(1, cardinality({ref}))"
+                source = f"(SELECT unnest({ref}), {numbers}) AS x(v, n)"
             # Convert each element, keeping order and NULL arrays (ARRAY(...) is never NULL);
             # as json, so elements that nest as arrays may differ in length.
-            elements = (
-                f"ARRAY(SELECT to_json({item}) FROM unnest({ref}) WITH ORDINALITY AS x(v, n)"
-                " ORDER BY x.n)"
-            )
+            elements = f"ARRAY(SELECT to_json({item}) FROM {source} ORDER BY x.n)"
             # unnest flattens every dimension. Send inner widths so the reader
             # can regroup the converted values, even with non-1 lower bounds (B18).
             widths = (

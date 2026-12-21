@@ -543,3 +543,55 @@ async def test_nested_wide_row_preserves_order_and_types(db: Database) -> None:
         assert item.total == Decimal("3.14159265358979323846")
         assert item.data == {"v": 2}
         assert item.owner is not None and item.owner.id == 1
+
+
+class PairOwner(Table, name="rel_pair_owner"):
+    id = serial().primary_key()
+    rows = many(lambda: PairRow)
+
+
+class PairRow(Table, name="rel_pair_row"):
+    id = serial().primary_key()
+    owner_id = integer()
+    pairs = array(custom("rel_p_pair"))
+    ones = array(custom("rel_p_one"))  # one field: unnest gives its value, not the composite
+    owner = one(
+        lambda: PairOwner, fields=lambda: [PairRow.owner_id], references=lambda: [PairOwner.id]
+    )
+
+
+async def test_nested_arrays_of_composites(driver: PostgresDriver, pg_url: str) -> None:
+    drop = (
+        "DROP TABLE IF EXISTS rel_pair_row, rel_pair_owner;"
+        " DROP TYPE IF EXISTS rel_p_pair, rel_p_one"
+    )
+    async with driver.acquire() as conn:
+        await conn.execute(
+            f"""{drop}; CREATE TYPE rel_p_pair AS (a int, b text); CREATE TYPE rel_p_one AS (a int);
+            CREATE TABLE rel_pair_owner (id serial PRIMARY KEY);
+            CREATE TABLE rel_pair_row (id serial PRIMARY KEY, owner_id int, pairs rel_p_pair[],
+              ones rel_p_one[]);
+            INSERT INTO rel_pair_owner DEFAULT VALUES;
+            INSERT INTO rel_pair_row (owner_id, pairs, ones) VALUES
+              (1, ARRAY[(3,'z'),(1,'y'),NULL,(2,NULL)]::rel_p_pair[],
+                ARRAY[ROW(3),ROW(1)]::rel_p_one[]),
+              (1, '{{}}', NULL),
+              (1, '[0:1][2:3]={{{{"(4,d)","(3,c)"}},{{"(2,b)","(1,a)"}}}}', '{{}}')""",
+            [],
+        )
+    try:
+        async with await Database.connect(pg_url, schema=[PairOwner, PairRow]) as db:
+            [owner] = await db.query(PairOwner).find_many(
+                with_={"rows": {"order_by": [PairRow.id]}}
+            )
+        first, empty, grid = owner.rows
+        assert first.pairs == [{"a": 3, "b": "z"}, {"a": 1, "b": "y"}, None, {"a": 2, "b": None}]
+        assert first.ones == [{"a": 3}, {"a": 1}]
+        assert (empty.pairs, empty.ones, grid.ones) == ([], None, [])
+        assert grid.pairs == [
+            [{"a": 4, "b": "d"}, {"a": 3, "b": "c"}],
+            [{"a": 2, "b": "b"}, {"a": 1, "b": "a"}],
+        ]
+    finally:
+        async with driver.acquire() as conn:
+            await conn.execute(drop, [])
