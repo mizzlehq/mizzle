@@ -51,6 +51,8 @@ STORAGE = {
 def declared_type(value: str) -> str:
     value = value.lower()
     aliases = {"bool": "boolean", "int": "integer", "json": "json text", "float": "real"}
+    if value == "untyped":
+        return ""
     if value == "serial":
         return "INTEGER AUTOINCREMENT"
     if value.upper() in STORAGE.values():
@@ -64,7 +66,8 @@ class custom(Column[object]):
     """A nonstandard SQLite declaration. Values use sqlite3's native Python types."""
 
     def __init__(self, declaration: str, name: str | None = None) -> None:
-        if not declaration.strip() or "\x00" in declaration:
+        # An empty declaration represents a column with no type at all.
+        if (declaration and not declaration.strip()) or "\x00" in declaration:
             raise SchemaError("invalid SQLite type name")
         super().__init__(declaration.upper(), None, name)
         self.json_decoder: Callable[[object], object] | None = _custom_value
@@ -83,6 +86,8 @@ def _custom_value(raw: object) -> object:
 def builder_name(declared: str) -> str | None:
     # Preserve declarations from other tools. INT PRIMARY KEY, for example,
     # lacks the rowid behavior of INTEGER PRIMARY KEY.
+    if declared == "":
+        return "untyped"
     if declared == "INTEGER AUTOINCREMENT":
         return "serial"
     if declared in STORAGE.values():

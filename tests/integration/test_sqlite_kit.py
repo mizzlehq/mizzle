@@ -761,3 +761,30 @@ def test_sqlite_dry_run_rejects_nontransactional_migration(tmp_path: Path) -> No
     script = next((tmp_path / "migrations").glob("*bad/migration.sql"))
     script.write_text("-- mizzle:no-transaction\nCREATE TABLE bad(n);")
     assert "transactional" in cli(tmp_path, "migrate", "--dry-run", fails=True)
+
+
+def test_pull_preserves_sqlite_columns_without_a_declared_type(tmp_path: Path) -> None:
+    cli(tmp_path, "init", "--dialect", "sqlite")
+    with sqlite3.connect(tmp_path / "data.db") as db:
+        db.execute(
+            "CREATE TABLE items(id INTEGER PRIMARY KEY, untyped, value, "
+            "required NOT NULL, data BLOB)"
+        )
+        db.execute("INSERT INTO items VALUES(1,NULL,'hello',42,x'ff')")
+    cli(tmp_path, "pull", "--update")
+    schema = tmp_path / "db/schema.py"
+    assert "value = untyped()" in schema.read_text()
+    assert "required = untyped().not_null()" in schema.read_text()
+    assert "data = blob()" in schema.read_text()
+    assert "up to date" in cli(tmp_path, "push", "--force")
+    cli(tmp_path, "pull", "--out", "items.mizzle")
+    cli(tmp_path, "schema", "items.mizzle", "--out", "db/schema.py")
+    assert "No schema changes" in cli(tmp_path, "generate", "--sql")
+    cli(tmp_path, "migrate", db="fresh.db")
+    with sqlite3.connect(tmp_path / "fresh.db") as db:
+        assert [(r[1], r[2], r[3]) for r in db.execute("PRAGMA table_info(items)")][1:] == [
+            ("untyped", "", 0),
+            ("value", "", 0),
+            ("required", "", 1),
+            ("data", "BLOB", 0),
+        ]

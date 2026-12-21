@@ -34,6 +34,7 @@ __all__ = [
     "serial",
     "text",
     "timestamp",
+    "untyped",
 ]
 
 
@@ -101,6 +102,11 @@ def real(name: str | None = None) -> Column[float | None]:
     )
     column.json_decoder = lambda v: v
     return column
+
+
+def untyped(name: str | None = None) -> custom:
+    """A column without a declared type. SQLite keeps each value's storage class."""
+    return custom("", name)
 
 
 def blob(name: str | None = None) -> Column[bytes | None]:

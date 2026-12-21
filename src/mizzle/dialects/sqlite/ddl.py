@@ -22,7 +22,9 @@ def column_sql(c: ColumnSnap, primary: str | None = None) -> str:
 
     declared = c["type"]
     # A custom declared type is a single name, never SQL clauses.
-    text = f"{quote(c['name'])} {declared if builder_name(declared) else quote(declared)}"
+    text = quote(c["name"])
+    if declared:
+        text += " " + (declared if builder_name(declared) else quote(declared))
     if c["type"] == "INTEGER AUTOINCREMENT":
         if primary is None:
             raise SchemaError("SQLite serial() requires a single-column primary key")

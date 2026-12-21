@@ -385,6 +385,7 @@ def _types(dialect: str = "postgresql") -> tuple[str, ...]:
             "text",
             "timestamp",
             "timestamptz",
+            "untyped",
         )
     names = {*pg.__all__, *_ALIASES, "timestamptz", "timetz"}
     return tuple(sorted(n for n in names if _builtin(n, [], None) is not None))

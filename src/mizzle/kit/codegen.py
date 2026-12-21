@@ -206,9 +206,9 @@ class _SchemaWriter:
     def attr(self, column: str) -> str:
         """A column's attribute name; an enum class used in the class body is not shadowed."""
         name = _identifier(column)
-        # SQLite JSON builders refer to the builtin in json[object]().
-        if name == "object" and self.snapshot["dialect"] == "sqlite":
-            return "object_"
+        # Keep SQLite's untyped() builder and the builtin in json[object]() visible.
+        if name in ("object", "untyped") and self.snapshot["dialect"] == "sqlite":
+            return f"{name}_"
         return f"{name}_" if name in self.enum_classes.values() else name
 
     def attrs_of(self, columns: Iterable[str]) -> dict[str, str]:

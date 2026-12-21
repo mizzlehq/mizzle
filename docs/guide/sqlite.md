@@ -157,7 +157,11 @@ will adopt. A matching table name alone is insufficient.
 `mizzle pull --out app.mizzle` writes the schema language form.
 
 A SQLite schema file can use `int`, `serial`, `text`, `real`, `bool`, `blob`,
-`json`, `date`, `timestamp` and `timestamptz`.
+`json`, `date`, `timestamp`, `timestamptz` and `untyped`.
+
+For a column without a declared type, `pull` writes `untyped()` in Python.
+Each row can store a different SQLite value type. Use `blob()` for binary data.
+SQLite requires an explicit type on every column in a `STRICT` table.
 
 ```mizzle
 table tasks {

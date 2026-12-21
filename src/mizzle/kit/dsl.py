@@ -940,6 +940,7 @@ class _Builder:
                     "boolean",
                     "real",
                     "blob",
+                    "untyped",
                     "text",
                     "date",
                     "timestamp",

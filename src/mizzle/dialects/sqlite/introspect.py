@@ -208,7 +208,7 @@ async def _table(conn: Connection, name: str, sql: str) -> TableSnap:
     primary: dict[int, str] = {}
     for row in await conn.fetch_dicts("SELECT * FROM pragma_table_xinfo(?, 'main')", [name]):
         key = str(row["name"])
-        typ = str(row["type"]).upper() or "BLOB"
+        typ = str(row["type"]).upper()
         if row["pk"]:
             primary[cast(int, row["pk"])] = key
         col = ColumnSnap(

@@ -346,3 +346,17 @@ def test_sqlite_studio_allows_binary_defaults(tmp_path: Path) -> None:
         result = c.post("/api/ddl/apply", json=change)
         assert result.status_code == 200, result.text
         assert c.post(ROWS, json={"values": {}}).json()["row"]["data"] == r"\x00ff"
+
+
+def test_untyped_sqlite_cells_accept_text_without_relaxing_blob_checks(tmp_path: Path) -> None:
+    path = tmp_path / "data.db"
+    with sqlite3.connect(path) as db:
+        db.execute("CREATE TABLE items(id INTEGER PRIMARY KEY, value, data BLOB)")
+        db.execute("INSERT INTO items VALUES(1,'original',x'41')")
+    with client(path) as c:
+        changed = c.patch(ROWS, json={"key": {"id": 1}, "values": {"value": "edited"}})
+        assert changed.status_code == 200, changed.text
+        refused = c.patch(ROWS, json={"key": {"id": 1}, "values": {"data": "invalid"}})
+        assert refused.status_code == 400
+    with sqlite3.connect(path) as db:
+        assert db.execute("SELECT value, data FROM items").fetchone() == ("edited", b"A")
