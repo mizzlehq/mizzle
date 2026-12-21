@@ -299,10 +299,12 @@ async def test_sqlite_list_placeholders(lite: Database) -> None:
 
 async def test_sqlite_real_and_json(lite: Database) -> None:
     await lite.insert(Authors).values(name="Ada")
-    n = 1.2345678901234567
-    await lite.insert(Posts).values(authorId=1, title="precision", score=n)
-    [author] = await lite.query(Authors).find_many(with_={"posts": True})
-    assert author.posts[0].score == n
+    values = [1.2345678901234567, 1e300, 2.2790121708605243e274]
+    await lite.insert_many(
+        Posts, [{"authorId": 1, "title": "precision", "score": n} for n in values]
+    )
+    [author] = await lite.query(Authors).find_many(with_={"posts": {"order_by": Posts.id}})
+    assert [repr(p.score) for p in author.posts] == [repr(n) for n in values]
     with pytest.raises(QueryError):
         await lite.insert(Posts).values(authorId=1, title="NaN", score=float("nan"))
     with pytest.raises(QueryError):
@@ -941,3 +943,150 @@ async def test_cancel_while_ending_transaction_closes_session(lite: Database, fa
     with pytest.raises(QueryError, match="has ended"):
         await tx.insert(Authors).values(name="outside")
     assert await lite.select().from_(Authors) == []
+
+
+async def test_sqlite_like_matches_postgresql(lite: Database) -> None:
+    from mizzle import ilike, like, not_ilike, not_like
+
+    names = ["Abc", "abc", "100%", "1000", "x_y", "xzy", "a*[?]", "\u00c4"]
+    await lite.insert_many(Authors, [{"name": n} for n in names])
+
+    async def found(condition: object) -> list[str]:
+        query = lite.select(Authors.name).from_(Authors).where(condition).order_by(Authors.id)  # pyright: ignore[reportArgumentType]
+        return [name for (name,) in await query]
+
+    # Case-sensitive like PostgreSQL, with backslash escaping % and _.
+    assert await found(like(Authors.name, "a%")) == ["abc", "a*[?]"]
+    assert await found(not_like(Authors.name, "a%")) == [n for n in names if n[0] != "a"]
+    assert await found(like(Authors.name, "100\\%")) == ["100%"]
+    assert await found(like(Authors.name, "x\\_y")) == ["x_y"]
+    assert await found(like(Authors.name, "a*[?]")) == ["a*[?]"]
+    assert await found(like(Authors.name, "\u00e4")) == []
+    assert await found(like(Authors.name, Authors.name)) == names
+    with pytest.raises(QueryError, match="escape"):
+        await found(like(Authors.name, "a\\"))
+    by_pattern = (
+        lite.select(Authors.name).from_(Authors).where(like(Authors.name, placeholder("p")))
+    ).prepare()
+    assert await by_pattern.execute(p="A_c") == [("Abc",)]
+    assert await by_pattern.execute(p="x\\_%") == [("x_y",)]
+    # ILIKE folds ASCII case only.
+    assert await found(ilike(Authors.name, "A%")) == ["Abc", "abc", "a*[?]"]
+    assert await found(not_ilike(Authors.name, "%\\%")) == [n for n in names if n != "100%"]
+
+
+async def test_sqlite_mod_and_random(lite: Database) -> None:
+    from mizzle import lt, mod, random
+
+    big = 2**62 + 1
+    await lite.insert_many(Authors, [{"id": 7, "name": "seven"}, {"id": big, "name": "big"}])
+    query = lite.select(mod(Authors.id, 10)).from_(Authors).order_by(Authors.id)
+    assert await query == [(7,), (big % 10,)]
+    odd = lite.select(Authors.name).from_(Authors).where(eq(mod(Authors.id, 2), 1))
+    assert await odd.order_by(Authors.id) == [("seven",), ("big",)]
+    await lite.insert_many(Authors, [{"name": str(i)} for i in range(200)])
+    values = [v for (v,) in await lite.select(random()).from_(Authors)]
+    assert all(isinstance(v, float) and 0 <= v < 1 for v in values)
+    assert await lite.select(Authors.id).from_(Authors).where(lt(random(), 0.0)) == []
+
+
+class Docs(Table, name="docs"):
+    id = integer().primary_key()
+    data = json[object]()
+
+
+async def test_sqlite_json_lookup_equals_value() -> None:
+    from mizzle import get_field, get_path, in_
+
+    async with await Database.connect("sqlite:///:memory:", schema=[Docs]) as db:
+        await create_all(db)
+        await db.insert_many(
+            Docs,
+            [
+                {"data": {"o": {"b": 1, "c": [2, "x"]}, "l": [1, 2], "s": "x"}},
+                {"data": {"o": {"b": 2}, "l": [], "s": "y"}},
+            ],
+        )
+
+        async def ids(condition: object) -> list[int]:
+            return [i for (i,) in await db.select(Docs.id).from_(Docs).where(condition)]  # pyright: ignore[reportArgumentType]
+
+        assert await ids(eq(get_field(Docs.data, "o"), {"b": 1, "c": [2, "x"]})) == [1]
+        assert await ids(eq(get_field(Docs.data, "l"), [1, 2])) == [1]
+        assert await ids(eq(get_path(Docs.data, ["o", "c"]), [2, "x"])) == [1]
+        assert await ids(eq(get_field(Docs.data, "s"), "y")) == [2]
+        assert await ids(in_(get_field(Docs.data, "o"), [{"b": 2}, {"b": 3}])) == [2]
+        prepared = (
+            db.select(Docs.id).from_(Docs).where(eq(get_field(Docs.data, "l"), placeholder("v")))
+        ).prepare()
+        assert await prepared.execute(v=[]) == [(2,)]
+
+
+async def test_sqlite_timeout_inside_stream_keeps_connection(lite: Database) -> None:
+    slow = sql(
+        "WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n) SELECT sum(x) FROM n"
+    )
+    await lite.insert_many(Authors, [{"name": str(i)} for i in range(5)])
+    [before] = await lite.execute(sql("PRAGMA busy_timeout"))
+    seen: list[str] = []
+    async with lite.transaction() as tx:
+        await tx.insert(Authors).values(name="kept")
+        async for row in tx.select().from_(Authors).order_by(Authors.id).stream(1):
+            seen.append(row.name)
+            if row.id == 2:
+                with pytest.raises(QueryTimeout):
+                    await tx.with_timeout(0.05).execute(slow)
+                assert await tx.execute(sql("SELECT 1 AS one")) == [{"one": 1}]
+    assert seen == ["0", "1", "2", "3", "4", "kept"]
+    assert await lite.execute(sql("PRAGMA busy_timeout")) == [before]
+    assert await lite.select(Authors.name).from_(Authors).where(eq(Authors.name, "kept")) == [
+        ("kept",)
+    ]
+
+
+async def test_sqlite_function_results_match_types(lite: Database) -> None:
+    from datetime import UTC, datetime
+    from decimal import Decimal
+
+    from mizzle import avg, current_timestamp, round_, starts_with
+
+    await lite.insert_many(Authors, [{"name": "Ada"}, {"name": "bob"}])
+    await lite.insert(Posts).values(authorId=1, title="t", score=1.25)
+    [(mean,)] = await lite.select(avg(Authors.id)).from_(Authors)
+    assert isinstance(mean, Decimal) and mean == Decimal("1.5")
+    [(rounded,)] = await lite.select(round_(Posts.score, 1)).from_(Posts)
+    assert isinstance(rounded, Decimal) and rounded == Decimal("1.3")
+    [(stamp,)] = await lite.select(current_timestamp()).from_(Authors).limit(1)
+    assert isinstance(stamp, datetime) and stamp.tzinfo == UTC
+    query = lite.select(starts_with(Authors.name, "A")).from_(Authors).order_by(Authors.id)
+    assert await query == [(True,), (False,)]
+
+
+def test_sqlite_rejects_postgresql_only_operators() -> None:
+    from mizzle import (
+        contains,
+        count,
+        has_key,
+        not_regex,
+        not_similar_to,
+        regex,
+        similar_to,
+    )
+
+    db = Database(dialect=SQLiteDialect())
+    cases = {
+        "contains": db.select(Posts.id).from_(Posts).where(contains(Posts.data, {"n": 1})),
+        "has_key": db.select(Posts.id).from_(Posts).where(has_key(Posts.data, "n")),
+        "regex": db.select(Posts.id).from_(Posts).where(regex(Posts.title, "^a")),
+        "not_regex": db.select(Posts.id).from_(Posts).where(not_regex(Posts.title, "^a")),
+        "similar_to": db.select(Posts.id).from_(Posts).where(similar_to(Posts.title, "a%")),
+        "not_similar_to": db.select(Posts.id).from_(Posts).where(not_similar_to(Posts.title, "a%")),
+        "rollup": db.select(Posts.title, count()).from_(Posts).rollup(Posts.title),
+        "cube": db.select(Posts.title, count()).from_(Posts).cube(Posts.title),
+        "grouping_sets": db.select(Posts.title, count())
+        .from_(Posts)
+        .grouping_sets([Posts.title], []),
+    }
+    for name, query in cases.items():
+        with pytest.raises(QueryError, match=f"SQLite does not support {name}"):
+            query.to_sql()

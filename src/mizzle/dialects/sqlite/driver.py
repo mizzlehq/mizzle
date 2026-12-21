@@ -63,6 +63,12 @@ def _busy_pragma(sql: str) -> bool:
     return statement_command(sql) == "PRAGMA" and _pragma(sql)[0] == "busy_timeout"
 
 
+def _like_glob(pattern: object) -> str | None:
+    from mizzle.dialects.sqlite.compiler import like_glob
+
+    return None if pattern is None else like_glob(str(pattern))
+
+
 def database_path(url: str) -> str:
     # Three slashes for a relative path, four for an absolute path.
     if url.partition("://")[0].lower() != "sqlite":
@@ -90,6 +96,7 @@ class SQLiteConnection:
         self._worker = worker
         self._timeout = timeout
         self._depth = 0
+        self._streams = 0
 
     async def _run[T](
         self,
@@ -147,7 +154,10 @@ class SQLiteConnection:
                 return await asyncio.shield(future)
         except (asyncio.CancelledError, TimeoutError) as exc:
             cancelled.set()
-            self._db.interrupt()
+            # interrupt() fails every statement until none is active, so with an open
+            # stream only the progress callback can stop this one.
+            if not self._streams:
+                self._db.interrupt()
             with suppress(DatabaseError):
                 await asyncio.shield(future)
             if isinstance(exc, TimeoutError):
@@ -251,12 +261,14 @@ class SQLiteConnection:
         del session_safe  # SQLite keeps one connection for the lifetime of the database.
 
         cur = await self._run(sql, lambda: self._db.execute(sql, params), timeout)
+        self._streams += 1
         try:
             while batch := await self._run(
                 sql, lambda: cast(list[Row], cur.fetchmany(batch_size)), timeout
             ):
                 yield batch
         finally:
+            self._streams -= 1
             await self._run(sql, cur.close)
 
     async def _control(self, statement: str) -> None:
@@ -417,6 +429,7 @@ class SQLiteDriver:
                 try:
                     db.create_function("__mizzle_real_text", 1, repr, deterministic=True)
                     db.create_function("__mizzle_list_scalar", 1, json.loads, deterministic=True)
+                    db.create_function("__mizzle_like_glob", 1, _like_glob, deterministic=True)
                 except BaseException:
                     db.close()
                     raise
