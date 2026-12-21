@@ -147,6 +147,15 @@ def quote(ident: str) -> str:
     return '"' + no_nul(ident).replace('"', '""') + '"'
 
 
+_QUALIFIED_COLLATION = re.compile(r'"(?:[^"]|"")+"\."(?:[^"]|"")+"')
+
+
+def quote_collation(name: str) -> str:
+    """``COLLATE``'s name: ``C`` and ``en_US.utf8`` are bare names; one in another schema is
+    written ``"schema"."name"``, quoted already (M9)."""
+    return name if _QUALIFIED_COLLATION.fullmatch(no_nul(name)) else quote(name)
+
+
 # Studio renders with ``qualify=True``: a bare public name resolved through the role's
 # search_path, so a "$user" schema's same-named table was the one changed (S8-2).
 _QUALIFY = ContextVar("mizzle_qualify", default=False)
@@ -532,7 +541,7 @@ def _sequence_options(new: IdentitySnap, old: IdentitySnap | None, sql_type: str
 def column_definition(column: ColumnSnap) -> str:
     parts = [quote(column["name"]), column["type"]]
     if collation := column.get("collation"):
-        parts.append(f"COLLATE {quote(collation)}")
+        parts.append(f"COLLATE {quote_collation(collation)}")
     if generated := column.get("generated"):
         kind = "STORED" if generated["stored"] else "VIRTUAL"
         parts.append(f"GENERATED ALWAYS AS ({generated['expression']}) {kind}")
@@ -867,7 +876,7 @@ def _alter_type(step: AlterColumnType) -> str:
             f"changing {step.table}.{step.column} to or from a serial type needs a custom migration"
         )
     col = quote(step.column)
-    collate = f" COLLATE {quote(step.collation)}" if step.collation else ""
+    collate = f" COLLATE {quote_collation(step.collation)}" if step.collation else ""
     text = (
         f"ALTER TABLE {qualified(step.schema, step.table)} ALTER COLUMN {col} "
         f"SET DATA TYPE {step.new_type}{collate}"
@@ -955,7 +964,7 @@ def render_step(step: Step) -> Statement:
         case AlterColumnCollation(
             schema=schema, table=table, column=column, sql_type=sql_type, collation=collation
         ):
-            collate = f" COLLATE {quote(collation)}" if collation else ""
+            collate = f" COLLATE {quote_collation(collation)}" if collation else ""
             return alter(schema, table, f"ALTER COLUMN {quote(column)} TYPE {sql_type}{collate}")
         case AlterColumnIdentity():
             return Statement(_alter_identity(step, step.sql_type))

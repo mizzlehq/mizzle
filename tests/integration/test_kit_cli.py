@@ -721,9 +721,9 @@ async def test_pull_update_follows_a_schema_another_app_owns(
     assert await cli("pull", "--update", "--name", "tags") == 0
     recorded = follower / "migrations" / "0002_tags" / "migration.sql"
     sql = recorded.read_text()
-    assert '-- ALTER TABLE "users" ADD COLUMN "nickname" text' in sql
-    assert '-- CREATE TABLE "tags"' in sql
-    assert all(line.startswith("--") for line in sql.splitlines() if line.strip())
+    assert sql.startswith("-- mizzle:pulled\n")
+    assert '\nALTER TABLE "users" ADD COLUMN "nickname" text' in sql
+    assert '\nCREATE TABLE "tags"' in sql
     text = (follower / f"{module}.py").read_text()
     assert "class Tags(Table" in text and "nickname = text()" in text
     for name in [m for m in sys.modules if m.startswith(module)]:
@@ -734,9 +734,8 @@ async def test_pull_update_follows_a_schema_another_app_owns(
     assert await cli("check") == 0
     assert await cli("pull", "--update") == 0
     assert "Up to date with the database." in capsys.readouterr().out
-    # A recorded migration runs nothing.
     directory = MigrationsDir(follower / "migrations", "postgresql")
-    assert directory.migrations()[-1].statements() == []
+    assert directory.migrations()[-1].pulled()
 
 
 async def test_pull_columns_named_like_types_and_helpers(

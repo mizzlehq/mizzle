@@ -32,6 +32,10 @@ BREAKPOINT = "-- mizzle:breakpoint"
 NO_TRANSACTION = "-- mizzle:no-transaction"
 # A baseline from `pull`: run only on a database that does not have its objects yet (K7).
 BASELINE = "-- mizzle:baseline"
+# A record from `pull --update`: run only on a database migrate builds from the start (M3).
+PULLED = "-- mizzle:pulled"
+# How an older mizzle began one, with every statement commented out.
+_PULLED_COMMENTED = "-- Pulled from the database: another app already applied these changes."
 JOURNAL_VERSION = 1
 _INDEX = re.compile(r"^(\d+)_")
 _FOLDER = re.compile(r"\d+_[\w-]+")
@@ -146,6 +150,14 @@ class Migration:
 
     def statements(self, dialect: str = "postgresql") -> list[Statement]:
         return parse_sql(self.sql(), dialect)
+
+    def pulled(self) -> bool:
+        """Whether this is a record of changes another app applied (``pull --update``)."""
+        return self.sql().startswith((PULLED, _PULLED_COMMENTED))
+
+    def commented_out(self) -> bool:
+        """Whether this is an older mizzle's record, which cannot build anything (M2, M3)."""
+        return self.sql().startswith(_PULLED_COMMENTED) and not self.statements()
 
     def transaction_control(self, dialect: str = "postgresql") -> str | None:
         """The first COMMIT, BEGIN... in the migration. Each statement is read on its own:

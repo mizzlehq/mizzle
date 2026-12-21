@@ -214,3 +214,18 @@ def expression_tokens(text: str) -> Iterator[str]:
             if not ch.isspace():
                 yield ch
             i += 1
+
+
+def selects_star(text: str) -> bool:
+    """Whether a query has a ``SELECT *`` or ``t.*``, which PostgreSQL expands to the columns
+    of the moment when it creates a view. Not ``count(*)`` or a product."""
+    tokens = ["", *expression_tokens(text), ""]
+    for prev, token, after in zip(tokens, tokens[1:], tokens[2:], strict=False):
+        if token == "table":  # TABLE t is SELECT * FROM t
+            return True
+        if token == "*" and (
+            prev in ("select", "all", "distinct", ",", ".")
+            or (prev == ")" and after in ("from", ","))  # DISTINCT ON (a) *
+        ):
+            return True
+    return False

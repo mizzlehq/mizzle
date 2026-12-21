@@ -20,7 +20,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 from mizzle.core.errors import DatabaseError, DataLossBlocked, MigrationError, MizzleError
 from mizzle.core.snapshot import Snapshot, empty_snapshot
 from mizzle.core.steps import CreateTable, Step
-from mizzle.dialects.base import Dialect, Driver
+from mizzle.dialects.base import Connection, Dialect, Driver
 from mizzle.kit.codegen import render_schema_module, render_types_module
 from mizzle.kit.config import Config, load_config
 from mizzle.kit.diff import RenameKind, RenameResolver, StrictRenames, diff, no_renames
@@ -28,6 +28,7 @@ from mizzle.kit.init import init_project
 from mizzle.kit.journal import (
     BASELINE,
     CUSTOM_HEADER,
+    PULLED,
     JournalEntry,
     Migration,
     MigrationsDir,
@@ -39,11 +40,14 @@ from mizzle.kit.journal import (
 )
 from mizzle.kit.migrate import (
     apply_statements,
-    baseline_present,
+    commented_out_message,
+    comparable,
     history_complete,
     migration_lock,
+    only_recorded,
     partial_squash_message,
     pending_migrations,
+    refuse_commented_out,
     refuse_partial_squash,
     resolve_target,
     run_migrations,
@@ -154,6 +158,7 @@ def _diff_with_renames(
     *,
     compare_expressions: bool = True,
     normalized: bool = False,
+    written: Snapshot | None = None,
 ) -> list[Step]:
     """``diff`` with the --rename flags; one that matched nothing is an error, not a
     silent drop and create (C20)."""
@@ -165,7 +170,14 @@ def _diff_with_renames(
             if was is not None and dialect.same_type(was["type"], column["type"]):
                 was["type"] = column["type"]
     resolver = _resolver(args, dialect)
-    steps = diff(old, new, resolver, compare_expressions=compare_expressions, normalized=normalized)
+    steps = diff(
+        old,
+        new,
+        resolver,
+        compare_expressions=compare_expressions,
+        normalized=normalized,
+        written=written,
+    )
     if isinstance(resolver, StrictRenames) and (unused := resolver.unused()):
         raise MigrationError(
             f"--rename {', '.join(unused)} matched no removed table or column; check the "
@@ -214,6 +226,22 @@ async def _with_driver[R](config: Config, fn: Callable[[Driver, Dialect], Awaita
         return await fn(driver, dialect)
     finally:
         await driver.close()
+
+
+async def _comparable(
+    conn: Connection, dialect: Dialect, snapshot: Snapshot
+) -> tuple[Snapshot, bool]:
+    """``comparable``, saying so when expressions cannot be compared (M6)."""
+    result, normalized = await comparable(conn, dialect, snapshot)
+    if not normalized:
+        print(
+            "warning: this connection cannot create temporary tables (no TEMP privilege, or "
+            "read only), so changes to the text of defaults, checks, policies, views, index "
+            "expressions and generated columns are not compared; GRANT TEMPORARY ON DATABASE "
+            "to compare them",
+            file=sys.stderr,
+        )
+    return result, normalized
 
 
 def _schemas(config: Config, *snapshots: Snapshot) -> list[str]:
@@ -385,8 +413,17 @@ def _migrate_dry_run(config: Config, args: Args, directory: MigrationsDir) -> in
             pending = pending_migrations(
                 directory.migrations(), applied, args.to, dialect=dialect.name
             )
-            # A baseline migrate would only record prints no SQL (K4-18).
-            return [(m, await baseline_present(conn, dialect, m)) for m in pending]
+            await refuse_commented_out(conn, dialect, pending, applied)
+            building, plans = not applied, list[tuple[Migration, bool]]()
+            for m in pending:
+                # What migrate would only record prints no SQL (K4-18). On a database it builds,
+                # nothing is there yet for a record to be judged by.
+                recorded = not (building and plans) and await only_recorded(
+                    conn, dialect, directory.migrations(), pending, m, building
+                )
+                building = building and not recorded
+                plans.append((m, recorded))
+            return plans
 
     pending = asyncio.run(_with_driver(config, plan))
     if not pending:
@@ -395,7 +432,9 @@ def _migrate_dry_run(config: Config, args: Args, directory: MigrationsDir) -> in
     for migration, recorded in pending:
         print(comment(migration.name))
         if recorded:
-            print("-- record baseline: the database has its objects, so nothing runs")
+            what = "changes" if migration.pulled() else "objects"
+            kind = "pulled changes" if migration.pulled() else "baseline"
+            print(f"-- record {kind}: the database has its {what}, so nothing runs")
         else:
             print(migration.sql().rstrip())
     print(f"\n{len(pending)} pending migration(s); nothing was applied (--dry-run).")
@@ -482,6 +521,8 @@ def cmd_reset(config: Config, args: Args) -> int:
                 "transaction, and a statement that ends it would make reset impossible to "
                 "roll back. Take the transaction control out of the migration"
             )
+    if records := [m for m in migrations if m.commented_out()]:  # (M2)
+        raise MigrationError(f"refusing to reset: {commented_out_message(records)}")
     # The migrations before the first one that cannot run in a transaction re-run in the
     # same transaction as the drops; the rest run after it commits (B51).
     first = next(
@@ -629,7 +670,14 @@ def cmd_squash(config: Config, args: Args) -> int:
     steps = diff(empty_snapshot(config.dialect_name), latest, no_renames, compare_expressions=False)
     statements = dialect.render(steps)
     latest["prev_id"] = None
-    migration = directory.write(slug, statements, latest, supersedes=supersedes)
+    # A squashed baseline stays one, for a database that has the schema but no history (M8).
+    header = (
+        f"{BASELINE}\n-- Squashed from a pulled baseline. migrate records it as applied where "
+        "the database already has exactly this schema, and creates it on an empty database.\n"
+        if migrations[0].sql().startswith(BASELINE)
+        else ""
+    )
+    migration = directory.write(slug, statements, latest, header, supersedes=supersedes)
     print(f"Squashed {len(migrations)} migration(s) into {migration.name}.")
     print("A database that applied the old history treats it as applied; a fresh one runs it.")
     return 0
@@ -666,10 +714,17 @@ def cmd_push(config: Config, args: Args) -> int:
             live = await dialect.introspect(
                 conn, _schemas(config, desired), list(desired.get("roles", {}))
             )
-            # View queries and expressions as the database prints them, to compare.
-            desired = await dialect.normalize_snapshot(conn, desired)
+            # View queries and expressions as the database prints them, only to compare: the
+            # SQL that runs has them as written (M1).
+            printed, normalized = await _comparable(conn, dialect, desired)
             steps = _diff_with_renames(
-                live, desired, args, dialect, compare_expressions=False, normalized=True
+                live,
+                printed,
+                args,
+                dialect,
+                compare_expressions=False,
+                normalized=normalized,
+                written=desired,
             )
             if not steps:
                 print("Database is up to date.")
@@ -715,7 +770,7 @@ def cmd_pull(config: Config, args: Args) -> int:
     directory = MigrationsDir(config.out, config.dialect_name)
     update = args.update and bool(directory.migrations())
 
-    async def run(driver: Driver, dialect: Dialect) -> tuple[Snapshot, Snapshot]:
+    async def run(driver: Driver, dialect: Dialect) -> tuple[Snapshot, Snapshot, bool]:
         previous = _latest(directory, dialect)
         # The filter's schemas and those the project already manages, as push reads: a
         # table in another schema was recorded as dropped (H34).
@@ -727,11 +782,12 @@ def cmd_pull(config: Config, args: Args) -> int:
             # expressions as the database prints them (K6-8).
             roles = list(previous.get("roles", {})) if update else []
             live = await dialect.introspect(conn, schemas, roles)
+            normalized = True
             if update:
-                previous = await dialect.normalize_snapshot(conn, previous)
-            return live, previous
+                previous, normalized = await _comparable(conn, dialect, previous)
+            return live, previous, normalized
 
-    snapshot, previous = asyncio.run(_with_driver(config, run))
+    snapshot, previous, normalized = asyncio.run(_with_driver(config, run))
     if config.dialect_name == "sqlite":
         from mizzle.dialects.sqlite.ddl import require_reproducible
 
@@ -747,7 +803,9 @@ def cmd_pull(config: Config, args: Args) -> int:
         text = render_schema_module(snapshot, casing=config.casing)
     steps = []
     if update:
-        steps = diff(previous, snapshot, no_renames, compare_expressions=False, normalized=True)
+        steps = diff(
+            previous, snapshot, no_renames, compare_expressions=False, normalized=normalized
+        )
         if not steps:
             print("Up to date with the database.")
             return 0
@@ -758,11 +816,8 @@ def cmd_pull(config: Config, args: Args) -> int:
     print(f"Wrote {out} ({len(snapshot['tables'])} tables)")
     if update:
         snapshot["id"], snapshot["prev_id"] = str(uuid.uuid4()), previous["id"]
-        sql = format_sql(config.dialect().render(steps))
-        header = PULLED_HEADER + "".join(
-            f"-- {line}\n" if line else "--\n" for line in sql.splitlines()
-        )
-        migration = directory.write(args.name or "pull", [], snapshot, header)
+        statements = config.dialect().render(steps)
+        migration = directory.write(args.name or "pull", statements, snapshot, PULLED_HEADER)
         print(f"Recorded {migration.path} ({len(steps)} changes, already in the database)")
     if not directory.migrations():
         # (K7) The baseline creates what was pulled: migrate only records it on a
@@ -779,8 +834,8 @@ def cmd_pull(config: Config, args: Args) -> int:
 
 
 PULLED_HEADER = (
-    "-- Pulled from the database: another app already applied these changes.\n"
-    "-- Kept as a record only; every statement is commented out, so migrate runs nothing.\n"
+    f"{PULLED}\n-- Pulled from the database, where another app applied these changes. migrate\n"
+    "-- only records it where they are, and runs it on a database it builds from the start.\n"
 )
 
 
@@ -970,8 +1025,10 @@ def cmd_info(config: Config, args: Args) -> int:
             live = await dialect.introspect(
                 conn, _schemas(config, latest), list(latest.get("roles", {}))
             )
-            desired = await dialect.normalize_snapshot(conn, latest)
-            drift = diff(live, desired, no_renames, compare_expressions=False, normalized=True)
+            desired, normalized = await _comparable(conn, dialect, latest)
+            drift = diff(
+                live, desired, no_renames, compare_expressions=False, normalized=normalized
+            )
             return str(row["v"]), applied, drift
 
     version, applied, drift = asyncio.run(_with_driver(config, inspect))

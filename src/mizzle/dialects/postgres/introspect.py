@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import json
 import logging
 import re
 from collections.abc import Callable, Sequence
@@ -44,6 +45,7 @@ from mizzle.dialects.postgres.ddl import (
     normalize_default,
     qualified,
     quote,
+    quote_collation,
     requote_casts,
     requote_type,
 )
@@ -88,6 +90,16 @@ _HAS_COLUMNS = (
     f" AND a.attnum {_GT} 0 AND NOT a.attisdropped)"
 )
 
+
+# A collation ``c`` in schema ``cn``: the bare name where that finds it, else "schema"."name"
+# (a dot alone is part of the name: en_US.utf8), as quote_collation() reads them (M9).
+_COLLATION = f"""CASE WHEN cn.nspname {EQ} 'pg_catalog'
+              OR (cn.nspname {EQ} 'public' AND pg_catalog.pg_collation_is_visible(c.oid))
+            THEN c.collname::pg_catalog.text
+            ELSE pg_catalog.concat(
+              '"', pg_catalog.replace(cn.nspname::pg_catalog.text, '"', '""'),
+              '"."', pg_catalog.replace(c.collname::pg_catalog.text, '"', '""'), '"') END"""
+
 _TABLES = f"""
 SELECT c.oid, n.nspname AS schema, c.relname AS name,
        c.relrowsecurity AS rls, c.relforcerowsecurity AS rls_force,
@@ -113,15 +125,18 @@ SELECT a.attrelid AS table_oid, a.attname AS name,
        pg_catalog.format_type(a.atttypid, a.atttypmod) AS type, a.attnotnull AS not_null,
        pg_catalog.pg_get_expr(d.adbin, d.adrelid) AS default,
        a.attidentity::pg_catalog.text AS identity, a.attgenerated::pg_catalog.text AS generated,
-       col.collname AS collation, coln.nspname AS collation_schema,
+       CASE WHEN c.oid IS NOT NULL THEN {_COLLATION} END AS collation,
        pg_catalog.col_description(a.attrelid, a.attnum) AS comment,
        s.seqstart AS identity_start, s.seqincrement AS identity_increment,
        s.seqmin AS identity_min, s.seqmax AS identity_max, s.seqcache AS identity_cache,
        s.seqcycle AS identity_cycle
 FROM pg_catalog.pg_attribute a
 LEFT JOIN pg_catalog.pg_attrdef d ON d.adrelid {EQ} a.attrelid AND d.adnum {EQ} a.attnum
-LEFT JOIN pg_catalog.pg_collation col ON col.oid {EQ} a.attcollation
-LEFT JOIN pg_catalog.pg_namespace coln ON coln.oid {EQ} col.collnamespace
+JOIN pg_catalog.pg_type t ON t.oid {EQ} a.atttypid
+-- Only one that is not the type's own: name and a domain can have another than default (M5).
+LEFT JOIN pg_catalog.pg_collation c ON c.oid {EQ} a.attcollation
+  AND a.attcollation {NE} t.typcollation
+LEFT JOIN pg_catalog.pg_namespace cn ON cn.oid {EQ} c.collnamespace
 -- An identity column's sequence depends on it internally (deptype 'i').
 LEFT JOIN pg_catalog.pg_depend dep ON a.attidentity {NE} '' AND dep.refclassid {EQ} {PG_CLASS}
   AND dep.refobjid {EQ} a.attrelid AND dep.refobjsubid {EQ} a.attnum AND dep.deptype {EQ} 'i'
@@ -176,11 +191,12 @@ SELECT i.indrelid AS table_oid, ic.relname AS name, i.indisunique AS unique,
        ARRAY(SELECT k.o::pg_catalog.text
              FROM pg_catalog.unnest(i.indoption::pg_catalog.int2[]) WITH ORDINALITY k(o, ord)
              ORDER BY k.ord) AS key_options,
-       ARRAY(SELECT CASE WHEN c.oid IS NULL OR c.collname {EQ} 'default'
-                          OR c.oid {EQ} a.attcollation THEN NULL
-                          ELSE c.collname::pg_catalog.text END
+       ARRAY(SELECT CASE WHEN c.oid IS NULL OR c.oid {EQ} a.attcollation
+                          OR (c.collname {EQ} 'default' AND a.attnum IS NULL) THEN NULL
+                          ELSE {_COLLATION} END
              FROM pg_catalog.unnest(i.indcollation::pg_catalog.oid[]) WITH ORDINALITY k(o, ord)
              LEFT JOIN pg_catalog.pg_collation c ON c.oid {EQ} k.o
+             LEFT JOIN pg_catalog.pg_namespace cn ON cn.oid {EQ} c.collnamespace
              LEFT JOIN pg_catalog.pg_attribute a ON a.attrelid {EQ} i.indrelid
                   AND a.attnum {EQ} (i.indkey::pg_catalog.int2[])[k.ord OPERATOR(pg_catalog.-) 1]
              ORDER BY k.ord) AS collations,
@@ -191,9 +207,17 @@ SELECT i.indrelid AS table_oid, ic.relname AS name, i.indisunique AS unique,
              FROM pg_catalog.generate_series(1, i.indnkeyatts) AS k
              ORDER BY k) AS keys,
        am.amname AS method,
-       ARRAY(SELECT CASE WHEN oc.opcdefault THEN NULL ELSE oc.opcname::pg_catalog.text END
+       ARRAY(SELECT CASE WHEN oc.opcdefault AND a.attoptions IS NULL THEN NULL
+                         ELSE oc.opcname::pg_catalog.text END
              FROM pg_catalog.unnest(i.indclass::pg_catalog.oid[]) WITH ORDINALITY k(o, ord)
-             JOIN pg_catalog.pg_opclass oc ON oc.oid {EQ} k.o ORDER BY k.ord) AS opclasses,
+             JOIN pg_catalog.pg_opclass oc ON oc.oid {EQ} k.o
+             JOIN pg_catalog.pg_attribute a ON a.attrelid {EQ} i.indexrelid AND a.attnum {EQ} k.ord
+             ORDER BY k.ord) AS opclasses,
+       -- Operator class parameters per key: gist_trgm_ops(siglen='32').
+       ARRAY(SELECT pg_catalog.array_to_json(a.attoptions)::pg_catalog.text
+             FROM pg_catalog.pg_attribute a WHERE a.attrelid {EQ} i.indexrelid
+              AND a.attnum OPERATOR(pg_catalog.<=) i.indnkeyatts
+             ORDER BY a.attnum) AS opclass_options,
        coalesce(ic.reloptions, '{{}}') AS options,
        i.indnullsnotdistinct AS nulls_not_distinct
 FROM pg_catalog.pg_index i
@@ -353,12 +377,9 @@ def _strs(value: object) -> list[str]:
 
 
 def _collation(row: _Row) -> str | None:
-    """The ``COLLATE`` name, or None for the type's default (PostgreSQL stores that as the
-    ``default`` collation). Type and collation mutate independently, so this is separate."""
-    name = row.get("collation")
-    if name is None or str(name) == "default":
-        return None
-    return str(name)
+    """The ``COLLATE`` name, or None for the type's own collation. Type and collation mutate
+    independently, so this is separate."""
+    return _opt_str(row["collation"])
 
 
 def _column(row: _Row) -> ColumnSnap:
@@ -445,13 +466,20 @@ def _index(row: _Row) -> IndexSnap:
     collations = cast(list[str | None], row["collations"])
     if row["has_include"]:
         _not_modelled(f"index {index['name']}", "INCLUDE")
-    if row["has_expressions"] or any(orders) or any(collations):
-        # The key list as SQL: the only form that carries DESC, NULLS and COLLATE (C25).
+    parameters = cast(list[str | None], row["opclass_options"])
+    if row["has_expressions"] or any(orders) or any(collations) or any(parameters):
+        # The key list as SQL: the only form that carries DESC, NULLS, COLLATE (C25) and
+        # operator class parameters.
         index["columns"] = []
         keys = _strs(row["keys"])
         index["expression"] = ", ".join(
-            k + (f" COLLATE {quote(coll)}" if coll else "") + (f" {op}" if op else "") + order
-            for k, op, coll, order in zip(keys, opclasses, collations, orders, strict=True)
+            k
+            + (f" COLLATE {quote_collation(coll)}" if coll else "")
+            + (f" {op}{_opclass_options(params)}" if op else "")
+            + order
+            for k, op, params, coll, order in zip(
+                keys, opclasses, parameters, collations, orders, strict=True
+            )
         )
     elif any(opclasses):
         index["opclasses"] = opclasses
@@ -462,6 +490,14 @@ def _index(row: _Row) -> IndexSnap:
     if options := _strs(row["options"]):
         index["options"] = dict(o.split("=", 1) for o in options)
     return index
+
+
+def _opclass_options(options: str | None) -> str:
+    """``["siglen=32"]`` -> ``(siglen='32')``."""
+    if options is None:
+        return ""
+    pairs = (str(o).partition("=") for o in cast(list[object], json.loads(options)))
+    return f"({', '.join(f'{name}={literal(value)}' for name, _, value in pairs)})"
 
 
 def _key_order(option: int) -> str:
@@ -728,23 +764,36 @@ async def _introspect_objects(
         )
 
 
-async def _normalize_indexes(snapshot: Snapshot, read_back: _ReadBack, version: int) -> None:
+type _Types = set[tuple[str, str | None]]
+
+
+def _columns_sql(table: TableSnap, missing: _Types) -> str:
+    """The declared columns, for a temporary table to create an expression on. With their
+    collation: an expression key on a collated column prints its COLLATE (M1). Without the
+    ones of a type the database does not have yet, so a new enum column leaves the other
+    expressions comparable (M7)."""
+    return ", ".join(
+        f"{quote(c['name'])} {SERIAL_TYPES.get(c['type'], c['type'])}"
+        + (f" COLLATE {quote_collation(collation)}" if (collation := c.get("collation")) else "")
+        for c in table["columns"].values()
+        if (c["type"], c.get("collation")) not in missing
+    )
+
+
+async def _normalize_indexes(
+    snapshot: Snapshot, read_back: _ReadBack, version: int, missing: _Types
+) -> None:
     """Operator classes (naming the default one is the same as naming none) and expression
     keys as the database prints them, from the index made on a temporary table."""
     rel = f"pg_catalog.to_regclass('pg_temp.{quote(_NORM)}')"
     query = _indexes_query(version).replace(
         "ANY($1::pg_catalog.oid[])", f"ANY(ARRAY[{rel}::pg_catalog.oid])"
     )
-    # Each column with its collation: an expression key on a collated column prints its
-    # COLLATE (M1). A materialized view's columns are those of its query (M2).
-    relations: list[tuple[dict[str, IndexSnap], str]] = []
-    for table in snapshot["tables"].values():
-        columns = ", ".join(
-            f"{quote(c['name'])} {SERIAL_TYPES.get(c['type'], c['type'])}"
-            + (f" COLLATE {quote(collation)}" if (collation := c.get("collation")) else "")
-            for c in table["columns"].values()
-        )
-        relations.append((table["indexes"], f"({columns})"))
+    # A materialized view's columns are those of its query (M2).
+    relations = [
+        (table["indexes"], f"({_columns_sql(table, missing)})")
+        for table in snapshot["tables"].values()
+    ]
     relations += [
         (view["indexes"], f"AS {view['definition']} WITH NO DATA")
         for view in snapshot.get("views", {}).values()
@@ -793,25 +842,63 @@ def _mentions(expression: str, column: str) -> bool:
     return re.search(rf"(?<![\w$\"]){plain}(?![\w$\"])", expression, re.IGNORECASE) is not None
 
 
-async def _normalize_types(snapshot: Snapshot, read_back: _ReadBack, rel: str) -> None:
+async def _normalize_types(snapshot: Snapshot, read_back: _ReadBack, *, temp: bool) -> _Types:
     """Column types as format_type() prints them, from a temporary table with a column of
     each declared type: ``decimal(10,2)``, ``float(24)``, ``int[3]`` or ``public.int4`` (a
-    domain) all have spellings no rule here guessed right (K7-6, K7-7). A type the database
-    does not have yet (an enum this migration makes) keeps its offline spelling."""
-    printed: dict[str, str | None] = {}
+    domain) all have spellings no rule here guessed right (K7-6, K7-7). Their collation with
+    them: none when it is the type's own (M5). A type the database does not have yet (an
+    enum this migration makes) keeps its offline spelling; those are returned.
+
+    Without ``temp`` the catalog resolves the names alone, so a type with a size keeps its
+    spelling (but float(24), which is real)."""
+    printed: dict[tuple[str, str | None], _Row | None] = {}
     for table in snapshot["tables"].values():
         for column in table["columns"].values():
-            written = column["type"]
+            written, collation = column["type"], column.get("collation")
             if written in SERIAL_TYPES:
                 continue
-            if written not in printed:
-                row = await read_back(
-                    [f"CREATE TEMP TABLE {quote(_NORM)} (c {written})"],
-                    "SELECT pg_catalog.format_type(atttypid, atttypmod) AS t "
-                    f"FROM pg_catalog.pg_attribute WHERE attrelid {EQ} {rel} AND attname {EQ} 'c'",
+            collate = None if collation is None else quote_collation(collation)
+            if (written, collation) not in printed:
+                if temp:
+                    create = [
+                        f"CREATE TEMP TABLE {quote(_NORM)} "
+                        f"(c {written}{f' COLLATE {collate}' if collate else ''})"
+                    ]
+                    source = (
+                        "pg_catalog.format_type(a.atttypid, a.atttypmod) AS t",
+                        f"pg_catalog.pg_attribute a JOIN pg_catalog.pg_type t "
+                        f"ON t.oid {EQ} a.atttypid",
+                        "a.attcollation",
+                        f"a.attrelid {EQ} pg_catalog.to_regclass('pg_temp.{quote(_NORM)}') "
+                        f"AND a.attname {EQ} 'c'",
+                    )
+                else:
+                    create = []
+                    source = (
+                        "pg_catalog.format_type(t.oid, NULL) AS t",
+                        "pg_catalog.pg_type t",
+                        "t.typcollation"
+                        if collate is None
+                        else f"pg_catalog.to_regcollation({literal(collate)})",
+                        f"t.oid {EQ} pg_catalog.to_regtype({literal(written)})",
+                    )
+                fields, relation, oid, where = source
+                printed[written, collation] = await read_back(
+                    create,
+                    f"SELECT {fields}, CASE WHEN c.oid IS NOT NULL THEN {_COLLATION} END "
+                    f"AS collation FROM {relation} LEFT JOIN pg_catalog.pg_collation c "
+                    f"ON c.oid {EQ} {oid} AND c.oid {NE} t.typcollation "
+                    f"LEFT JOIN pg_catalog.pg_namespace cn ON cn.oid {EQ} c.collnamespace "
+                    f"WHERE {where}",
                 )
-                printed[written] = None if row is None else _opt_str(row["t"])
-            column["type"] = printed[written] or written
+            if (row := printed[written, collation]) is None:
+                continue
+            if temp or "(" not in written or written.startswith("float"):
+                column["type"] = str(row["t"])
+            column.pop("collation", None)
+            if (own := _collation(row)) is not None:
+                column["collation"] = own
+    return {k for k, row in printed.items() if row is None}
 
 
 async def _normalize_column_expressions(snapshot: Snapshot, read_back: _ReadBack, rel: str) -> None:
@@ -842,27 +929,47 @@ async def _normalize_column_expressions(snapshot: Snapshot, read_back: _ReadBack
             row = await read_back(
                 [f"CREATE TEMP TABLE {quote(_NORM)} ({columns})"],
                 "SELECT pg_catalog.pg_get_expr(d.adbin, d.adrelid) AS e "
-                "FROM pg_catalog.pg_attrdef d JOIN pg_catalog.pg_attribute a "
+                "FROM pg_catalog.pg_attribute a LEFT JOIN pg_catalog.pg_attrdef d "
                 f"ON a.attrelid {EQ} d.adrelid AND a.attnum {EQ} d.adnum "
-                f"WHERE d.adrelid {EQ} {rel} AND a.attname {EQ} {literal(name)}",
+                f"WHERE a.attrelid {EQ} {rel} AND a.attname {EQ} {literal(name)}",
             )
-            if row is None or row["e"] is None:
+            if row is None:
                 continue  # cannot be created here (a type or sequence made later): as is
             if generated is not None:
                 generated["expression"] = str(row["e"])
-            else:
-                column["default"] = normalize_default(
-                    str(row["e"]), column["type"]
-                )  # as introspect
+            else:  # as introspect; DEFAULT NULL is stored as no default at all (L2)
+                column["default"] = normalize_default(_opt_str(row["e"]), column["type"])
 
 
-async def normalize_snapshot(conn: Connection, snapshot: Snapshot) -> Snapshot:
+async def can_normalize(conn: Connection) -> bool:
+    """Whether ``normalize_snapshot`` can work here: it needs temporary tables, which a role
+    without the TEMP privilege or a read-only connection cannot make (M6)."""
+    try:
+        async with conn.transaction():
+            await conn.execute(f"CREATE TEMP TABLE {quote(_NORM)} (c pg_catalog.int4)", [])
+            raise _Undo
+    except _Undo:
+        return True
+    except DatabaseError as exc:
+        if exc.sqlstate in ("42501", "25006"):  # insufficient privilege, read only
+            return False
+        raise
+
+
+async def normalize_snapshot(
+    conn: Connection, snapshot: Snapshot, *, temp: bool = True
+) -> Snapshot:
     """Let the server print view queries, policy expressions, checks and defaults, by
     creating each as a temporary object and reading it back.
 
     Everything runs in a transaction that is rolled back. An object that cannot be created
     against the current database (on a new table, using a new column...) keeps its text:
-    it differs from the database anyway, so it is created or replaced."""
+    it differs from the database anyway, so it is created or replaced.
+
+    The result is to compare with only: the text is printed for the tables as they are now,
+    and means something else after a type change (``diff(written=...)``, M1).
+
+    ``temp=False`` where ``can_normalize`` says no: only what the catalog alone answers."""
     out = copy.deepcopy(snapshot)
     version = await _server_version_num(conn)
 
@@ -871,10 +978,10 @@ async def normalize_snapshot(conn: Connection, snapshot: Snapshot) -> Snapshot:
             async with conn.transaction():  # a savepoint inside the outer transaction
                 for statement in statements:
                     await conn.execute(statement, [])
-                [row] = await conn.fetch_dicts(query, [])
-                raise _Undo(row)
+                rows = await conn.fetch_dicts(query, [])
+                raise _Undo(rows[0] if rows else None)
         except _Undo as undo:
-            return cast(_Row, undo.args[0])
+            return cast(_Row | None, undo.args[0])
         except DatabaseError:
             return None
 
@@ -882,10 +989,17 @@ async def normalize_snapshot(conn: Connection, snapshot: Snapshot) -> Snapshot:
         async with conn.transaction():
             await conn.execute("SET LOCAL TimeZone = 'UTC'", [])  # as introspect reads
             await conn.execute("SET LOCAL standard_conforming_strings = on", [])
-            # LIKE takes ACCESS SHARE on the real table: never wait long behind a migration
+            # A view takes ACCESS SHARE on its tables: never wait long behind a migration
             # holding it (what times out keeps its text, K8-1).
             await conn.execute("SET LOCAL lock_timeout = '2s'", [])
-            await _normalize(out, read_back, version)
+            if temp:
+                await _normalize(out, read_back, version)
+            else:
+                await _normalize_types(out, read_back, temp=False)
+                for table in out["tables"].values():
+                    for column in table["columns"].values():
+                        if (column["default"] or "").upper() == "NULL":  # (L2)
+                            column["default"] = None
             rows = await conn.fetch_dicts(_SERVER_KEYWORDS, [])  # as introspect prints them
             _requote_types(out, frozenset(str(r["word"]) for r in rows))
             raise _Undo
@@ -896,6 +1010,7 @@ async def normalize_snapshot(conn: Connection, snapshot: Snapshot) -> Snapshot:
 
 async def _on_table(
     table: TableSnap,
+    columns: str,
     statements: Callable[[str], list[str]],
     query: Callable[[str], str],
     texts: Sequence[str],
@@ -903,16 +1018,18 @@ async def _on_table(
 ) -> _Row | None:
     """Create objects (a policy, checks) on a table like ``table`` and read them back.
 
-    First on a temporary copy, then on one under the table's own name (pg_temp is searched
-    first, so ``refs.t`` works, K7-3). An expression naming the table with its schema
-    (``app.items.owner``) or its row type (``mine(items)``) only works on the table itself
-    (K9-1): there, in the savepoint, and only when its ACCESS EXCLUSIVE lock is free right
-    now (waiting for it queued every reader behind it, K8-1). Otherwise the text is kept."""
+    First on a temporary table with the declared ``columns`` (not a copy of the real table:
+    that has no new column, nor the table's new name, M7), then on one under the table's own
+    name (pg_temp is searched first, so ``refs.t`` works, K7-3). An expression
+    naming the table with its schema (``app.items.owner``) or its row type (``mine(items)``)
+    only works on the table itself (K9-1): there, in the savepoint, and only when its ACCESS
+    EXCLUSIVE lock is free right now (waiting for it queued every reader behind it, K8-1).
+    Otherwise the text is kept."""
     real = qualified(table["schema"], table["name"])
     for name in (_NORM, table["name"]):
         target = f"pg_temp.{quote(name)}"
         row = await read_back(
-            [f"CREATE TEMP TABLE {quote(name)} (LIKE {real})", *statements(target)],
+            [f"CREATE TEMP TABLE {quote(name)} ({columns})", *statements(target)],
             query(f"pg_catalog.to_regclass({literal(target)})"),
         )
         if row is not None:
@@ -925,7 +1042,7 @@ async def _on_table(
     )
 
 
-async def _normalize_policies(table: TableSnap, read_back: _ReadBack) -> None:
+async def _normalize_policies(table: TableSnap, columns: str, read_back: _ReadBack) -> None:
     for policy in table.get("policies", {}).values():
         body = f" FOR {policy['command'].upper()}"
         if policy["using"] is not None:
@@ -945,7 +1062,7 @@ async def _normalize_policies(table: TableSnap, read_back: _ReadBack) -> None:
             )
 
         texts = [t for t in (policy["using"], policy["with_check"]) if t is not None]
-        row = await _on_table(table, create, query, texts, read_back)
+        row = await _on_table(table, columns, create, query, texts, read_back)
         if row is not None:
             policy["using"], policy["with_check"] = (
                 _opt_str(row["using"]),
@@ -953,16 +1070,18 @@ async def _normalize_policies(table: TableSnap, read_back: _ReadBack) -> None:
             )
 
 
-async def _normalize_constraint_expressions(table: TableSnap, read_back: _ReadBack) -> None:
+async def _normalize_checks(
+    table: TableSnap, columns: str, checks: dict[str, CheckSnap], read_back: _ReadBack
+) -> None:
     """CHECK expressions as PostgreSQL prints them.
 
     A CHECK written by hand (``status <> ''``) reads back as ``(status <> ''::text)``.
     Without this ``generate`` after ``pull`` (or a hand-written constraint) drops and
     re-adds it forever. All the table's checks are created in one savepoint, then read
     back together, under names of their own (the real table has the real ones), NOT VALID
-    so no row is scanned (it prints the same).
+    so no row is scanned (it prints the same). When one of them fails (it needs what the
+    migration makes), each on its own (M7).
     """
-    checks = {n: c for n, c in table.get("checks", {}).items() if "expression" in c}
     if not checks:
         return
     names = {f"{_NORM}{i}": name for i, name in enumerate(checks)}
@@ -987,11 +1106,37 @@ async def _normalize_constraint_expressions(table: TableSnap, read_back: _ReadBa
         )
 
     texts = [c["expression"] for c in checks.values()]
-    row = await _on_table(table, create, query, texts, read_back)
+    row = await _on_table(table, columns, create, query, texts, read_back)
     if row is None:
+        for name, check in checks.items() if len(checks) > 1 else ():
+            await _normalize_checks(table, columns, {name: check}, read_back)
         return
     for norm, definition in zip(_strs(row["check_names"]), _strs(row["check_defs"]), strict=True):
         checks[names[norm]]["expression"] = _check_expression(definition)
+
+
+async def _gained(snapshot: Snapshot, view: ViewSnap, name: str, read_back: _ReadBack) -> bool:
+    """Whether a ``SELECT *`` returns column ``name`` once the relation that declares it has
+    it (this migration adds it), so the view is not wrong (M4)."""
+    from mizzle.kit.sqltext import selects_star  # mizzle.kit imports the dialects
+
+    if not selects_star(view["definition"]):
+        return False
+    for other in [*snapshot["tables"].values(), *snapshot.get("views", {}).values()]:
+        if other is view or name not in other["columns"]:
+            continue
+        if not _mentions(view["definition"], other["name"]):
+            continue
+        relation = literal(f"{quote(other['schema'])}.{quote(other['name'])}")
+        row = await read_back(
+            [],
+            "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_attribute WHERE attrelid "
+            f"{EQ} pg_catalog.to_regclass({relation}) AND attname {EQ} {literal(name)} "
+            "AND NOT attisdropped) AS found",
+        )
+        if row is not None and not row["found"]:
+            return True
+    return False
 
 
 async def _normalize(snapshot: Snapshot, read_back: _ReadBack, version: int) -> None:
@@ -1008,17 +1153,20 @@ async def _normalize(snapshot: Snapshot, read_back: _ReadBack, version: int) -> 
         )
         if row is None or row["d"] is None:
             continue
-        view["definition"] = _view_definition(str(row["d"]))
-        if missing := [c for c in view["columns"] if c not in _strs(row["columns"])]:
+        if absent := [c for c in view["columns"] if c not in _strs(row["columns"])]:
+            if all([await _gained(snapshot, view, c, read_back) for c in absent]):
+                continue  # the text as written differs from the database's: made again
             raise SchemaError(
-                f"view {view['name']!r} declares columns {missing} that its query does not "
+                f"view {view['name']!r} declares columns {absent} that its query does not "
                 f"return (it returns {_strs(row['columns'])})"
             )
+        view["definition"] = _view_definition(str(row["d"]))
 
-    await _normalize_types(snapshot, read_back, rel)
-    await _normalize_indexes(snapshot, read_back, version)
+    missing = await _normalize_types(snapshot, read_back, temp=True)
+    await _normalize_indexes(snapshot, read_back, version, missing)
     await _normalize_column_expressions(snapshot, read_back, rel)
 
     for table in snapshot["tables"].values():
-        await _normalize_policies(table, read_back)
-        await _normalize_constraint_expressions(table, read_back)
+        columns = _columns_sql(table, missing)
+        await _normalize_policies(table, columns, read_back)
+        await _normalize_checks(table, columns, table["checks"], read_back)

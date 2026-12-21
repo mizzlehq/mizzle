@@ -16,6 +16,7 @@ from mizzle.core.snapshot import (
     ColumnSnap,
     ForeignKeySnap,
     IndexSnap,
+    PolicySnap,
     Snapshot,
     TableSnap,
     ViewSnap,
@@ -72,7 +73,7 @@ from mizzle.core.steps import (
     ValidateConstraint,
 )
 from mizzle.dialects.postgres.ddl import MAX_IDENTIFIER, enum_type
-from mizzle.kit.sqltext import expression_tokens
+from mizzle.kit.sqltext import expression_tokens, selects_star
 
 type RenameKind = Literal["table", "column", "value"]
 
@@ -691,9 +692,11 @@ def _diff_table(
             plan.alter_columns.append(
                 AlterColumnNullability(schema, name, cname, column["not_null"])
             )
-        if _default(old_default) != _default(column["default"]) or _mentions(
-            old_default, (), plan.replaced_types
-        ):
+        same_default = _default(old_default) == _default(column["default"]) or (
+            # Text the database reformats: only whether there is one counts (M6).
+            not expressions and old_default is not None and column["default"] is not None
+        )
+        if not same_default or _mentions(old_default, (), plan.replaced_types):
             plan.alter_columns.append(AlterColumnDefault(schema, name, cname, column["default"]))
         if before.get("collation") != column.get("collation") and before["type"] == column["type"]:
             plan.alter_columns.append(
@@ -769,7 +772,9 @@ def _diff_table(
         return same(_without_not_valid(a), _without_not_valid(b))
 
     def same_check(a: CheckSnap, b: CheckSnap) -> bool:
-        return not expressions or a["expression"] == b["expression"]
+        # Text that cannot be compared is taken as equal under the same name only: another
+        # name was read as a rename, and kept the old expression (M6).
+        return a["expression"] == b["expression"] or (not expressions and a["name"] == b["name"])
 
     old_pk = {old["primary_key"]["name"]: old["primary_key"]} if old["primary_key"] else {}
     new_pk = {new["primary_key"]["name"]: new["primary_key"]} if new["primary_key"] else {}
@@ -830,13 +835,16 @@ def diff(
     *,
     compare_expressions: bool = True,
     normalized: bool = False,
+    written: Snapshot | None = None,
 ) -> list[Step]:
     """Steps that turn the ``old`` schema into the ``new`` one.
 
-    ``compare_expressions=False`` ignores CHECK expressions and index predicates, whose text
-    a database reformats; use it when ``old`` comes from introspection (``push``).
-    ``normalized=True`` says ``new`` went through ``normalize_snapshot``, so checks, index
-    predicates and generated expressions are compared after all.
+    ``compare_expressions=False`` ignores the text a database reformats (checks, defaults,
+    views, policies, index and generated expressions) of what both sides have; use it when
+    ``old`` comes from introspection (``push``). ``normalized=True`` says ``new`` went through
+    ``normalize_snapshot``, so that text is compared after all. ``written`` is ``new`` before
+    that: normalized text is for the tables as they are, and only good to compare, so the
+    steps hold the text as written, as ``generate`` has it (M1).
     """
     if new["dialect"] == "sqlite":
         from mizzle.dialects.sqlite.migrations import plan as sqlite_plan
@@ -911,7 +919,8 @@ def diff(
     _order_logged(new, plan)
     _diff_roles(old, new, plan, drop_unlisted=compare_expressions)
     touched = _changed_tables(plan)
-    touched |= _diff_views(old, new, plan, touched, compare_expressions or normalized)
+    expressions = compare_expressions or normalized
+    touched |= _diff_views(old, new, plan, touched, expressions, written or new)
     renamed_to = {
         key(s.schema, s.new) if isinstance(s, RenameTable) else key(s.new_schema, s.name)
         for s in plan.renames
@@ -921,11 +930,48 @@ def diff(
         plan.renames[:0], plan.drop_views = plan.drop_views, []
     for k, table in new["tables"].items():
         if (before := old_tables.get(k)) is not None:
-            _diff_security(before, table, plan, touched)
+            _diff_security(before, table, plan, touched, expressions)
         else:
-            _diff_security(_empty_like(table), table, plan, touched)
+            _diff_security(_empty_like(table), table, plan, touched, expressions)
     _order_reused_names(old, old_tables, plan)
-    return plan.steps()
+    steps = plan.steps()
+    return steps if written is None else [_as_written(s, written) for s in steps]
+
+
+def _as_written(step: Step, written: Snapshot) -> Step:
+    """``step`` with its SQL text from ``written`` (M1). Every step that holds an expression
+    is here."""
+
+    def table(schema: str, name: str) -> TableSnap:
+        return written["tables"][key(schema, name)]
+
+    match step:
+        case CreateTable(table=t):
+            return CreateTable(table(t["schema"], t["name"]))
+        case AddColumn(schema=schema, table=name, column=c):
+            return dataclasses.replace(step, column=table(schema, name)["columns"][c["name"]])
+        case AlterColumnDefault(schema=schema, table=name, column=c) if step.default is not None:
+            return dataclasses.replace(step, default=table(schema, name)["columns"][c]["default"])
+        case AlterColumnGenerated(schema=schema, table=name, column=c):
+            column = table(schema, name)["columns"][c]
+            new = column.get("generated")
+            return dataclasses.replace(step, new=new, definition=column)
+        case AddCheck(schema=schema, table=name, check=check):
+            return AddCheck(schema, name, table(schema, name)["checks"][check["name"]])
+        case CreateIndex(schema=schema, table=name, index=index):
+            k = key(schema, name)
+            owner = written["tables"].get(k) or written.get("views", {})[k]
+            return CreateIndex(schema, name, owner.get("indexes", {})[index["name"]])
+        case CreateView(view=v):
+            return CreateView(written.get("views", {})[key(v["schema"], v["name"])])
+        case (
+            CreatePolicy(schema=schema, table=name, policy=p)
+            | AlterPolicy(schema=schema, table=name, policy=p)
+        ):
+            policy = table(schema, name).get("policies", {})[p["name"]]
+            return dataclasses.replace(step, policy=policy)
+        case _:
+            return step
 
 
 def _order_reused_names(old: Snapshot, old_tables: Mapping[str, TableSnap], plan: _Plan) -> None:
@@ -1248,10 +1294,10 @@ def _changed_tables(plan: _Plan) -> set[str]:
     return names
 
 
-def _view_key(v: ViewSnap) -> tuple[str, bool, bool, bool, str | None]:
+def _view_key(v: ViewSnap, expressions: bool) -> tuple[str, bool, bool, bool, str | None]:
     # Options too (K6): a change re-creates the view with them.
     return (
-        v["definition"],
+        v["definition"] if expressions else "",
         v["materialized"],
         v.get("security_invoker", False),
         v.get("security_barrier", False),
@@ -1260,13 +1306,34 @@ def _view_key(v: ViewSnap) -> tuple[str, bool, bool, bool, str | None]:
 
 
 def _diff_views(
-    old: Snapshot, new: Snapshot, plan: _Plan, touched: set[str], expressions: bool
+    old: Snapshot,
+    new: Snapshot,
+    plan: _Plan,
+    touched: set[str],
+    expressions: bool,
+    written: Snapshot,
 ) -> set[str]:
     """Views are dropped and created again, never altered: CREATE OR REPLACE VIEW cannot
     remove or retype columns. Their privileges, owner and comment are kept across that.
     Returns the names of views that are dropped."""
     before, after = old.get("views", {}), new.get("views", {})
-    redo = {k for k, v in before.items() if k not in after or _view_key(after[k]) != _view_key(v)}
+    redo = {
+        k
+        for k, v in before.items()
+        if k not in after or _view_key(after[k], expressions) != _view_key(v, expressions)
+    }
+    # PostgreSQL expands * once, when it creates the view: a column its table gains (or
+    # renames) is not in the view until that is made again (M4).
+    wider = {
+        s.table
+        for s in [*plan.add_columns, *plan.add_rebuilt, *plan.renames]
+        if isinstance(s, AddColumn | RenameColumn)
+    }
+    redo |= {
+        k
+        for k, v in written.get("views", {}).items()
+        if k in before and selects_star(v["definition"]) and _mentions(v["definition"], wider)
+    }
     names = set(touched)
     # A view can depend on a replaced enum directly, without reading a table (S46).
     for step in plan.enums:
@@ -1325,14 +1392,18 @@ def _view_order(views: Mapping[str, ViewSnap], keys: Iterable[str]) -> list[str]
 
 
 def _same_index(a: IndexSnap, b: IndexSnap, expressions: bool) -> bool:
-    if a["columns"] != b["columns"] or a["unique"] != b["unique"]:
+    if any(a.get(k) != b.get(k) for k in ("unique", "method", "options", "nulls_not_distinct")):
         return False
-    for extra in ("method", "opclasses", "options", "nulls_not_distinct"):
-        if a.get(extra) != b.get(extra):
-            return False
-    if not expressions:  # the database reformats expressions; compare shapes
-        return ("expression" in a) == ("expression" in b)
-    return a["where"] == b["where"] and a.get("expression") == b.get("expression")
+    text = ("columns", "opclasses", "expression", "where")
+    if all(a.get(k) == b.get(k) for k in text):
+        return True
+    if expressions or a["name"] != b["name"]:
+        return False
+    # The database reformats expressions, writes a key that is a plain column as one and
+    # leaves out a default operator class: compare only what cannot differ by that (M6).
+    return (a["where"] is None) == (b["where"] is None) and (
+        "expression" in a or "expression" in b or a["columns"] == b["columns"]
+    )
 
 
 def _diff_view_indexes(old: ViewSnap, new: ViewSnap, plan: _Plan, expressions: bool) -> None:
@@ -1348,7 +1419,19 @@ def _diff_view_indexes(old: ViewSnap, new: ViewSnap, plan: _Plan, expressions: b
     )
 
 
-def _diff_security(old: TableSnap, new: TableSnap, plan: _Plan, touched: set[str]) -> None:
+def _same_policy(a: PolicySnap, b: PolicySnap, expressions: bool) -> bool:
+    if expressions:
+        return a == b
+    # The database reformats the conditions: only whether they are there counts.
+    return (a["using"] is None, a["with_check"] is None) == (
+        b["using"] is None,
+        b["with_check"] is None,
+    ) and a == {**b, "using": a["using"], "with_check": a["with_check"]}
+
+
+def _diff_security(
+    old: TableSnap, new: TableSnap, plan: _Plan, touched: set[str], expressions: bool
+) -> None:
     """Row-level security and policies of a table."""
     schema, name = new["schema"], new["name"]
     off = {"enabled": False, "force": False}
@@ -1363,7 +1446,7 @@ def _diff_security(old: TableSnap, new: TableSnap, plan: _Plan, touched: set[str
             plan.create_policies.append(CreatePolicy(schema, name, policy))
             continue
         blocked = _mentions(f"{prev['using']} {prev['with_check']}", touched, plan.replaced_types)
-        if prev == policy and not blocked:
+        if _same_policy(prev, policy, expressions) and not blocked:
             continue
         if (
             not blocked

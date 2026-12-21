@@ -99,7 +99,7 @@ Reads tables, enums, views, relations, row-level security and policies from the 
 and warns about what mizzle does not manage (functions, triggers, extensions, grants...),
 which it leaves out ([Not managed by mizzle](guide/migrations.md#not-managed-by-mizzle)).
 `--update` rewrites your schema module and records the database's changes as a migration
-that runs nothing ([Following a schema another app owns](guide/migrations.md#following-a-schema-another-app-owns)).
+that runs only on an empty database ([Following a schema another app owns](guide/migrations.md#following-a-schema-another-app-owns)).
 
 ## check
 
@@ -208,6 +208,8 @@ Databases that already applied the old migrations are not broken: the squashed m
 records every name it `supersedes`, including those an earlier squash replaced, and
 `migrate` treats it as applied for a database that applied that whole history. Each squash
 gets a name no earlier migration used (`0001_squash`, then `0001_squash_2`, ...).
+A squashed `pull` baseline is recorded without running on a database that has exactly its
+schema but no history, and refused on one that differs.
 
 A database that applied only part of the history (say 0001 of 2, or 0001 and 0003 but not
 0002) can neither adopt the squash nor run it: `squash` refuses when the database URL is
