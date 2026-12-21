@@ -11,7 +11,7 @@ import {
   Trash2Icon,
   XIcon,
 } from "lucide-react"
-import { useCallback, useEffect, useMemo, useState } from "react"
+import { useCallback, useMemo, useState } from "react"
 import { toast } from "sonner"
 import { RowDialog } from "@/components/row-dialog"
 import {
@@ -42,6 +42,7 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table"
+import { useReload } from "@/hooks/use-reload"
 import {
   api,
   editText,
@@ -188,37 +189,44 @@ export function DataGrid({ table, readOnly }: { table: TableInfo; readOnly: bool
   const columns = useMemo(() => Object.values(table.columns), [table])
   const editable = !readOnly && table.primary_key !== null
 
-  const load = useCallback(async () => {
-    setLoading(true)
-    try {
-      const data = await api.rows(table, {
-        limit: PAGE_SIZE,
-        offset,
-        order: order?.column,
-        dir: order?.dir,
-        filters,
-      })
-      if (data.rows.length === 0 && offset > 0) {
-        // S4-12: the page is past the end (its rows were deleted): show the last page.
-        setOffset(Math.max(0, Math.floor((data.total - 1) / PAGE_SIZE) * PAGE_SIZE))
-        return
+  const load = useCallback(
+    async (signal: AbortSignal) => {
+      setLoading(true)
+      try {
+        const data = await api.rows(
+          table,
+          {
+            limit: PAGE_SIZE,
+            offset,
+            order: order?.column,
+            dir: order?.dir,
+            filters,
+          },
+          signal
+        )
+        if (signal.aborted) return
+        if (data.rows.length === 0 && offset > 0) {
+          // S4-12: the page is past the end (its rows were deleted): show the last page.
+          setOffset(Math.max(0, Math.floor((data.total - 1) / PAGE_SIZE) * PAGE_SIZE))
+          return
+        }
+        setRows(data.rows)
+        setRowKeys(data.keys)
+        setTotal(data.total)
+        setSelected(new Set())
+        setEditing(null) // S11: the open editor's row index no longer means the same row
+        setError(null)
+      } catch (e) {
+        if (signal.aborted) return
+        setError(e instanceof Error ? e.message : String(e))
+      } finally {
+        if (!signal.aborted) setLoading(false)
       }
-      setRows(data.rows)
-      setRowKeys(data.keys)
-      setTotal(data.total)
-      setSelected(new Set())
-      setEditing(null) // S11: the open editor's row index no longer means the same row
-      setError(null)
-    } catch (e) {
-      setError(e instanceof Error ? e.message : String(e))
-    } finally {
-      setLoading(false)
-    }
-  }, [table, offset, order, filters])
+    },
+    [table, offset, order, filters]
+  )
 
-  useEffect(() => {
-    void load()
-  }, [load])
+  const reload = useReload(load)
 
   const sortBy = (column: string) => {
     setOffset(0)
@@ -234,7 +242,6 @@ export function DataGrid({ table, readOnly }: { table: TableInfo; readOnly: bool
   const saveEdit = async (value: string | null) => {
     if (!editing) return
     const column = table.columns[editing.column]
-    const key = JSON.stringify(editing.key)
     try {
       const original = rows[editing.row]?.[editing.column]
       // S4-8: an array or composite cell is to_jsonb's JSON; send it parsed and the server
@@ -248,18 +255,12 @@ export function DataGrid({ table, readOnly }: { table: TableInfo; readOnly: bool
             ? parseJson(value, () => toDbText(column, value))
             : // An array as text: JSON.parse would round its big numbers (B04).
               toDbText(column, value)
-      const { row: updated } = await api.update(table, editing.key, {
+      await api.update(table, editing.key, {
         [editing.column]: text,
       })
       setEditing(null)
-      if (rowKeys) {
-        // An edit can change a SQLite key's storage class and sort position.
-        await load()
-      } else {
-        setRows((current) =>
-          current.map((r) => (JSON.stringify(keyOf(table, r)) === key ? updated : r))
-        )
-      }
+      // A change can affect ordering, filter membership or trigger-generated values.
+      reload()
       toast.success("Row updated")
     } catch (e) {
       toast.error(e instanceof Error ? e.message : String(e))
@@ -272,7 +273,7 @@ export function DataGrid({ table, readOnly }: { table: TableInfo; readOnly: bool
       const { deleted } = await api.remove(table, keys)
       toast.success(`Deleted ${deleted} row${deleted === 1 ? "" : "s"}`)
       setConfirmDelete(false)
-      await load()
+      reload()
     } catch (e) {
       toast.error(e instanceof Error ? e.message : String(e))
     }
@@ -330,12 +331,7 @@ export function DataGrid({ table, readOnly }: { table: TableInfo; readOnly: bool
             <DownloadIcon />
             JSON
           </Button>
-          <Button
-            size="icon-sm"
-            variant="ghost"
-            onClick={() => void load()}
-            aria-label="Reload rows"
-          >
+          <Button size="icon-sm" variant="ghost" onClick={reload} aria-label="Reload rows">
             <RefreshCwIcon className={cn(loading && "animate-spin")} />
           </Button>
         </div>
@@ -505,7 +501,7 @@ export function DataGrid({ table, readOnly }: { table: TableInfo; readOnly: bool
         onOpenChange={setAdding}
         onCreated={() => {
           setAdding(false)
-          void load()
+          reload()
         }}
       />
       <AlertDialog open={confirmDelete} onOpenChange={setConfirmDelete}>

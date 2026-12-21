@@ -1,6 +1,5 @@
 import { DatabaseIcon } from "lucide-react"
-import { useCallback, useEffect, useState } from "react"
-
+import { useCallback, useState } from "react"
 import { DataGrid } from "@/components/data-grid"
 import { DdlDialog } from "@/components/ddl-dialog"
 import { RelationshipDiagram } from "@/components/relationship-diagram"
@@ -9,6 +8,7 @@ import { StructureView } from "@/components/structure-view"
 import { TableSidebar, type View } from "@/components/table-sidebar"
 import { Toaster } from "@/components/ui/sonner"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
+import { useReload } from "@/hooks/use-reload"
 import { ApiError, api, type Meta, type TableInfo, tableKey } from "@/lib/api"
 import { keptSelection, newTableSchema } from "@/lib/selection"
 
@@ -20,14 +20,16 @@ export function App() {
   const [error, setError] = useState<string | null>(null)
   const [createOpen, setCreateOpen] = useState(false)
 
-  const load = useCallback(async () => {
+  const load = useCallback(async (signal: AbortSignal) => {
     try {
-      const [m, t] = await Promise.all([api.meta(), api.tables()])
+      const [m, t] = await Promise.all([api.meta(signal), api.tables(signal)])
+      if (signal.aborted) return
       setMeta(m)
       setTables(t.tables)
       setSelected((current) => keptSelection(current, t.tables.map(tableKey)))
       setError(null)
     } catch (e) {
+      if (signal.aborted) return
       setError(
         e instanceof ApiError && e.status === 401
           ? "Not authorized. Open the link that `mizzle studio` printed in your terminal."
@@ -38,9 +40,7 @@ export function App() {
     }
   }, [])
 
-  useEffect(() => {
-    void load()
-  }, [load])
+  const reload = useReload(load)
 
   const table = tables.find((t) => tableKey(t) === selected) ?? null
   const readOnly = meta?.read_only ?? true
@@ -70,7 +70,7 @@ export function App() {
         }}
         onOpenSql={() => setView("sql")}
         onOpenDiagram={() => setView("diagram")}
-        onRefresh={() => void load()}
+        onRefresh={reload}
         onCreateTable={() => setCreateOpen(true)}
       />
       <main className="flex min-w-0 flex-1 flex-col">
@@ -79,7 +79,7 @@ export function App() {
             <header className="border-b px-4 py-3">
               <h1 className="font-heading font-semibold">SQL console</h1>
             </header>
-            <SqlConsole readOnly={readOnly} onRan={() => void load()} />
+            <SqlConsole readOnly={readOnly} onRan={reload} />
           </>
         ) : view === "diagram" ? (
           <>
@@ -112,7 +112,7 @@ export function App() {
                 sqlite={meta?.dialect === "sqlite"}
                 table={table}
                 readOnly={readOnly}
-                onChanged={() => void load()}
+                onChanged={reload}
               />
             </TabsContent>
           </Tabs>
@@ -131,7 +131,7 @@ export function App() {
           table=""
           open
           onOpenChange={(open) => setCreateOpen(open)}
-          onApplied={() => void load()}
+          onApplied={reload}
         />
       )}
       <Toaster position="bottom-right" />

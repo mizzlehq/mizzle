@@ -123,9 +123,15 @@ export class ApiError extends Error {
   }
 }
 
-async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
+async function request<T>(
+  method: string,
+  path: string,
+  body?: unknown,
+  signal?: AbortSignal
+): Promise<T> {
   const response = await fetch(path, {
     method,
+    signal,
     headers: {
       ...auth,
       ...(body === undefined ? {} : { "Content-Type": "application/json" }),
@@ -180,20 +186,23 @@ function filterParams(q: Pick<RowsQuery, "order" | "dir" | "filters">): URLSearc
 }
 
 export const api = {
-  meta: () => request<Meta>("GET", "/api/meta"),
-  tables: () => request<{ tables: TableInfo[] }>("GET", "/api/tables"),
+  meta: (signal?: AbortSignal) => request<Meta>("GET", "/api/meta", undefined, signal),
+  tables: (signal?: AbortSignal) =>
+    request<{ tables: TableInfo[] }>("GET", "/api/tables", undefined, signal),
   relationships: () =>
     request<{ tables: DiagramNode[]; relationships: DiagramEdge[] }>(
       "GET",
       "/api/schema/relationships"
     ),
-  rows: (table: TableInfo, q: RowsQuery) => {
+  rows: (table: TableInfo, q: RowsQuery, signal?: AbortSignal) => {
     const params = filterParams(q)
     params.set("limit", String(q.limit))
     params.set("offset", String(q.offset))
     return request<{ total: number; rows: Row[]; keys?: Row[] }>(
       "GET",
-      `${rowsPath(table)}?${params}`
+      `${rowsPath(table)}?${params}`,
+      undefined,
+      signal
     )
   },
   export: (
