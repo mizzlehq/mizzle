@@ -17,6 +17,7 @@ from collections.abc import (
     AsyncGenerator,
     Awaitable,
     Callable,
+    Coroutine,
     Iterable,
     Iterator,
     Mapping,
@@ -28,8 +29,8 @@ from contextlib import asynccontextmanager, suppress
 from decimal import Decimal
 from numbers import Integral, Real
 from traceback import walk_tb
-from typing import BinaryIO, Self, cast, final, override
-from urllib.parse import parse_qsl, urlsplit
+from typing import BinaryIO, NamedTuple, Self, cast, final, override
+from urllib.parse import parse_qsl, unquote_plus, urlsplit
 
 import asyncpg
 from asyncpg import exceptions as pg
@@ -59,7 +60,7 @@ from mizzle.dialects.base import (
     Reconnected,
     ResetMode,
 )
-from mizzle.dialects.postgres.pool import Pool
+from mizzle.dialects.postgres.pool import ANSWER_TIMEOUT, CANCEL_WAIT, Pool
 from mizzle.dialects.postgres.types import encode_json, timetz_seconds
 
 log = logging.getLogger("mizzle")
@@ -75,35 +76,25 @@ _ISOLATION: dict[IsolationLevel, str] = {
 def map_error(exc: BaseException, sql: str, server: int | None = None) -> MizzleError | None:
     """Translate an asyncpg error. The message never includes ``exc.detail``, which can
     contain row values (e.g. "Key (email)=(a@b.c) already exists")."""
+    error = _map_error(exc, sql, server)
+    if isinstance(exc, asyncpg.PostgresError) and isinstance(error, DatabaseError):
+        # Whatever the server names: an exclusion violation, a RAISE ... USING too.
+        error.constraint = exc.constraint_name
+        error.table = exc.table_name
+        error.column = exc.column_name
+    return error
+
+
+def _map_error(exc: BaseException, sql: str, server: int | None) -> MizzleError | None:
     match exc:
         case pg.UniqueViolationError():
-            return UniqueViolation(
-                exc.message,
-                sql=sql,
-                original=exc,
-                constraint=exc.constraint_name,
-                table=exc.table_name,
-            )
+            return UniqueViolation(exc.message, sql=sql, original=exc)
         case pg.ForeignKeyViolationError() | pg.RestrictViolationError():
-            return ForeignKeyViolation(
-                exc.message,
-                sql=sql,
-                original=exc,
-                constraint=exc.constraint_name,
-                table=exc.table_name,
-            )
+            return ForeignKeyViolation(exc.message, sql=sql, original=exc)
         case pg.NotNullViolationError():
-            return NotNullViolation(
-                exc.message, sql=sql, original=exc, column=exc.column_name, table=exc.table_name
-            )
+            return NotNullViolation(exc.message, sql=sql, original=exc)
         case pg.CheckViolationError():
-            return CheckViolation(
-                exc.message,
-                sql=sql,
-                original=exc,
-                constraint=exc.constraint_name,
-                table=exc.table_name,
-            )
+            return CheckViolation(exc.message, sql=sql, original=exc)
         case pg.SerializationError() | pg.DeadlockDetectedError():
             return SerializationFailure(exc.message, sql=sql, original=exc)
         case pg.QueryCanceledError() if "timeout" in exc.message:  # statement_timeout
@@ -256,6 +247,9 @@ def _hide_values(message: str, sql: str, params: Iterable[object]) -> str:
         return f'"{_HIDDEN}"' if hide else match[0]
 
     return re.sub(r'"([^"]+)"', quoted, message)
+
+
+_LOST = "the connection was closed in the middle of the operation"
 
 
 def _aborted(phase: str) -> DatabaseError:
@@ -452,7 +446,11 @@ _SENT_SOME = re.compile(r"invalid input for query argument \$\d+ in element #[1-
 
 # What the server says of a parameter whose cached type no longer fits (text next to a
 # column that became an enum), but also of a plain mistake in the SQL or a value.
-_WRONG_TYPE = (asyncpg.DatatypeMismatchError, asyncpg.UndefinedFunctionError)
+_WRONG_TYPE = (
+    asyncpg.DatatypeMismatchError,
+    asyncpg.UndefinedFunctionError,
+    asyncpg.CannotCoerceError,
+)
 _WRONG_VALUE = (
     asyncpg.InvalidTextRepresentationError,
     asyncpg.InvalidBinaryRepresentationError,
@@ -476,6 +474,22 @@ def _outdated(exc: BaseException | None) -> bool:
     )
 
 
+async def _finish(conn: asyncpg.Connection, sql: str) -> None:
+    """Run a statement that needs no work: a savepoint, a ROLLBACK, a reset. It has
+    ``ANSWER_TIMEOUT`` whatever the query timeout is: without a limit, a frozen server kept
+    the task and its connection for ever. Closing the connection rolls back too."""
+    try:
+        # Both: the first also covers the wait for a cancel in progress (not limited by
+        # asyncpg 0.30), the second overrides the query timeout.
+        async with asyncio.timeout(ANSWER_TIMEOUT):
+            await conn.execute(sql, timeout=ANSWER_TIMEOUT)
+    except TimeoutError:
+        conn.terminate()
+        raise pg.ConnectionDoesNotExistError(
+            f"the server did not answer within {ANSWER_TIMEOUT:g}s; the connection was closed"
+        ) from None
+
+
 class PostgresConnection:
     _conn: asyncpg.Connection
     dirty: bool  # ran a statement that may have changed session state
@@ -491,11 +505,55 @@ class PostgresConnection:
             server = self._conn.get_server_version().major
         except Exception:  # a detached pool proxy: the version is not needed then
             server = None
+        if isinstance(exc, AttributeError) and _is_closed(self._conn):
+            # asyncpg wrote to the transport of a connection that was closed meanwhile.
+            exc = pg.ConnectionDoesNotExistError(_LOST)
         error = _translate(exc, sql, server)
         if isinstance(exc, asyncpg.PostgresError) and isinstance(error, DatabaseError):
             tail = f"\nSQL: {sql}"
             error.args = (_hide_values(str(error).removesuffix(tail), sql, params) + tail,)
         return error
+
+    def _in_transaction(self) -> bool:
+        try:
+            return self._conn.is_in_transaction()
+        except AttributeError:  # asyncpg's own, once the connection was terminated
+            raise asyncpg.InterfaceError("the connection is closed") from None
+
+    async def _sending[R](self, run: Coroutine[object, object, R]) -> R:
+        """``run``, a statement that sends a lot (COPY FROM, executemany). While the send
+        buffer is full, asyncpg waits for room: for ever once the connection is lost, and
+        its executemany() ignores a cancel there. So it runs in a task that both can end."""
+        conn = self._conn
+        lost: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+
+        def on_lost(_: object) -> None:
+            if not lost.done():
+                lost.set_result(None)
+
+        conn.add_termination_listener(on_lost)
+        task = asyncio.ensure_future(run)
+        cancel: asyncio.CancelledError | None = None
+        try:
+            await asyncio.wait((task, lost), return_when=asyncio.FIRST_COMPLETED)
+        except asyncio.CancelledError as exc:
+            cancel = exc
+        while not task.done():
+            task.cancel()
+            try:
+                await asyncio.sleep(0)
+            except asyncio.CancelledError as exc:
+                cancel = exc
+        if not _is_closed(conn):
+            conn.remove_termination_listener(on_lost)
+        if cancel is not None:
+            if not task.cancelled():
+                task.exception()  # seen: asyncio would log it
+            raise cancel
+        if task.cancelled():
+            conn.terminate()
+            raise pg.ConnectionDoesNotExistError(_LOST)
+        return task.result()
 
     async def _reload_if_stale(self, sql: str, timeout: float | None = None) -> bool:
         """Whether the connection's cached statement for ``sql`` has other types than the
@@ -535,7 +593,7 @@ class PostgresConnection:
             unsent = isinstance(exc, asyncpg.DataError) and not exc.message
             if not unsent and not _outdated(exc):
                 raise
-            if _SENT_SOME.match(str(exc)) if unsent else self._conn.is_in_transaction():
+            if _SENT_SOME.match(str(exc)) if unsent else self._in_transaction():
                 await self._conn.reload_schema_state()  # the next one works
                 raise
             if unsent or isinstance(exc, (*_WRONG_TYPE, *_WRONG_VALUE)):
@@ -604,7 +662,9 @@ class PostgresConnection:
         sets = [_checked_all(p) if hasattr(p, "__len__") else p for p in params]
         try:
             # asyncpg pipelines these in as few round trips as it can.
-            await self._fresh(sql, lambda: self._conn.executemany(sql, sets, timeout=timeout))
+            await self._fresh(
+                sql, lambda: self._sending(self._conn.executemany(sql, sets, timeout=timeout))
+            )
         except Exception as exc:
             raise self._translate(exc, sql, params) from None
         return len(params)
@@ -620,11 +680,11 @@ class PostgresConnection:
         nested, phase = False, "BEGIN"  # the phase is named in the error (C13)
         body_error: BaseException | None = None
         try:
-            nested = self._conn.is_in_transaction()  # inside: a detached proxy raises
+            nested = self._in_transaction()  # inside: a detached proxy raises
             if nested:
                 name = f"mizzle_sp_{next(self._savepoint_ids)}"
                 phase = "SAVEPOINT"
-                await self._conn.execute(f"SAVEPOINT {name}")
+                await _finish(self._conn, f"SAVEPOINT {name}")
             else:
                 name = ""
                 begin = "BEGIN"
@@ -636,26 +696,26 @@ class PostgresConnection:
             except BaseException as exc:
                 body_error = exc
                 phase = "ROLLBACK TO SAVEPOINT" if nested else "ROLLBACK"
-                if not self._conn.is_in_transaction():
+                if not self._in_transaction():
                     exc.add_note(_ENDED)  # R4-4
                     raise
                 if nested:
-                    await self._conn.execute(
-                        f"ROLLBACK TO SAVEPOINT {name}; RELEASE SAVEPOINT {name}"
+                    await _finish(
+                        self._conn, f"ROLLBACK TO SAVEPOINT {name}; RELEASE SAVEPOINT {name}"
                     )
                 else:
-                    await self._conn.execute("ROLLBACK")
+                    await _finish(self._conn, "ROLLBACK")
                 raise
             phase = "RELEASE SAVEPOINT" if nested else "COMMIT"
-            if not self._conn.is_in_transaction():
+            if not self._in_transaction():
                 raise DatabaseError(_ENDED, sql=phase)  # a COMMIT here would report success (R4-4)
             if nested:
                 try:
-                    await self._conn.execute(f"RELEASE SAVEPOINT {name}")
+                    await _finish(self._conn, f"RELEASE SAVEPOINT {name}")
                 except pg.InFailedSQLTransactionError:
                     # A statement inside the savepoint failed and its error was caught.
-                    await self._conn.execute(
-                        f"ROLLBACK TO SAVEPOINT {name}; RELEASE SAVEPOINT {name}"
+                    await _finish(
+                        self._conn, f"ROLLBACK TO SAVEPOINT {name}; RELEASE SAVEPOINT {name}"
                     )
                     raise _aborted(phase) from None
             elif await self._conn.execute("COMMIT") != "COMMIT":
@@ -743,23 +803,30 @@ class PostgresConnection:
     ) -> int:
         # In one transaction: preparing the lookup of the column types locks the table, so
         # they cannot change before the rows, encoded as those types, are stored.
+        copy_error: BaseException | None = None
         try:
-            if self._conn.is_in_transaction():
+            if self._in_transaction():
                 return await self._copy_records(table, schema, columns, records, timeout)
             await self._conn.execute("BEGIN", timeout=timeout)
             try:
                 count = await self._copy_records(table, schema, columns, records, timeout)
-            except BaseException:
-                if self._conn._protocol._is_cancelling():  # type: ignore[attr-defined]
-                    # As Pool.release(): the server may never acknowledge the cancel.
-                    self._conn.terminate()
-                else:
+            except BaseException as exc:
+                copy_error = exc
+                # Not after a cancel: Pool.release() ends that and closes the connection.
+                if not self._conn.is_closed() and not self._conn._protocol._is_cancelling():  # type: ignore[attr-defined]
                     with suppress(Exception):  # the COPY's error is the one that matters
-                        await self._conn.execute("ROLLBACK", timeout=timeout)
+                        await _finish(self._conn, "ROLLBACK")
                 raise
             await self._conn.execute("COMMIT", timeout=timeout)
             return count
-        except (asyncpg.PostgresError, asyncpg.InterfaceError, pg.InternalClientError) as exc:
+        except (
+            asyncpg.PostgresError,
+            asyncpg.InterfaceError,
+            pg.InternalClientError,
+            TimeoutError,
+        ) as exc:
+            if exc is copy_error:
+                raise  # the rows' own TimeoutError
             # BEGIN or COMMIT: _copy_records() translates its own.
             raise self._translate(exc, f"COPY {table} FROM STDIN") from None
 
@@ -791,8 +858,10 @@ class PostgresConnection:
         lookup = f"SELECT {', '.join(map(_quoted, columns))} FROM {target} LIMIT 1"
         try:
             await self._reload_if_stale(lookup, timeout)
-            status = await self._conn.copy_records_to_table(
-                table, records=read(), columns=columns, schema_name=schema, timeout=timeout
+            status = await self._sending(
+                self._conn.copy_records_to_table(
+                    table, records=read(), columns=columns, schema_name=schema, timeout=timeout
+                )
             )
         except Exception as exc:
             if input_errors:
@@ -822,7 +891,7 @@ class PostgresConnection:
         self.dirty |= not session_safe  # raw SQL may set session state (B06)
         # Errors of the output (disk full, a callback that raises) are raised as they are:
         # mapped like socket errors they would look like a lost connection.
-        output_errors: list[Exception] = []
+        output_errors: list[Exception | asyncio.CancelledError] = []
         file: BinaryIO | None = None
         sink: BinaryIO | Callable[[bytes], Awaitable[None]]
         if isinstance(output, str | os.PathLike):
@@ -831,16 +900,33 @@ class PostgresConnection:
         else:
             sink = output
 
+        limit = asyncio.timeout(None)
+
         async def write(chunk: bytes) -> None:
+            if output_errors:
+                return
             try:
                 if callable(sink):
                     await sink(chunk)
                 else:
                     await asyncio.to_thread(sink.write, chunk)
-            except Exception as exc:
+            except (Exception, asyncio.CancelledError) as exc:
                 output_errors.append(exc)
-                raise
+                # Not raised here: asyncpg then waits for an answer that a COPY which had
+                # sent everything never gives. The rest is skipped until the COPY ends.
+                loop = asyncio.get_running_loop()
+                wait = ANSWER_TIMEOUT if isinstance(exc, Exception) else CANCEL_WAIT
+                limit.reschedule(loop.time() + wait)
+                sent: asyncio.Future[None] = loop.create_future()
+                cancel = cast(
+                    Callable[[asyncio.Future[None]], None],
+                    self._conn._cancel_current_command,  # type: ignore[attr-defined]  # pyright: ignore[reportAttributeAccessIssue]
+                )
+                cancel(sent)
+                await sent
 
+        failed: Exception | None = None
+        status = ""
         try:
             # COPY takes no bind parameters, so their values are written into the SQL here
             # (asyncpg's own version also replaced "$1" inside quoted text).
@@ -850,19 +936,36 @@ class PostgresConnection:
                     query = await self._fresh(sql, lambda: self._inline(sql, values))
             else:
                 query = sql
-            status = await self._conn.copy_from_query(
-                query, output=write, format=format, header=header or None, timeout=timeout
-            )
+            async with limit:
+                status = await self._conn.copy_from_query(
+                    query, output=write, format=format, header=header or None, timeout=timeout
+                )
         except MizzleError:
             raise  # SQL copy_to() will not write values into
         except Exception as exc:
-            if output_errors:
-                raise output_errors[0] from None
-            raise self._translate(exc, sql, params) from None
+            failed = exc
         finally:
             if file is not None:
                 file.close()
+        if output_errors:
+            task = asyncio.current_task()
+            if isinstance(output_errors[0], Exception) or (task and task.cancelling()):
+                raise output_errors[0]
+            failed = TimeoutError()  # not the caller's cancel: the timeout, which asyncpg ends
+        if failed is not None:
+            raise self._translate(failed, sql, params) from None
         return _rowcount(status)
+
+
+class _Config(NamedTuple):
+    """What ``_cancel`` reads of asyncpg's own."""
+
+    command_timeout: float | None
+
+
+# For on_connect after a reset. It is the user's code, so more than ANSWER_TIMEOUT: as much as
+# acquire_timeout gives it on a new connection by default.
+_HOOK_TIMEOUT = 30.0
 
 
 @final
@@ -876,6 +979,7 @@ class _PoolConnection(asyncpg.Connection):
     always rolled back by asyncpg.
     """
 
+    _config: _Config
     _mizzle_dirty: bool = False  # no __slots__ here, so instances can set it
     # The on_connect hook the pool was created with, so a reset can re-run it (R1).
     _mizzle_on_connect: Callable[[PostgresConnection], Awaitable[None]] | None = None
@@ -897,6 +1001,34 @@ class _PoolConnection(asyncpg.Connection):
     def set_reset_mode(self, mode: ResetMode) -> None:
         self._mizzle_reset_mode = mode
 
+    async def _cancel(self, *waiters: object) -> None:  # pyright: ignore[reportUnusedFunction]
+        """asyncpg's limit for the cancel request is the query timeout: with a short one it
+        gave up before a distant server got the request, and the statement went on."""
+        send = cast(
+            Callable[..., Awaitable[None]],
+            super()._cancel,  # type: ignore[misc]  # pyright: ignore[reportAttributeAccessIssue]
+        )
+        config = self._config
+        if not config.command_timeout or config.command_timeout >= ANSWER_TIMEOUT:
+            await send(*waiters)
+            return
+        self._config = config._replace(command_timeout=ANSWER_TIMEOUT)
+        try:
+            await send(*waiters)
+        finally:
+            self._config = config
+
+    @override
+    async def _reset(self) -> None:
+        if not self.is_in_transaction():
+            await super()._reset()
+            return
+        try:  # left open by raw SQL: asyncpg's ROLLBACK has no limit
+            await asyncio.wait_for(super()._reset(), ANSWER_TIMEOUT)
+        except TimeoutError:
+            self.terminate()
+            raise
+
     async def reset_session(self) -> None:
         """Undo session state, then re-apply the ``on_connect`` hook.
 
@@ -910,26 +1042,21 @@ class _PoolConnection(asyncpg.Connection):
         every release made each query pay for it, and ran a non-idempotent hook once per
         query. In ``"always"`` mode every release resets, so the hook re-runs every time.
         """
-        if self._mizzle_reset_mode == "always":
-            # asyncpg's full reset (open transaction rollback, RESET ALL, UNLISTEN, ...).
-            # ``reset()`` calls ``_reset()`` and then the reset query; it does not call this
-            # hook again, so there is no recursion.
-            await self.reset()
-            reset = True
-        else:
-            reset = self.take_dirty()
-            if reset:
-                await self.execute(self.get_reset_query())
+        reset = self._mizzle_reset_mode == "always" or self.take_dirty()
         if reset:
+            # The rest of asyncpg's reset() (the pool has called _reset() already), and more,
+            # in one round trip.
             # RESET ALL skips the role, so a console's SET ROLE outlived the release and the
             # next user of the connection ran as that role (S7-5). Resetting the session
             # authorization back to the login role needs no privilege.
             # asyncpg's reset keeps temp tables, so their rows reached the next user of the
             # connection (C14). Not DEALLOCATE ALL: asyncpg's statement cache needs its own.
-            await self.execute("RESET SESSION AUTHORIZATION; RESET ROLE; DISCARD TEMP")
+            more = "RESET SESSION AUTHORIZATION; RESET ROLE; DISCARD TEMP"
+            await _finish(self, f"{self.get_reset_query()}\n{more}")
         hook = self._mizzle_on_connect
         if hook is not None and reset:
-            await hook(PostgresConnection(self))
+            async with asyncio.timeout(_HOOK_TIMEOUT):
+                await hook(PostgresConnection(self))
 
 
 async def _reset_connection(conn: asyncpg.Connection) -> None:
@@ -943,6 +1070,7 @@ _PERMANENT_SQLSTATES = (
     "28",  # invalid authorization specification (28P01 bad password, 28000 no auth)
     "3D",  # invalid catalog name (3D000: database does not exist)
     "0A",  # feature not supported
+    "42704",  # undefined object: a setting (in the URL, server_settings) it does not know
 )
 
 
@@ -1102,6 +1230,12 @@ class _Acquire:
                 log.log(level, "mizzle: could not return a connection to the pool", exc_info=True)
 
 
+def _bad_url(detail: str) -> DbConnectionError:
+    error = DbConnectionError(f"the database URL is malformed: {detail}")
+    error.retryable = False
+    return error
+
+
 def _malformed(url: str, exc: Exception) -> DbConnectionError:
     """A malformed database URL as a clean, permanent error (C18). The parser's message
     quotes pieces of the URL, so it is shown only for a URL with no user name or password
@@ -1109,28 +1243,106 @@ def _malformed(url: str, exc: Exception) -> DbConnectionError:
     (``?sslmode=bogus``) is named, without its value or the parser's message (R9-4)."""
     if option := _bad_option(url, str(exc)):
         detail = f"invalid {option} option"
+    elif str(exc).startswith("could not match"):  # "... 3 port numbers to 2 hosts"
+        detail = str(exc)
     elif "@" in url or "password" in url.lower():
         detail = "percent-encode special characters in the user name and password"
     else:
         detail = str(exc)
-    error = DbConnectionError(f"the database URL is malformed: {detail}")
+    return _bad_url(detail)
+
+
+# libpq options that asyncpg sends to the server as settings, which refuses them. These only
+# tune the client; asyncpg has nothing like them.
+_IGNORED_OPTIONS = frozenset(
+    [
+        "keepalives",
+        "keepalives_idle",
+        "keepalives_interval",
+        "keepalives_count",
+        "tcp_user_timeout",
+        "sslcompression",
+        "load_balance_hosts",
+        "fallback_application_name",
+    ]
+)
+# These can ask for protection asyncpg cannot give, so only values that ask for none are
+# ignored: a connection must not be less safe than its URL says.
+_SECURITY_OPTIONS: dict[str, tuple[str, ...]] = {
+    "channel_binding": ("disable", "prefer"),
+    "gssencmode": ("disable", "prefer"),
+    "sslcertmode": ("allow",),
+    "requirepeer": (),
+    "require_auth": (),
+}
+
+
+def _port_ok(port: str) -> bool:
+    return port.isascii() and port.isdigit() and len(port) <= 5 and 0 < int(port) < 65536
+
+
+def _prepare_url(url: str, connect_timeout: float) -> tuple[str, float | None]:
+    """The URL without the libpq options asyncpg does not know, and the time limit for
+    connecting: the URL's own (0: none), else ``connect_timeout``. Raises for what asyncpg
+    would misread or report with pieces of the URL."""
+    rest, hash_, fragment = url.partition("#")
+    base, _, query = rest.partition("?")
+    scheme, slashes, authority = base.partition("://")
+    netloc, slash, path = authority.partition("/")
+    login, at, hosts = netloc.rpartition("@")
+    if "@" in login:
+        # asyncpg splits at the first '@' and quoted the rest in its error (R6-4).
+        raise _bad_url("percent-encode special characters in the user name and password")
+    # Without a login, or with an '@' further on, a "host" may be a password cut at a '/',
+    # '?' or '#': it is not shown.
+    sure = at and "@" not in f"{path}{query}{fragment}"
+    names = hosts.split(",")
+    for name in names if slashes else ():
+        host = re.fullmatch(r"(?:\[[^\[\]]+\]|[^:\[\]]*)(?::(.*))?", name, re.DOTALL)
+        if host and (not host[1] or _port_ok(host[1])):
+            if name or len(names) == 1:
+                continue
+            raise _bad_url("an empty host in the list of hosts")
+        if not sure:
+            raise _bad_url(
+                "invalid host or port, or a special character in the user name or password "
+                "that is not percent-encoded"
+            )
+        raise _bad_url(
+            f"invalid port {host[1]!r}" if host else "write an IPv6 host as [address]:port"
+        )
+    kept: list[str] = []
+    limit: float | None = connect_timeout
+    for option in query.split("&"):
+        key, _, value = map(unquote_plus, option.partition("="))
+        # Values are not shown: with an unencoded '&' in a password, one can be a piece of it.
+        if key == "connect_timeout":
+            if not value.strip().isdecimal():
+                raise _bad_url("invalid connect_timeout option")
+            limit = int(value) or None
+        elif key == "port" and not all(map(_port_ok, value.split(","))):
+            raise _bad_url("invalid port option")
+        elif key in _SECURITY_OPTIONS:
+            if value not in _SECURITY_OPTIONS[key]:
+                raise _unsupported(key)
+        elif key not in _IGNORED_OPTIONS:
+            kept.append(option)
+    if "[" in hosts and len(names) > 1:
+        # Python's URL parser refuses most lists with an IPv6 address; asyncpg reads them here.
+        kept = [option for option in [*kept, f"host={hosts}"] if option]
+        hosts = ""
+    query = "&".join(kept)
+    base = f"{scheme}{slashes}{login}{at}{hosts}{slash}{path}"
+    return base + (query and f"?{query}") + hash_ + fragment, limit
+
+
+def _unsupported(option: str) -> DbConnectionError:
+    error = DbConnectionError(
+        f"the database URL asks for protection the asyncpg driver cannot give, with its {option} "
+        "option. Remove the option; to be sure of the server, use sslmode=verify-full"
+    )
     error.retryable = False
     return error
-
-
-def _check_url(url: str) -> None:
-    """Raise ``_malformed`` for what asyncpg would misread or report with pieces of the URL."""
-    bad: DbConnectionError | None = None
-    try:
-        parts = urlsplit(url)
-        _ = parts.port  # a bad port or IPv6 address raises here, before connecting
-        if "@" in parts.netloc.rpartition("@")[0]:
-            # asyncpg splits at the first '@' and quoted the rest in its error (R6-4).
-            raise ValueError("an unencoded '@' in the user name or password")
-    except ValueError as exc:
-        bad = _malformed(url, exc)
-    if bad is not None:  # raised here: the parser's error must not ride along (R7-2)
-        raise bad
 
 
 # Options asyncpg reads from the URL that hold no secret. Only these are named: with an
@@ -1182,7 +1394,7 @@ def _is_closed(conn: asyncpg.Connection) -> bool:
 async def _connect(
     url: str,
     *,
-    timeout: float,
+    timeout: float | None,
     command_timeout: float | None = None,
     statement_cache_size: int,
     server_settings: Mapping[str, str] | None,
@@ -1193,7 +1405,8 @@ async def _connect(
     try:
         return await asyncpg.connect(
             url,
-            timeout=timeout,  # asyncpg's default waits 60 s on a hung server (R7)
+            # asyncpg's default waits 60 s on a hung server (R7). None: no limit.
+            timeout=cast(float, timeout),
             command_timeout=command_timeout,
             statement_cache_size=statement_cache_size,
             # asyncpg refuses a number here: {"statement_timeout": 5000}
@@ -1445,7 +1658,7 @@ class PostgresDriver:
         async def open_pooled() -> asyncpg.Connection:
             conn = await _connect(
                 url,
-                timeout=connect_timeout,
+                timeout=open_timeout,
                 command_timeout=query_timeout,
                 statement_cache_size=statement_cache_size,
                 server_settings=server_settings,
@@ -1458,7 +1671,7 @@ class PostgresDriver:
                 raise
             return conn
 
-        _check_url(url)
+        url, open_timeout = _prepare_url(url, connect_timeout)
         # Ours, not asyncpg's: see pool.py. Its reset runs only when needed ("auto", after
         # a dirty statement) or every time ("always"), and re-runs on_connect.
         pool = Pool(
@@ -1472,11 +1685,12 @@ class PostgresDriver:
 
         async def connect_one(target: str | None) -> asyncpg.Connection:
             """One connection outside the pool, set up as the pool's are."""
-            link = target or url
-            _check_url(link)  # listen(url=...) skips connect()'s check otherwise
+            link, limit = url, open_timeout
+            if target:  # listen(url=...)
+                link, limit = _prepare_url(target, connect_timeout)
             conn = await _connect(
                 link,
-                timeout=connect_timeout,
+                timeout=limit,
                 statement_cache_size=statement_cache_size,
                 server_settings=server_settings,
             )
@@ -1507,7 +1721,10 @@ class PostgresDriver:
         )
 
     async def close(self) -> None:
-        await self._pool.close()
+        try:
+            await self._pool.close()
+        except asyncpg.InterfaceError as exc:  # called in another event loop
+            raise DbConnectionError(f"could not close the pool: {exc}") from exc
 
     async def expire_connections(self) -> None:
         self._pool.expire()

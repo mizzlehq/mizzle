@@ -25,6 +25,29 @@ await db.retry(transfer)  # re-run a transaction on a serialization conflict
   cannot be complete: a `RAISE` in your own function can still show a number, a short text
   or a changed one. `error.original` holds the driver's full error; do not log it.
 
+## The database URL
+
+The URL is a standard PostgreSQL one. Special characters in the user name, the password and
+the database name must be percent-encoded.
+
+- **Several hosts** are tried in order: `postgresql://u:p@db1:5432,db2:5432/app`. Add
+  `target_session_attrs=primary` to skip a standby. Write an IPv6 host as `[::1]:5432`.
+- **`connect_timeout`** (seconds, 0 for no limit) is used instead of the `connect_timeout=`
+  argument.
+- **Options that only tune libpq** are ignored: `keepalives` and `keepalives_*`,
+  `tcp_user_timeout`, `sslcompression`, `load_balance_hosts`, `fallback_application_name`.
+- **`channel_binding=require` is an error**, because asyncpg has no channel binding and
+  ignoring it would make the connection less safe than the URL asks for. Hosted providers
+  often put it in the URL: remove it, and use `sslmode=verify-full` (with `sslrootcert=` if
+  the certificate is from a private authority) to be sure of the server. `prefer` and
+  `disable` are ignored. So it is with `gssencmode=require`, `require_auth` and
+  `requirepeer`.
+- **Any other option** is a server setting, such as `application_name` or `search_path`. One
+  the server does not know is an error, and is not tried again (`connect_retries`).
+
+A `Database` works in the event loop it was connected in. Use one `asyncio.run()` for the
+connect and the queries; a query in another loop raises `ConnectionError`.
+
 ## Connection reset
 
 When a connection goes back to the pool, mizzle resets its session state (`RESET ALL`,
@@ -40,6 +63,29 @@ reset every time:
 ```python
 db = await Database.connect(url, reset_connections="always")
 ```
+
+## Schema changes while the app runs
+
+Each connection keeps its prepared statements, with the column types they had. After a
+migration changes a column's type, mizzle prepares a refused statement again and runs it,
+so you see no error. In a transaction it cannot: PostgreSQL has aborted the transaction. So
+the first plain select of the table in a transaction can fail once on each open connection,
+with `sqlstate` `"0A000"` (`cached plan must not change result type`). Run the transaction
+again, or call `await db.driver.expire_connections()` after the migration.
+
+## A schema per tenant
+
+With one pool and `SET LOCAL search_path` for each tenant, pass `statement_cache_size=0`:
+
+```python
+db = await Database.connect(url, schema=[Orders], statement_cache_size=0)
+```
+
+The statements of all tenants have the same text, so they share the prepared ones. When the
+tenant schemas have types of the same name (an enum in each), those belong to one tenant and
+fail for the next: a statement in a transaction fails each time the connection changes
+tenant, and works when the transaction runs again. Without the cache, each statement
+is prepared anew, which costs a round trip.
 
 ## PgBouncer
 

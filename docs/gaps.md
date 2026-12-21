@@ -24,6 +24,12 @@ async def count_users() -> int:
 total = asyncio.run(count_users())
 ```
 
+Connect inside that function: a PostgreSQL `Database` works only in the event loop it was
+connected in, and each `asyncio.run()` makes a new one.
+
+Channel binding (`channel_binding=require` in the URL) is not supported, as asyncpg does not
+have it: see [Production](production.md#the-database-url).
+
 ## Database objects mizzle does not manage
 
 Functions, triggers, domains, composite types, extensions, exclusion constraints,

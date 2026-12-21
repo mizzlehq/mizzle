@@ -17,6 +17,7 @@ import asyncio
 import collections
 import time
 from collections.abc import Awaitable, Callable
+from contextlib import suppress
 from typing import Final, final
 
 import asyncpg
@@ -25,6 +26,21 @@ import asyncpg
 # what a long-lived connection can accumulate (server-side caches, a leaking extension).
 MAX_QUERIES: Final = 50_000
 
+# Seconds the server has to end a use of a connection: to confirm a cancelled statement, to
+# answer a ROLLBACK or a reset. Each takes a few round trips and no work worth naming, so
+# only a server that is gone or frozen misses it, and the connection is then closed. Much
+# less would close connections that are only slow (a distant or overloaded server).
+ANSWER_TIMEOUT: Final = 5.0
+
+# How much of that the caller waits for: a cancelled statement's error is raised once the
+# server confirmed that the statement ended, or after this many seconds.
+CANCEL_WAIT: Final = 1.0
+
+_OTHER_LOOP = (
+    "the database was connected in another event loop, and its connections work only there: "
+    "connect in the loop that uses it (one asyncio.run() for both)"
+)
+
 
 @final
 class Pool:
@@ -32,10 +48,12 @@ class Pool:
         "_close_task",
         "_closing",
         "_connect",
+        "_ending",
         "_generation",
         "_idle",
         "_idle_timer",
         "_in_use",
+        "_loop",
         "_max_idle",
         "_released",
         "_reset",
@@ -54,6 +72,7 @@ class Pool:
         max_size: int,
         max_idle: float,
     ) -> None:
+        self._loop = asyncio.get_running_loop()  # the one its connections belong to
         self._connect = connect
         self._reset = reset
         self.min_size = min_size
@@ -73,6 +92,8 @@ class Pool:
         )
         self._generation = 0  # bumped by expire(): older connections are not reused
         self._idle_timer: asyncio.TimerHandle | None = None
+        # Connections whose cancelled statement the server has not confirmed yet.
+        self._ending: set[asyncio.Task[None]] = set()
         self._closing = False
         self._close_task: asyncio.Task[None] | None = None
         self._released: asyncio.Event | None = None  # close() waits on it
@@ -126,8 +147,8 @@ class Pool:
 
     def take(self) -> tuple[asyncpg.Connection, int] | None:
         """An idle connection without waiting, or None."""
-        if self._closing:
-            return None  # acquire() raises "pool is closed"
+        if self._closing or asyncio.get_running_loop() is not self._loop:
+            return None  # acquire() raises the error
         while self._idle:
             conn, _, generation = self._idle.pop()
             if conn.is_closed():  # the server closed it while it was idle
@@ -146,6 +167,11 @@ class Pool:
         ``timeout`` seconds: TimeoutError)."""
         if self._closing:
             raise asyncpg.InterfaceError("pool is closed")
+        loop = asyncio.get_running_loop()
+        if loop is not self._loop:
+            if self._size:
+                raise asyncpg.InterfaceError(_OTHER_LOOP)
+            self._loop = loop  # nothing was opened in the other one
         taken = self.take()
         if taken is not None:
             return taken
@@ -202,11 +228,13 @@ class Pool:
             or self._closing
             or protocol.queries_count >= MAX_QUERIES
             # A cancelled statement (a timeout, a cancelled task, a failed COPY output):
-            # the server may never acknowledge the cancel, and waiting for it hung the
-            # release. A new connection is cheaper than the wait.
+            # never reused, so a late cancel request cannot hit the next user's statement.
             or protocol._is_cancelling()
         ):
-            self._discard(conn)
+            ending = self._discard(conn)
+            if ending is not None:
+                # Not cancelled with the caller: the task goes on, and close() waits for it.
+                await asyncio.wait((ending,), timeout=CANCEL_WAIT)
             return
         try:
             # asyncpg's own cleanup, as its pool runs it: drops the listeners a user added
@@ -237,11 +265,32 @@ class Pool:
         self._arm_idle_timer()
         self._maybe_released()
 
-    def _discard(self, conn: asyncpg.Connection) -> None:
-        """Close a connection counted in ``_in_use`` and free its slot."""
-        conn.terminate()
-        self._in_use -= 1
-        self._forget()
+    def _discard(self, conn: asyncpg.Connection) -> asyncio.Task[None] | None:
+        """Close a connection counted in ``_in_use`` and free its slot. If its statement was
+        cancelled, a task does so once the server has confirmed: closing first dropped the
+        cancel request, so the statement went on (and committed) without a client."""
+        if conn.is_closed() or not conn._protocol._is_cancelling():  # type: ignore[attr-defined]
+            self._drop(conn)
+            return None
+        ending = asyncio.create_task(self._end_cancelled(conn))
+        self._ending.add(ending)
+        ending.add_done_callback(self._ending.discard)
+        return ending
+
+    async def _end_cancelled(self, conn: asyncpg.Connection) -> None:
+        try:
+            with suppress(Exception):  # no answer in time, or the connection was lost
+                async with asyncio.timeout(ANSWER_TIMEOUT):
+                    await conn._protocol._wait_for_cancellation()  # type: ignore[attr-defined]
+        finally:
+            self._drop(conn)
+
+    def _drop(self, conn: asyncpg.Connection) -> None:
+        try:
+            conn.terminate()
+        finally:
+            self._in_use -= 1
+            self._forget()
 
     def _forget(self) -> None:
         """A connection is gone: free its slot for a waiter."""
@@ -294,6 +343,16 @@ class Pool:
 
     async def close(self) -> None:
         """Wait for the connections in use to come back, then close them all."""
+        if asyncio.get_running_loop() is not self._loop and self._size:
+            if self._loop.is_running():
+                raise asyncpg.InterfaceError(_OTHER_LOOP)
+            # Their loop has ended: nothing will come back, and nothing can be waited for.
+            self._closing = True
+            self._size = self._in_use = 0
+            while self._idle:
+                with suppress(Exception):  # "Event loop is closed"
+                    self._idle.pop()[0].terminate()
+            return
         if self._close_task is None:
             self._closing = True
             self._close_task = asyncio.create_task(self._close_all())
