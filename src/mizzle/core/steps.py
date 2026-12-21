@@ -96,8 +96,8 @@ class Step:
 
     @property
     def lock_hint(self) -> str | None:
-        """Why the step holds a lock for as long as the table is big (``generate`` warns
-        when the table exists already), or None."""
+        """Why the step holds a PostgreSQL lock for as long as the table is big (``generate``
+        warns when the table exists already, not on SQLite), or None."""
         return None
 
     def describe(self) -> str:

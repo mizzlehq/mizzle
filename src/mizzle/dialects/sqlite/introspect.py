@@ -249,9 +249,10 @@ async def _table(conn: Connection, name: str, sql: str) -> TableSnap:
                 "SELECT name FROM pragma_table_info(?, 'main') WHERE pk=?",
                 [target, cast(int, row["seq"]) + 1],
             )
-            if not pk:
-                raise SchemaError(f"missing referenced primary key on {target}")
-            fk["ref_columns"].append(str(pk[0][0]))
+            if pk:
+                fk["ref_columns"].append(str(pk[0][0]))
+            else:  # a missing table, or one without a primary key
+                table["sqlite_unsupported"] = "a reference to a missing primary key"
         else:
             fk["ref_columns"].append(str(row["to"]))
         fk["name"] = f"{name}_{'_'.join(fk['columns'])}_fkey"
@@ -291,13 +292,17 @@ async def introspect(conn: Connection, schemas: Sequence[str]) -> Snapshot:
         raise SchemaError("SQLite supports only the main schema")
     result = empty_snapshot("sqlite")
     rows = await conn.fetch(
-        "SELECT name,sql FROM main.sqlite_schema WHERE type='table' AND name NOT GLOB 'sqlite_*' "
-        "AND name <> '__mizzle_migrations' ORDER BY name",
+        "SELECT name,sql,rootpage=0 FROM main.sqlite_schema WHERE type='table' "
+        "AND name NOT GLOB 'sqlite_*' AND name <> '__mizzle_migrations' ORDER BY name",
         [],
     )
-    for name, sql in rows:
-        if str(sql).upper().startswith("CREATE VIRTUAL TABLE"):
-            raise SchemaError(f"SQLite virtual table {name} needs a custom migration")
+    # Virtual tables (FTS5, R*Tree...) and the shadow tables that store them are not
+    # managed: custom migrations create them (pull warns).
+    # ponytail: shadow tables by name prefix; pragma_table_list type='shadow' needs 3.37.
+    virtual = tuple(identifier_key(str(name)) + "_" for name, _, v in rows if v)
+    for name, sql, is_virtual in rows:
+        if is_virtual or identifier_key(str(name)).startswith(virtual):
+            continue
         result["tables"][f"main.{name}"] = await _table(conn, str(name), str(sql))
     tables = {identifier_key(t["name"]): t for t in result["tables"].values()}
     for table in tables.values():

@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import copy
 import re
 import sqlite3
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, override
+from typing import TYPE_CHECKING, cast, override
 
 from mizzle.core.errors import DatabaseError, MigrationError, MigrationLockTimeout, QueryTimeout
 from mizzle.core.snapshot import ColumnSnap, Snapshot, TableSnap
@@ -93,11 +94,28 @@ def temporary_name(base: str, occupied: set[str]) -> str:
     return candidate
 
 
+def trimmed(table: TableSnap) -> TableSnap:
+    """``table`` with expressions as SQLite stores and introspection reads them: without
+    surrounding whitespace. Snapshots keep the model's text, older ones included."""
+    table = copy.deepcopy(table)
+    for column in table["columns"].values():
+        if column["default"] is not None:
+            column["default"] = column["default"].strip()
+        if generated := column.get("generated"):
+            generated["expression"] = generated["expression"].strip()
+    for check in table["checks"].values():
+        check["expression"] = check["expression"].strip()
+    for index in table["indexes"].values():
+        if index["where"] is not None:
+            index["where"] = index["where"].strip()
+    return table
+
+
 def plan(old: Snapshot, new: Snapshot, resolve: RenameResolver) -> list[Step]:
     # Validate even when the only change would be an unsupported table option.
     create_statements(new)
-    before = {t["name"]: t for t in old["tables"].values()}
-    after = {t["name"]: t for t in new["tables"].values()}
+    before = {t["name"]: trimmed(t) for t in old["tables"].values()}
+    after = {t["name"]: trimmed(t) for t in new["tables"].values()}
     occupied = occupied_names(before.values()) | occupied_names(after.values())
     moves = resolve(
         "table", "main", sorted(before.keys() - after.keys()), sorted(after.keys() - before.keys())
@@ -219,7 +237,11 @@ def _rebuild(step: Rebuild) -> list[str]:
         f"SELECT {source} FROM main.{quote(name)} AS src",
         *sequence,
         f"DROP TABLE main.{quote(name)}",
+        # Views and triggers of other tables that use the table are valid again after
+        # the rename; the legacy rename does not check them while it is missing.
+        "PRAGMA legacy_alter_table = ON",
         f"ALTER TABLE main.{quote(temporary)} RENAME TO {quote(name)}",
+        "PRAGMA legacy_alter_table = OFF",
     ]
 
 
@@ -398,7 +420,9 @@ async def check_table_drops(
         live = await introspect(conn, ["main"])
         for name in sorted(drops):
             key = f"main.{name}"
-            if key in previous["tables"] and live["tables"].get(key) != previous["tables"][key]:
+            if key in previous["tables"] and live["tables"].get(key) != trimmed(
+                previous["tables"][key]
+            ):
                 raise MigrationError(
                     f"{key} differs from the previous migration snapshot, "
                     "reconcile the schema before replacing the table"
@@ -410,28 +434,33 @@ async def apply_sqlite(
 ) -> None:
     from mizzle.dialects.sqlite.introspect import tokens
 
-    async with conn.transaction():
-        for statement in statements:
-            if not statement.transactional:
-                raise MigrationError("SQLite migrations must be transactional")
-            for sql in split_sql(statement.sql):
-                words = list(tokens(sql))
-                if not words:
-                    continue
-                if forbidden_command(sql):
-                    raise MigrationError(
-                        "SQLite migrations cannot change transactions or attach databases"
-                    )
-                if words[0].upper() == "DROP" and (operation := _table_operation(words)):
-                    name, _ = operation
-                    if await conn.fetch(
-                        "SELECT 1 FROM main.sqlite_schema WHERE type='trigger' "
-                        "AND tbl_name=? COLLATE NOCASE",
-                        [name],
-                    ):
+    # A rebuild sets legacy_alter_table, and a failed transaction does not undo a PRAGMA.
+    [(legacy,)] = await conn.fetch("PRAGMA legacy_alter_table", [])
+    try:
+        async with conn.transaction():
+            for statement in statements:
+                if not statement.transactional:
+                    raise MigrationError("SQLite migrations must be transactional")
+                for sql in split_sql(statement.sql):
+                    words = list(tokens(sql))
+                    if not words:
+                        continue
+                    if forbidden_command(sql):
                         raise MigrationError(
-                            f"{name} has triggers, use a custom migration to preserve them"
+                            "SQLite migrations cannot change transactions or attach databases"
                         )
-                await conn.execute(sql, [])
-        if after is not None:
-            await conn.execute(*after)
+                    if words[0].upper() == "DROP" and (operation := _table_operation(words)):
+                        name, _ = operation
+                        if await conn.fetch(
+                            "SELECT 1 FROM main.sqlite_schema WHERE type='trigger' "
+                            "AND tbl_name=? COLLATE NOCASE",
+                            [name],
+                        ):
+                            raise MigrationError(
+                                f"{name} has triggers, use a custom migration to preserve them"
+                            )
+                    await conn.execute(sql, [])
+            if after is not None:
+                await conn.execute(*after)
+    finally:
+        await conn.execute(f"PRAGMA legacy_alter_table = {int(cast(int, legacy))}", [])
