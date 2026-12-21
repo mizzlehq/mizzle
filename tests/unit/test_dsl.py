@@ -986,3 +986,49 @@ def test_format_writes_one_line_ending() -> None:
     # H29
     source = "table t {\r\n  a int\r\n  @@check(a > 0\r\n    AND a < 9)\r\n  b   text // x\r\n}\r\n"
     assert format_mizzle(source) == source.replace("\r\n", "\n").replace("b   text", "b text")
+
+
+@pytest.mark.parametrize("decl,target", [("users", "main.users"), ("main.users", "users")])
+def test_sqlite_main_is_the_default_reference_schema(decl: str, target: str) -> None:
+    source = f"""table {decl} {{ id int @id }}
+table posts {{
+  author int -> {target}.id
+  editor int
+  @@foreign_key(editor) -> {target}(id)
+}}
+"""
+    keys = to_snapshot(source, dialect="sqlite")["tables"]["main.posts"]["foreign_keys"]
+    assert len(keys) == 2
+    assert all(k["ref_schema"] == "main" and k["ref_table"] == "users" for k in keys.values())
+
+
+def test_sqlite_public_is_not_an_alias_for_main() -> None:
+    source = "table users { id int @id }\ntable posts { author int -> public.users.id }"
+    with pytest.raises(SchemaError, match="no table"):
+        to_snapshot(source, dialect="sqlite")
+
+
+def test_sqlite_json_type_cannot_be_shadowed_by_object_column(tmp_path: Path) -> None:
+    from mizzle.sqlite import SQLiteDialect
+
+    text = "table docs {\n  object text\n  data json\n}"
+    out = tmp_path / "sqlite_schema.py"
+    out.write_text(to_python(text, dialect="sqlite"))
+    tables = tables_of(out)
+    assert "object" not in tables[0].__table__.columns
+    assert (
+        build_snapshot(tables, SQLiteDialect())["tables"]
+        == to_snapshot(text, dialect="sqlite")["tables"]
+    )
+
+
+@pytest.mark.parametrize("number", [2**63, -(2**63) - 1])
+def test_sqlite_integer_default_does_not_round_to_real(number: int) -> None:
+    with pytest.raises(SchemaError, match="64"):
+        to_snapshot(f"table numbers {{ n int @default({number}) }}", dialect="sqlite")
+
+
+@pytest.mark.parametrize("number", [2**63 - 1, -(2**63)])
+def test_sqlite_integer_default_at_boundary(number: int) -> None:
+    snap = to_snapshot(f"table numbers {{ n int @default({number}) }}", dialect="sqlite")
+    assert snap["tables"]["main.numbers"]["columns"]["n"]["default"] == str(number)

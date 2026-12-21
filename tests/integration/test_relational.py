@@ -501,3 +501,15 @@ async def test_nested_array_shape_and_utc(db: Database, attr: str) -> None:
         assert got == getattr(direct, attr)
         if attr == "stamp":
             assert got.tzinfo == datetime.UTC
+
+
+async def test_offset_applies_to_each_parent(db: Database) -> None:
+    await seed(db)
+    ann, bob = await db.query(Users).find_many(
+        order_by=Users.email,
+        with_={"posts": {"order_by": Posts.title, "offset": 1, "limit": 1}},
+    )
+    assert [p.title for p in ann.posts] == ["a2"]
+    assert bob.posts == []
+    with pytest.raises(QueryError, match="offset"):
+        db.query(Posts).find_many(with_={"author": {"offset": 1}})

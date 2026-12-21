@@ -287,3 +287,62 @@ def test_sqlite_grid_keeps_key_storage_across_browser_roundtrip(tmp_path: Path) 
             "deleted": 2
         }
         assert {r["title"] for r in c.get(ROWS).json()["rows"]} == {"text", "decimal"}
+
+
+def test_sqlite_studio_rebuild_avoids_existing_index(tmp_path: Path) -> None:
+    path = tmp_path / "occupied.db"
+    with sqlite3.connect(path) as db:
+        db.executescript("""
+        CREATE TABLE items(id INTEGER PRIMARY KEY, title TEXT);
+        CREATE TABLE other(code TEXT);
+        CREATE INDEX __mizzle_new_ITEMS ON other(code);
+        INSERT INTO items VALUES(1,'one');
+        """)
+    with client(path) as c:
+        change = {
+            "schema": "main",
+            "table": "items",
+            "operation": "alter_column",
+            "name": "title",
+            "not_null": True,
+        }
+        preview = c.post("/api/ddl/preview", json=change)
+        assert preview.status_code == 200
+        result = c.post("/api/ddl/apply", json=change)
+        assert result.status_code == 200, result.text
+        assert c.get(ROWS).json()["rows"] == [{"id": 1, "title": "one"}]
+    with sqlite3.connect(path) as db:
+        assert db.execute("SELECT name FROM pragma_index_list('other')").fetchall() == [
+            ("__mizzle_new_ITEMS",)
+        ]
+
+
+def test_sqlite_studio_checks_defaults_before_applying(tmp_path: Path) -> None:
+    path = tmp_path / "defaults.db"
+    with sqlite3.connect(path) as db:
+        db.execute("CREATE TABLE items(id INTEGER PRIMARY KEY, amount INTEGER)")
+    with client(path) as c:
+        for default in ("now()", "gen_random_uuid()", "nextval('seq')", str(2**63 + 1)):
+            change = {
+                "operation": "alter_column",
+                "table": "items",
+                "name": "amount",
+                "default": default,
+            }
+            for action in ("preview", "apply"):
+                response = c.post("/api/ddl/" + action, json=change)
+                assert response.status_code == 400, response.text
+                assert "default" in response.json()["error"].lower()
+        assert c.post(ROWS, json={"values": {}}).json()["row"]["amount"] is None
+
+
+def test_sqlite_studio_allows_binary_defaults(tmp_path: Path) -> None:
+    with client(tmp_path / "blobs.db") as c:
+        change = {
+            "operation": "create_table",
+            "name": "items",
+            "columns": [{"name": "data", "type": "blob", "default": "X'00FF'"}],
+        }
+        result = c.post("/api/ddl/apply", json=change)
+        assert result.status_code == 200, result.text
+        assert c.post(ROWS, json={"values": {}}).json()["row"]["data"] == r"\x00ff"

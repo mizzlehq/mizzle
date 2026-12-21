@@ -1,5 +1,6 @@
 import copy
 import hashlib
+import json
 import re
 from pathlib import Path
 from typing import override
@@ -1047,3 +1048,154 @@ def test_a_role_name_longer_than_postgres_keeps_is_refused(existing: bool) -> No
     schema("r" * 63)
     with pytest.raises(SchemaError, match="is too long"):
         schema("r" * 64)
+
+
+@pytest.mark.parametrize("operation", ["generate", "drop", "clear", "squash"])
+def test_failed_journal_write_preserves_history(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, operation: str
+) -> None:
+    directory = MigrationsDir(tmp_path, "postgresql")
+    directory.write("create", [Statement("SELECT 1")], empty_snapshot("postgresql"))
+    before = {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()}
+
+    def fail(_journal: object) -> None:
+        raise OSError("failed to save journal")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(directory, "_save_journal", fail)
+        with pytest.raises(OSError, match="failed to save journal"):
+            if operation == "generate":
+                directory.write("more", [Statement("SELECT 2")], empty_snapshot("postgresql"))
+            elif operation == "squash":
+                directory.write(
+                    "squash", [], empty_snapshot("postgresql"), supersedes=["0001_create"]
+                )
+            elif operation == "drop":
+                directory.drop_latest()
+            else:
+                directory.clear()
+    assert {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()} == before
+    assert [m.name for m in directory.migrations()] == ["0001_create"]
+
+
+def test_incomplete_journal_write_keeps_previous_version(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    directory = MigrationsDir(tmp_path, "sqlite")
+    directory.write("create", [], empty_snapshot("sqlite"))
+    original = directory.journal_path.read_bytes()
+    write = Path.write_text
+
+    def short_write(path: Path, data: str, *, encoding: str) -> int:
+        if path.name == "journal.json":
+            write(path, data[:5], encoding=encoding)
+            raise OSError("disk full")
+        return write(path, data, encoding=encoding)
+
+    monkeypatch.setattr(Path, "write_text", short_write)
+    with pytest.raises(OSError, match="disk full"):
+        directory.write("more", [], empty_snapshot("sqlite"))
+    assert directory.journal_path.read_bytes() == original
+    assert [m.name for m in directory.migrations()] == ["0001_create"]
+
+
+def test_squash_restores_folders_if_later_move_fails(tmp_path: Path) -> None:
+    directory = MigrationsDir(tmp_path, "sqlite")
+    one = directory.write("one", [Statement("SELECT 1")], empty_snapshot("sqlite"))
+    two = directory.write("two", [], empty_snapshot("sqlite"))
+    two.path.rename(tmp_path / "elsewhere")
+    before = directory.journal()
+    with pytest.raises(MigrationError, match="expected a migration folder"):
+        directory.write("all", [], empty_snapshot("sqlite"), supersedes=[one.name, two.name])
+    assert one.sql_path.read_text() == "SELECT 1;\n"
+    assert directory.journal() == before
+    assert not directory.unlisted()
+
+
+@pytest.mark.parametrize("failure", ["snapshot.json", "journal.json"])
+def test_repair_rolls_back_relinks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    directory = MigrationsDir(tmp_path, "sqlite")
+    for name in ("first", "second", "third"):
+        directory.write(name, [], empty_snapshot("sqlite", name))
+    before = {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()}
+    write = Path.write_text
+
+    def short_write(path: Path, data: str, *, encoding: str) -> int:
+        if path.name == failure and (failure == "journal.json" or "third" in data):
+            write(path, data[:5], encoding=encoding)
+            raise OSError("disk full")
+        return write(path, data, encoding=encoding)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "write_text", short_write)
+        with pytest.raises(OSError, match="disk full"):
+            directory.repair()
+    assert {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()} == before
+    directory.repair()
+    assert [m.snapshot()["prev_id"] for m in directory.migrations()] == [None, "first", "second"]
+
+
+def test_repair_keeps_squash_history_and_generated_hash(tmp_path: Path) -> None:
+    directory = MigrationsDir(tmp_path, "sqlite")
+    migration = directory.write(
+        "all", [Statement("SELECT 1")], empty_snapshot("sqlite", "all"), supersedes=["0001_old"]
+    )
+    digest = migration.hash()
+    migration.sql_path.write_text("SELECT 2;\n")
+    directory.journal_path.unlink()
+    directory.repair()
+    assert directory.journal()["entries"][0]["hash"] == digest
+    assert directory.migrations()[0].supersedes == ("0001_old",)
+
+
+def test_bad_column_in_snapshot_is_reported(tmp_path: Path) -> None:
+    directory = MigrationsDir(tmp_path, "postgresql")
+    migration = directory.write("create", [], snap())
+    migration.snapshot_path.write_text(
+        migration.snapshot_path.read_text().replace('"type":', '"missing":', 1)
+    )
+    with pytest.raises(MigrationError, match=r"snapshot\.json"):
+        directory.latest_snapshot()
+
+
+def test_repair_refuses_duplicate_journal_indices(tmp_path: Path) -> None:
+    directory = MigrationsDir(tmp_path, "sqlite")
+    directory.write("create", [], empty_snapshot("sqlite", "first"))
+    journal = directory.journal()
+    journal["entries"].append(journal["entries"][0].copy())
+    directory.journal_path.write_text(json.dumps(journal))
+    with pytest.raises(MigrationError, match="duplicate"):
+        directory.repair()
+    assert directory.journal_path.read_text() == json.dumps(journal)
+
+
+def test_repair_recognizes_legacy_record_schema_header(tmp_path: Path) -> None:
+    directory = MigrationsDir(tmp_path, "postgresql")
+    schema = snap()
+    migration = directory.write(
+        "manual",
+        [Statement("SELECT 1")],
+        schema,
+        "-- Custom migration. Separate statements with: -- mizzle:breakpoint\n",
+        custom=True,
+    )
+    migration.snapshot_path.write_text(json.dumps(schema))
+    directory.journal_path.unlink()
+    directory.repair()
+    assert directory.migrations()[0].custom
+    assert directory.latest_snapshot() == schema
+
+
+@pytest.mark.parametrize("version", [True, 999])
+def test_repair_will_not_modify_unknown_journal_version(tmp_path: Path, version: int) -> None:
+    directory = MigrationsDir(tmp_path, "sqlite")
+    directory.write("create", [], empty_snapshot("sqlite", "first"))
+    journal = directory.journal()
+    journal["version"] = version
+    journal["entries"] = []
+    directory.journal_path.write_text(json.dumps(journal))
+    with pytest.raises(MigrationError, match="version"):
+        directory.repair()
+    assert directory.journal_path.read_text() == json.dumps(journal)

@@ -27,6 +27,7 @@ from mizzle.kit.diff import RenameKind, RenameResolver, StrictRenames, diff, no_
 from mizzle.kit.init import init_project
 from mizzle.kit.journal import (
     BASELINE,
+    CUSTOM_HEADER,
     JournalEntry,
     Migration,
     MigrationsDir,
@@ -621,7 +622,6 @@ def cmd_squash(config: Config, args: Args) -> int:
     steps = diff(empty_snapshot(config.dialect_name), latest, no_renames, compare_expressions=False)
     statements = dialect.render(steps)
     latest["prev_id"] = None
-    directory.clear()
     migration = directory.write(slug, statements, latest, supersedes=supersedes)
     print(f"Squashed {len(migrations)} migration(s) into {migration.name}.")
     print("A database that applied the old history treats it as applied; a fresh one runs it.")
@@ -775,7 +775,6 @@ PULLED_HEADER = (
 )
 
 
-CUSTOM_HEADER = "-- Custom migration. Separate statements with: -- mizzle:breakpoint\n"
 _CUSTOM_HASH = hashlib.sha256(format_sql([], CUSTOM_HEADER).encode()).hexdigest()
 
 
@@ -811,6 +810,7 @@ def cmd_check(config: Config, args: Args) -> int:
     journal = directory.journal()
     names = [e["name"] for e in journal["entries"]]
     prev_id: str | None = None
+    seen: set[str] = set()
     migrations = directory.migrations(unlisted_ok=True)  # reported below
     for entry, migration in zip(journal["entries"], migrations, strict=True):
         if not migration.sql_path.exists() or not migration.snapshot_path.exists():
@@ -818,7 +818,10 @@ def cmd_check(config: Config, args: Args) -> int:
             continue
         if _edited(entry, migration):
             warnings.append(f"{migration.name}: migration.sql was edited after generate")
-        snapshot = migration.snapshot()
+        snapshot = migration.snapshot(directory.dialect)
+        if snapshot["id"] in seen:
+            problems.append(f"{migration.name}: duplicate snapshot id")
+        seen.add(snapshot["id"])
         if snapshot["prev_id"] != prev_id:
             problems.append(
                 f"{migration.name}: snapshot does not follow the previous migration "

@@ -404,13 +404,21 @@ class SQLiteDriver:
 
         def open_db() -> sqlite3.Connection:
             try:
-                return sqlite3.connect(
+                db = sqlite3.connect(
                     path,
                     uri=uri,
                     isolation_level=None,
                     cached_statements=cache,
                     timeout=connect_timeout,
                 )
+                # SQLite's printf loses the sign of -0.0, which ANY columns
+                # can preserve. repr round-trips a binary64 through JSON text.
+                try:
+                    db.create_function("__mizzle_real_text", 1, repr, deterministic=True)
+                except BaseException:
+                    db.close()
+                    raise
+                return db
             except sqlite3.Error as exc:
                 raise ConnectionError("could not open SQLite database", original=exc) from None
 

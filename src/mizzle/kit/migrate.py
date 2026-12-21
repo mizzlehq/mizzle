@@ -207,7 +207,7 @@ async def baseline_present(conn: Connection, dialect: Dialect, migration: Migrat
     of them is refused, naming what is missing (K4-1)."""
     if not migration.sql().startswith(BASELINE):
         return False
-    snapshot = migration.snapshot()
+    snapshot = migration.snapshot(dialect.name)
     live = await dialect.introspect(conn, [dialect.default_schema, *snapshot["schemas"]])
     want = cast(Mapping[str, Mapping[str, object]], snapshot)
     have = cast(Mapping[str, Mapping[str, object]], live)
@@ -279,7 +279,9 @@ async def run_migrations(
             elif dialect.name == "sqlite" and not migration.custom and migration.name in previous:
                 from mizzle.dialects.sqlite.migrations import check_table_drops
 
-                await check_table_drops(conn, statements, previous[migration.name].snapshot())
+                await check_table_drops(
+                    conn, statements, previous[migration.name].snapshot(dialect.name)
+                )
             await apply_statements(conn, statements, record, custom=migration.custom)
             done.append(migration.name)
         return done

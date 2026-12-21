@@ -213,6 +213,7 @@ def test_completion() -> None:
     assert {"index", "unique", "foreign_key", "check", "policy"} <= complete("  @@|")
     assert {"name", "using", "where"} <= complete("  @@index(id) @|")
     assert complete("  editor_id integer -> |") == {"users", "posts"}
+    assert complete("  editor_id integer -> public.|") == {"users", "posts"}
     assert complete("  editor_id integer -> users.|") == {"id", "role"}
     assert {"cascade", "set_null", "restrict"} <= complete("  x integer -> users.id @on_delete(|)")
     assert complete("  @@index(|)") == {"id", "author_id"}
@@ -326,6 +327,8 @@ def test_a_bad_frame_does_not_stop_the_server() -> None:
     shutdown = frame({"id": 9, "method": "shutdown"})
     for bad, code in [
         (b"Content-Length: abc\r\n\r\n", -32700),
+        (b"Content-Length: 999999999999999999999999\r\n\r\n", -32700),
+        (raw(b"[" * 1200), -32700),
         (raw(b"{not json"), -32700),
         (raw(b'{"id": 1, "method": "x\xff"}'), -32700),
         (raw(b"[1, 2]"), -32600),
@@ -354,3 +357,30 @@ def test_a_crlf_file_is_formatted_with_one_line_ending() -> None:
         "start": {"line": 0, "character": 0},
         "end": {"line": 6, "character": 0},
     }
+
+
+def test_sqlite_editor_resolves_explicit_main() -> None:
+    from unittest.mock import patch
+
+    from mizzle.kit.lsp import _completion, _definition
+
+    text = "table users { id int @id }\ntable posts {\n  author int -> main.users.id\n}"
+    with patch("mizzle.kit.lsp._dialect", return_value="sqlite"):
+        tables = _completion(text, 2, len("  author int -> main."))
+        assert {item["label"] for item in tables} == {"users", "posts"}
+        found = _definition(text, 2, len(text.splitlines()[2]) - 1)
+        assert found is not None and found["start"] == {"line": 0, "character": 14}
+        assert [i["label"] for i in _completion(text, 2, len(text.splitlines()[2]) - 2)] == ["id"]
+
+
+def test_editor_positions_respect_all_line_endings() -> None:
+    from mizzle.kit.lsp import _completion, _definition, _diagnostics, _format
+
+    text = "table users { id int @id }\ntable posts {\n  author int -> users.id\n}\n"
+    invalid = text.replace("author int", "author int @no")
+    for sep in ["\r\n", "\r"]:
+        changed = text.replace("\n", sep)
+        assert _diagnostics(URI, invalid.replace("\n", sep)) == _diagnostics(URI, invalid)
+        assert _definition(changed, 2, 23) == _definition(text, 2, 23)
+        assert _completion(changed, 2, 22) == _completion(text, 2, 22)
+        assert _format(URI, changed) is not None

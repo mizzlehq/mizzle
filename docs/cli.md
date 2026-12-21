@@ -125,8 +125,15 @@ guessing:
   its warning (and `squash` keeps refusing it);
 - a `snapshot.json` that is missing: restore it from version control first.
 
-A folder it adds whose snapshot does not change the schema (a `--custom` migration from
-another branch) is recorded as custom, so `squash` keeps its SQL.
+New snapshots include a copy of the original journal entry in `_migration`. If a merge
+loses the entry, `--fix` uses that copy to recover the original SQL hash, custom status,
+and the list of migrations replaced by a squash. It rejects duplicate snapshot IDs,
+malformed snapshots, and snapshots from a different dialect before rewriting files.
+
+For older snapshots, `--fix` recognizes custom migrations by an unchanged schema or
+the default custom SQL header. If an older migration used a template with
+`--record-schema`, restore its original journal entry from version control before
+squashing. The snapshot alone cannot identify the handwritten SQL.
 
 ## status
 

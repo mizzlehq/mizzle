@@ -28,6 +28,7 @@ from mizzle.core.sql.nodes import (
     PostfixOp,
     Raw,
 )
+from mizzle.dialects.sqlite.types import custom
 
 if TYPE_CHECKING:
     from mizzle.core.query.insert import Insert, OnConflict
@@ -367,7 +368,15 @@ class SQLiteCompiler(Compiler):
             values: list[str] = []
             for _, column in plan.columns:
                 ref = f"{a}.{self.column_name(column)}"
-                if column.accepts == (bytes,):
+                if isinstance(column, custom):
+                    # A custom column can contain different storage classes in each row.
+                    # JSON cannot carry a blob, and older SQLite rounds unquoted reals.
+                    ref = (
+                        f"json_array(typeof({ref}), CASE typeof({ref}) "
+                        f"WHEN 'blob' THEN hex({ref}) WHEN 'real' THEN __mizzle_real_text({ref}) "
+                        f"ELSE {ref} END)"
+                    )
+                elif column.accepts == (bytes,):
                     ref = f"CASE WHEN {ref} IS NOT NULL THEN hex({ref}) END"
                 elif column.sql_type == "real":
                     # SQLite JSON normally rounds REAL values to 15 significant digits.

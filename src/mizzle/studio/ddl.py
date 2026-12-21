@@ -77,6 +77,12 @@ _TERM = (
     rf"(?:::{_TYPE_SHAPE})?"
 )
 _DEFAULT = re.compile(rf"{_TERM}(?:\s+[-+]\s+{_TERM})*\Z", re.IGNORECASE)
+# SQLite accepts unknown functions in CREATE TABLE but fails later on INSERT.
+_SQLITE_TERM = (
+    r"(?:NULL|TRUE|FALSE|-?[0-9]+(?:\.[0-9]+)?|'(?:[^']|'')*'|X'(?:[0-9A-F]{2})*'"
+    r"|CURRENT_TIMESTAMP|CURRENT_DATE|CURRENT_TIME)"
+)
+_SQLITE_DEFAULT = re.compile(rf"{_SQLITE_TERM}(?:\s+[-+]\s+{_SQLITE_TERM})*", re.I | re.ASCII)
 
 # The built-in types a COLLATE applies to (and arrays of them).
 _COLLATABLE = re.compile(
@@ -112,7 +118,7 @@ def _type(data: Mapping[str, object], field: str = "type") -> str:
     return value
 
 
-def _default(value: object) -> str | None:
+def _default(value: object, dialect: Dialect) -> str | None:
     if value is None:
         return None
     if not isinstance(value, str):
@@ -120,6 +126,12 @@ def _default(value: object) -> str | None:
     text = value.strip()
     if not text:
         return None
+    if dialect.name == "sqlite":
+        if not _SQLITE_DEFAULT.fullmatch(text):
+            raise SchemaError(
+                "Use a literal, NULL, CURRENT_DATE, CURRENT_TIME or CURRENT_TIMESTAMP as default"
+            )
+        return text
     if not _DEFAULT.fullmatch(text):
         raise SchemaError(
             "default must be a literal, a known function or NULL "
@@ -154,7 +166,7 @@ def _column(data: Mapping[str, object], dialect: Dialect) -> ColumnSnap:
         name=_ident(data, "name"),
         type=_column_type(data, dialect),
         not_null=_bool(data, "not_null"),
-        default=_default(data.get("default")),
+        default=_default(data.get("default"), dialect),
     )
 
 
@@ -188,6 +200,7 @@ def build_steps(
     data: Mapping[str, object],
     current: TableSnap | None = None,
     enums: Collection[str] = (),
+    tables: Collection[TableSnap] = (),
 ) -> list[Step]:
     """Turn one operation into the migration steps that carry it out.
 
@@ -244,13 +257,15 @@ def build_steps(
                         for step in changes
                     )
                 ):
-                    return _sqlite_rebuild(current, changes)
+                    return _sqlite_rebuild(current, changes, tables)
             return changes
 
 
-def _sqlite_rebuild(current: TableSnap, changes: list[Step]) -> list[Step]:
+def _sqlite_rebuild(
+    current: TableSnap, changes: list[Step], tables: Collection[TableSnap]
+) -> list[Step]:
     from mizzle.core.steps import CreateIndex
-    from mizzle.dialects.sqlite.migrations import Rebuild
+    from mizzle.dialects.sqlite.migrations import Rebuild, occupied_names, temporary_name
 
     target = copy.deepcopy(current)
     for step in changes:
@@ -270,8 +285,11 @@ def _sqlite_rebuild(current: TableSnap, changes: list[Step]) -> list[Step]:
             target["columns"][step.column]["not_null"] = step.not_null
         else:
             raise SchemaError(f"unsupported SQLite change {step.describe()}")
+    temporary = temporary_name(
+        f"__mizzle_new_{target['name']}", occupied_names(tables or [current])
+    )
     return [
-        Rebuild(current, target, {}),
+        Rebuild(current, target, {}, temporary),
         *(CreateIndex("main", target["name"], idx) for idx in target["indexes"].values()),
     ]
 
@@ -336,7 +354,9 @@ def _change_column(
                 not_null = _bool(data, "not_null")
                 if not_null != before["not_null"]:
                     steps.append(AlterColumnNullability(schema, table, name, not_null))
-            default = _default(data.get("default")) if "default" in data else before["default"]
+            default = (
+                _default(data.get("default"), dialect) if "default" in data else before["default"]
+            )
             if default != old_default:
                 steps.append(AlterColumnDefault(schema, table, name, default))
             if not steps:

@@ -793,13 +793,19 @@ def test_subquery_in_relational_where_uses_its_own_table(runner: Harness) -> Non
 class Load:
     alias: str
     where: Cond | None
-    order: Order | None  # None (and no limit): rows come in any order
+    order: Order | None  # Without pagination rows may come in any order.
     limit: int | None
+    offset: int | None
     columns: tuple[str, ...] | None
     with_: tuple[tuple[str, "Load"], ...]
 
     def __repr__(self) -> str:
-        parts = [f"where={self.where}", f"order={self.order}", f"limit={self.limit}"]
+        parts = [
+            f"where={self.where}",
+            f"order={self.order}",
+            f"limit={self.limit}",
+            f"offset={self.offset}",
+        ]
         parts += [f"columns={self.columns}", f"with_={dict(self.with_)}"]
         return f"{self.alias}({', '.join(parts)})"
 
@@ -809,14 +815,16 @@ def loads(draw: st.DrawFn, alias: str, depth: int, many: bool = True) -> Load:
     where = draw(st.none() | conditions(alias))
     order: Order | None = None
     limit: int | None = None
+    offset: int | None = None
     if many:
         names = sorted(COLUMNS[alias])
         order = draw(
             st.none() | st.tuples(st.sampled_from(names), st.booleans(), st.sampled_from(NULLS))
         )
         limit = draw(st.none() | st.integers(0, 3))
-        if limit is not None and order is None:
-            order = ("id", False, None)  # LIMIT needs a deterministic order
+        offset = draw(st.none() | st.integers(0, 3))
+        if (limit is not None or offset is not None) and order is None:
+            order = ("id", False, None)  # Paging needs a deterministic order
     columns = draw(
         st.none() | st.lists(st.sampled_from(sorted(COLUMNS[alias])), min_size=1, unique=True)
     )
@@ -826,7 +834,13 @@ def loads(draw: st.DrawFn, alias: str, depth: int, many: bool = True) -> Load:
             if draw(st.booleans()):
                 with_.append((name, draw(loads(target, depth - 1, is_many))))
     return Load(
-        alias, where, order, limit, None if columns is None else tuple(columns), tuple(with_)
+        alias,
+        where,
+        order,
+        limit,
+        offset,
+        None if columns is None else tuple(columns),
+        tuple(with_),
     )
 
 
@@ -838,6 +852,8 @@ def with_options(load: Load) -> WithOptions:
         options["order_by"] = items
     if load.limit is not None:
         options["limit"] = load.limit
+    if load.offset is not None:
+        options["offset"] = load.offset
     if load.columns is not None:
         options["columns"] = [COLUMNS[load.alias][c] for c in load.columns]
     if load.with_:
@@ -863,7 +879,7 @@ def expected_tree(load: Load, row: Rec, stored: Data) -> Tree:
         if not is_many:
             tree[name] = expected_tree(sub, related[0], stored) if related else None
             continue
-        related = ordered(related, sub.order)[: sub.limit]
+        related = ordered(related, sub.order)[sub.offset :][: sub.limit]
         children = [expected_tree(sub, r, stored) for r in related]
         tree[name] = children if sub.order else unordered(children)
     return tree
@@ -890,25 +906,16 @@ def got_tree(load: Load, obj: Table) -> Tree:
 
 
 @st.composite
-def roots(draw: st.DrawFn) -> tuple[Load, int | None]:
-    plan = draw(loads(draw(st.sampled_from(["p", "c", "t"])), draw(st.integers(1, 3))))
-    offset = draw(st.none() | st.integers(0, 3))
-    if offset is not None and plan.order is None:
-        plan = Load(
-            plan.alias, plan.where, ("id", False, None), plan.limit, plan.columns, plan.with_
-        )
-    return plan, offset
+def roots(draw: st.DrawFn) -> Load:
+    return draw(loads(draw(st.sampled_from(["p", "c", "t"])), draw(st.integers(1, 3))))
 
 
 @SETTINGS
-@given(data=data_strategy, root=roots(), aliased=st.booleans())
-def test_relational(
-    runner: Harness, data: Data, root: tuple[Load, int | None], aliased: bool
-) -> None:
+@given(data=data_strategy, plan=roots(), aliased=st.booleans())
+def test_relational(runner: Harness, data: Data, plan: Load, aliased: bool) -> None:
     """``aliased``: the root table through ``alias()``; conditions on the real table's
     columns still mean the root row, and rows decode into the real class."""
     loop, db, _ = runner
-    plan, offset = root
     real = {"p": Parent, "c": Child, "t": Toy}[plan.alias]
     table = renamed(real, "root") if aliased else real
     options = with_options(plan)
@@ -917,7 +924,7 @@ def test_relational(
         stored = await load(db, data)
         rows = [r for r in stored[plan.alias] if holds(plan.where, {plan.alias: r})]
         rows = ordered(rows, plan.order)
-        start = offset or 0
+        start = plan.offset or 0
         window = rows[start : None if plan.limit is None else start + plan.limit]
         want = [expected_tree(plan, r, stored) for r in window]
 
@@ -927,7 +934,7 @@ def test_relational(
             with_=options.get("with_"),
             order_by=options.get("order_by"),
             limit=plan.limit,
-            offset=offset,
+            offset=plan.offset,
         )
         assert all(type(obj) is real for obj in found)
         got = [got_tree(plan, obj) for obj in found]

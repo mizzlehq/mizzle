@@ -1533,7 +1533,9 @@ async def ddl_preview(studio: Studio, request: Request) -> Response:
     data.setdefault("schema", studio.dialect.default_schema)
     _configured_schema(studio, data)
     current = await _current_table(studio, data)
-    steps = build_steps(studio.dialect, data, current, _enum_names(studio))
+    steps = build_steps(
+        studio.dialect, data, current, _enum_names(studio), tables=(studio.tables or {}).values()
+    )
     return JSONResponse({"statements": statement_rows(studio.dialect, steps)})
 
 
@@ -1543,7 +1545,9 @@ async def ddl_apply(studio: Studio, request: Request) -> Response:
     data.setdefault("schema", studio.dialect.default_schema)
     _configured_schema(studio, data)
     current = await _current_table(studio, data)
-    steps = build_steps(studio.dialect, data, current, _enum_names(studio))
+    steps = build_steps(
+        studio.dialect, data, current, _enum_names(studio), tables=(studio.tables or {}).values()
+    )
     # S8-2: tables are named with their schema ("public"."t", never a "$user" schema's t),
     # and everything else in the DDL (a default's uuid_generate_v4(), a type) resolves
     # through the role's own path, as psql would. Only pg_temp is moved, to the end:

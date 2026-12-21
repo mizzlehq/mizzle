@@ -9,6 +9,7 @@ from __future__ import annotations
 import functools
 import json
 import re
+import sys
 from collections.abc import Callable, Iterable
 from importlib.metadata import version
 from pathlib import PurePosixPath
@@ -38,7 +39,7 @@ def serve(inp: BinaryIO, out: BinaryIO) -> int:
     while (body := _read(inp)) is not None:
         try:  # one bad frame is answered, not the end of the server (H24)
             message = cast(object, json.loads(body))
-        except ValueError as exc:  # not JSON, or not UTF-8
+        except (ValueError, RecursionError) as exc:  # invalid or excessively nested JSON
             send({"id": None, "error": {"code": -32700, "message": f"parse error: {exc}"}})
             continue
         if not isinstance(message, dict):
@@ -118,7 +119,13 @@ def _read(inp: BinaryIO) -> bytes | None:
             break
         name, _, value = line.decode("ascii", "replace").partition(":")
         if name.strip().lower() == "content-length":
-            length = int(value) if value.strip().isdigit() else 0
+            digits = value.strip().lstrip("0")
+            if not digits.isdigit() or len(digits) > len(str(sys.maxsize)):
+                length = 0
+            else:
+                length = int(digits)
+                if length > sys.maxsize:
+                    length = 0
     return inp.read(length)
 
 
@@ -136,9 +143,15 @@ def _dialect() -> str:
         return "postgresql"
 
 
+def _normalize_lines(text: str) -> str:
+    # Editors send their original line endings. Positions exclude both CR and LF.
+    return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
 def _diagnostics(uri: str, text: str) -> Json:
     from mizzle.kit.dsl import to_python
 
+    text = _normalize_lines(text)
     try:
         to_python(text, _name(uri), dialect=_dialect())
     except MizzleError as exc:
@@ -167,12 +180,12 @@ def _format(uri: str, text: str | None) -> list[Json] | None:
     if text is None:
         return None
     try:
-        formatted = format_mizzle(text, _name(uri), dialect=_dialect())
+        formatted = format_mizzle(_normalize_lines(text), _name(uri), dialect=_dialect())
     except MizzleError:
         return None  # the error is already shown; leave the file as it is
     if formatted == text:
         return []
-    lines = re.split(r"\r\n|\r|\n", text)  # as the editor counts lines (H29)
+    lines = _normalize_lines(text).split("\n")
     end = {"line": len(lines) - 1, "character": _utf16(lines[-1])}
     return [{"range": {"start": {"line": 0, "character": 0}, "end": end}, "newText": formatted}]
 
@@ -206,11 +219,6 @@ def _word(tok: _Tok) -> str:
 type _Key = tuple[str, ...]
 
 
-def _key(parts: list[str]) -> _Key:
-    """A table or enum name as one key; public is the default schema."""
-    return tuple(parts[1:] if len(parts) == 2 and parts[0] == "public" else parts)
-
-
 def _chain(toks: list[_Tok], i: int) -> tuple[int, int]:
     """The first and last token of the dotted name (a.b.c) around token i."""
     first = last = i
@@ -226,6 +234,7 @@ def _chain(toks: list[_Tok], i: int) -> tuple[int, int]:
 
 
 class _Outline(NamedTuple):
+    dialect: str
     names: dict[_Key, _Span]  # table, view, enum and role names: where they are defined
     kinds: dict[_Key, str]  # name: "table", "view", "enum" or "role"
     columns: dict[tuple[_Key, str], _Span]  # (table, column): where the column is
@@ -233,11 +242,18 @@ class _Outline(NamedTuple):
     depth: list[int]  # per line: how many { } it starts inside
     statement: list[str]  # per line: the keyword of the definition it belongs to
 
+    @property
+    def default_schema(self) -> str:
+        return "main" if self.dialect == "sqlite" else "public"
+
+    def key(self, parts: list[str]) -> _Key:
+        return tuple(parts[1:] if len(parts) == 2 and parts[0] == self.default_schema else parts)
+
 
 def _outline(lines: list[str]) -> _Outline:
     from mizzle.kit.dsl import _carried  # pyright: ignore[reportPrivateUsage]
 
-    found = _Outline({}, {}, {}, [], [], [])
+    found = _Outline(_dialect(), {}, {}, {}, [], [], [])
     braces = parens = 0
     table: _Key = ()
     statement = ""
@@ -250,7 +266,7 @@ def _outline(lines: list[str]) -> _Outline:
             table = ()
             if len(toks) > 1 and toks[1][0] in ("name", "quoted"):
                 first, last = _chain(toks, 1)
-                key = _key([_word(t) for t in toks[first : last + 1 : 2]])
+                key = found.key([_word(t) for t in toks[first : last + 1 : 2]])
                 found.names[key] = (n, toks[first][2], toks[last][3])
                 found.kinds[key] = statement
                 table = key if statement in ("table", "view") else ()
@@ -281,7 +297,7 @@ def _outline(lines: list[str]) -> _Outline:
 
 
 def _definition(text: str, line: int, character: int) -> Json | None:
-    lines = text.split("\n")
+    lines = _normalize_lines(text).split("\n")
     if not 0 <= line < len(lines):
         return None
     src = lines[line]
@@ -302,11 +318,11 @@ def _definition(text: str, line: int, character: int) -> Json | None:
     if first > 0 and toks[first - 1][1] == "->":  # -> users.id, -> users(id)
         calls = last + 1 < len(toks) and toks[last + 1][1] == "("
         if calls or len(parts) == 1:
-            found = names.get(_key(parts))
+            found = names.get(outline.key(parts))
         elif at == last:
-            found = columns.get((_key(parts[:-1]), word))
+            found = columns.get((outline.key(parts[:-1]), word))
         else:
-            found = names.get(_key(parts[:-1]))
+            found = names.get(outline.key(parts[:-1]))
     else:
         depth, opened = 0, None  # the ( the cursor is inside, on this line
         for i in range(at - 1, -1, -1):
@@ -318,12 +334,12 @@ def _definition(text: str, line: int, character: int) -> Json | None:
             ref_first, ref_last = _chain(toks, opened - 1)
             if ref_first > 0 and toks[ref_first - 1][1] == "->":  # -> users(id, ...)
                 ref = [_word(t) for t in toks[ref_first : ref_last + 1 : 2]]
-                table = _key(ref)
+                table = outline.key(ref)
         in_type = opened is None and at > 0  # a column's type: an enum (or a table)
         if in_type:
-            found = names.get(_key(parts)) or columns.get((table, word))
+            found = names.get(outline.key(parts)) or columns.get((table, word))
         else:  # in ( ), or a column's own name
-            found = columns.get((table, word)) or names.get(_key(parts))
+            found = columns.get((table, word)) or names.get(outline.key(parts))
     if found is None:
         return None
     n, start, end = found
@@ -399,7 +415,7 @@ def _items(labels: Iterable[str], kind: int) -> list[Json]:
 def _completion(text: str, line: int, character: int) -> list[Json]:
     from mizzle.kit import dsl
 
-    lines = text.split("\n")
+    lines = _normalize_lines(text).split("\n")
     if not 0 <= line < len(lines):
         return []
     src = lines[line]
@@ -417,7 +433,7 @@ def _completion(text: str, line: int, character: int) -> list[Json]:
     def chain_before(i: int) -> tuple[_Key, bool]:
         """The dotted name ending at token i, and whether -> comes before it."""
         first, _ = _chain(toks, i)
-        name = _key([_word(t) for t in toks[first : i + 1 : 2]])
+        name = outline.key([_word(t) for t in toks[first : i + 1 : 2]])
         return name, first > 0 and toks[first - 1][1] == "->"
 
     depth_in, opened = 0, None  # the ( the cursor is inside, on this line
@@ -453,7 +469,13 @@ def _completion(text: str, line: int, character: int) -> list[Json]:
         name, referenced = chain_before(len(toks) - 2)
         if not referenced:
             return []
-        schema_tables = (k[-1] for k in outline.kinds if k[:-1] == name)
+        # Default-schema tables are indexed by their unqualified name.
+        schema = () if name == (outline.default_schema,) else name
+        schema_tables = (
+            k[-1]
+            for k, kind in outline.kinds.items()
+            if kind in ("table", "view") and k[:-1] == schema
+        )
         return columns_of(name) + _items(schema_tables, _CLASS)
     if last == "@@" and statement in ("table", "view") and depth == 1:
         rules = dsl._DIRECTIVES if statement == "table" else dsl._VIEW_DIRECTIVES  # pyright: ignore[reportPrivateUsage]
@@ -482,5 +504,5 @@ def _completion(text: str, line: int, character: int) -> list[Json]:
         and before.endswith((" ", "\t"))
     ):  # a column's type
         enums = (k for k, v in outline.kinds.items() if v == "enum")
-        return _items(_types(_dialect()), _TYPE) + _names(enums, _ENUM)
+        return _items(_types(outline.dialect), _TYPE) + _names(enums, _ENUM)
     return []

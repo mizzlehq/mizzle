@@ -352,3 +352,29 @@ def test_a_nul_in_raw_sql_or_a_collation_is_a_query_error(qb: QueryBuilder) -> N
     ):
         with pytest.raises(QueryError, match="NUL"):
             query.to_sql()
+
+
+@pytest.mark.parametrize("bad", [1.5, "2", True, -1])
+def test_relational_pagination_rejects_invalid_counts(qb: QueryBuilder, bad: Any) -> None:
+    with pytest.raises(QueryError, match="limit"):
+        qb.query(Users).find_many(limit=bad)
+    with pytest.raises(QueryError, match="offset"):
+        qb.query(Users).find_many(offset=bad)
+    with pytest.raises(QueryError, match="limit"):
+        qb.query(Users).find_many(with_={"posts": {"limit": bad}})
+    with pytest.raises(QueryError, match="offset"):
+        qb.query(Users).find_many(with_={"posts": {"offset": bad}})
+
+
+@pytest.mark.parametrize("options", [{"limt": 2}, {"wher": False}, None, 0, "all"])
+def test_bad_relation_options_do_not_load_every_row(qb: QueryBuilder, options: Any) -> None:
+    with pytest.raises(QueryError, match="posts"):
+        qb.query(Users).find_many(with_={"posts": options})
+
+
+@pytest.mark.parametrize("invalid", ["posts", [], True, 0])
+def test_bad_relation_mapping_raises_query_error(qb: QueryBuilder, invalid: Any) -> None:
+    with pytest.raises(QueryError, match="with_"):
+        qb.query(Users).find_many(with_=invalid)
+    with pytest.raises(QueryError, match="with_"):
+        qb.query(Users).find_many(with_={"posts": {"with_": invalid}})

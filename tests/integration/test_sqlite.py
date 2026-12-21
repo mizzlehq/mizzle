@@ -814,3 +814,48 @@ async def test_sqlite_json_nul_keys_cannot_alias_other_fields(lite: Database) ->
     with pytest.raises(QueryError, match="NUL"):
         await lite.insert(Posts).values(authorId=1, title="t", data=[{"a\0b": 1, "a": 2}])
     assert await lite.select(get_field(Posts.data, "text")).from_(Posts) == [("x\0y",)]
+
+
+@pytest.mark.parametrize(
+    "value", [b"\x00\xff", b"", 1.2345678901234567, -0.0, 0.0, "00FF", 2**62 + 1, None]
+)
+async def test_sqlite_custom_relation_matches_direct_read(value: object) -> None:
+    from mizzle.sqlite import custom
+
+    class Owners(Table, name="owners"):
+        id = integer().primary_key()
+        entries = many(lambda: Entries)
+
+    class Entries(Table, name="entries", storage={"strict": True}):
+        id = integer().primary_key()
+        owner_id = integer().references(lambda: Owners.id)
+        payload = custom("ANY")
+        owner = one(
+            lambda: Owners, fields=lambda: [Entries.owner_id], references=lambda: [Owners.id]
+        )
+
+    async with await Database.connect("sqlite:///:memory:", schema=[Owners, Entries]) as db:
+        await create_all(db)
+        await db.insert(Owners).values(id=1)
+        await db.insert(Entries).values(id=2, owner_id=1, payload=value)
+        [direct] = await db.select().from_(Entries)
+        [parent] = await db.query(Owners).find_many(with_={"entries": True})
+        [nested] = parent.entries
+        assert nested.payload == direct.payload == value
+        assert type(nested.payload) is type(direct.payload)
+        if isinstance(nested.payload, float) and isinstance(direct.payload, float):
+            assert nested.payload.hex() == direct.payload.hex()
+
+
+async def test_sqlite_child_offset_without_limit(lite: Database) -> None:
+    await lite.insert_many(Authors, [{"name": "A"}, {"name": "B"}])
+    await lite.insert_many(
+        Posts,
+        [{"authorId": 1, "title": title} for title in ("a", "b", "c")]
+        + [{"authorId": 2, "title": "d"}],
+    )
+    a, b = await lite.query(Authors).find_many(
+        order_by=Authors.id, with_={"posts": {"order_by": Posts.title, "offset": 1}}
+    )
+    assert [p.title for p in a.posts] == ["b", "c"]
+    assert b.posts == []

@@ -570,6 +570,7 @@ class _Builder:
         if dialect not in ("postgresql", "sqlite"):
             raise SchemaError(f"unsupported schema dialect {dialect!r}")
         self.sqlite: bool = dialect == "sqlite"
+        self.default_schema: str = "main" if self.sqlite else "public"
         self.path: str = path
         self.parsed: _Parsed = parsed
         self.building: str = ""  # the table whose config() ran last
@@ -595,7 +596,7 @@ class _Builder:
             )
         self.specs: dict[str, _Table] = {}
         for t in parsed.tables:
-            key = _key_text(t.schema, t.name)
+            key = _key_text(t.schema, t.name, self.default_schema)
             if key in self.specs:
                 raise self.error(t.line, f"{t.kind} {key!r} is defined twice")
             self.specs[key] = t
@@ -808,7 +809,7 @@ class _Builder:
             if d.target is None:
                 raise self.error(d.line, "@@foreign_key needs a target: -> table(column, ...)")
             schema, table, columns = d.target
-            target = _key_text(schema, table)
+            target = _key_text(schema, table, self.default_schema)
             if target not in self.specs or self.specs[target].kind != "table":
                 raise self.error(d.line, f"@@foreign_key: no table {target!r}")
             if missing := [c for c in columns if c not in self.attr_of[target]]:
@@ -999,7 +1000,7 @@ class _Builder:
 
     def target(self, c: _Column) -> Callable[[], ColumnBase]:
         schema, table, column = cast(tuple[str | None, str, str], c.ref)
-        key = _key_text(schema, table)
+        key = _key_text(schema, table, self.default_schema)
         spec = self.specs.get(key)
         if spec is None or spec.kind != "table":
             raise self.error(c.line, f"-> {key}.{column}: no table {key!r}")
@@ -1539,9 +1540,9 @@ class _Writer:
         self.out += [*lines, "} as (", f"  {query}", ")", ""]
 
 
-def _key_text(schema: str | None, name: str) -> str:
+def _key_text(schema: str | None, name: str, default_schema: str = "public") -> str:
     """Quote each part so a literal dot never turns into a schema separator (S43)."""
-    return _name(name) if schema in (None, "public") else f"{_name(schema)}.{_name(name)}"
+    return _name(name) if schema in (None, default_schema) else f"{_name(schema)}.{_name(name)}"
 
 
 def _names(names: Sequence[str]) -> str:

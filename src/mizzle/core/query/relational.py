@@ -40,6 +40,7 @@ class WithOptions(TypedDict, total=False):
     where: Condition
     order_by: OrderItem | Sequence[OrderItem]
     limit: int
+    offset: int
     with_: Mapping[str, bool | WithOptions]
 
 
@@ -67,10 +68,32 @@ def _order(arg: OrderArg) -> tuple[OrderItem, ...]:
     return tuple(arg)
 
 
-def _count(name: str, value: int | None) -> int | None:
-    if value is not None and (isinstance(value, bool) or value < 0):
+def _count(name: str, value: object) -> int | None:
+    if value is None:
+        return None
+    if not isinstance(value, int) or isinstance(value, bool) or value < 0:
         raise QueryError(f"{name} must be a non-negative int; got {value!r}")
     return value
+
+
+def _with_map(value: object) -> With:
+    if value is None:
+        return {}
+    if not isinstance(value, Mapping):
+        raise QueryError("with_ must map relation names to booleans or relation options")
+    return cast(With, value)
+
+
+def _options(relation: str, value: object) -> WithOptions:
+    if value is True:
+        return {}
+    if not isinstance(value, Mapping):
+        raise QueryError(f"{relation} needs a boolean or a mapping of relation options")
+    # Ignoring a misspelled filter or limit would return the entire relation.
+    for key in cast(Mapping[object, object], value):
+        if key not in WithOptions.__annotations__:
+            raise QueryError(f"{relation} has no option {key!r}")
+    return cast(WithOptions, value)
 
 
 def _columns(
@@ -101,14 +124,16 @@ def build_plan(
 ) -> LoadPlan:
     children: list[tuple[str, Link, LoadPlan]] = []
     relations = real_table(table).__table__.relations
-    for name, options in (with_ or {}).items():
+    for name, options in _with_map(with_).items():
         if name not in relations:
             available = ", ".join(relations) or "none"
             raise QueryError(f"{table.__name__} has no relation {name!r} (available: {available})")
         if options is False:
             continue
         link = relations[name].link()
-        opts: WithOptions = {} if options is True else options
+        opts = _options(f"{table.__name__}.{name}", options)
+        if not link.many and "offset" in opts:
+            raise QueryError(f"{table.__name__}.{name} is a one() relation; offset needs many()")
         if not link.many and ("limit" in opts or "order_by" in opts):
             raise QueryError(
                 f"{table.__name__}.{name} is a one() relation; limit/order_by need many()"
@@ -119,6 +144,7 @@ def build_plan(
             where=opts.get("where"),
             order_by=opts.get("order_by"),
             limit=opts.get("limit"),
+            offset=opts.get("offset"),
             with_=opts.get("with_"),
         )
         children.append((name, link, child))

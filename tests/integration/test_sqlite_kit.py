@@ -1,6 +1,7 @@
 """SQLite migration and schema round trips against real local databases."""
 
 import asyncio
+import json
 import os
 import sqlite3
 import subprocess
@@ -640,3 +641,96 @@ async def test_sqlite_extrema_in_generated_columns() -> None:
             assert await db.insert(Scores).values(a=a, b=b, c=c).returning(
                 Scores.high, Scores.low
             ) == [expected]
+
+
+def test_squash_destination_conflict_keeps_original_history(tmp_path: Path) -> None:
+    cli(tmp_path, "init", "--dialect", "sqlite")
+    cli(tmp_path, "generate")
+    root = tmp_path / "migrations"
+    conflict = root / "0001_squash"
+    conflict.write_text("unrelated file")
+    before = {p: p.read_bytes() for p in root.rglob("*") if p.is_file()}
+    cli(tmp_path, "squash", fails=True)
+    assert {p: p.read_bytes() for p in root.rglob("*") if p.is_file()} == before
+    cli(tmp_path, "migrate")
+    cli(tmp_path, "doctor")
+
+
+def test_check_rejects_duplicate_snapshot_ids(tmp_path: Path) -> None:
+    cli(tmp_path, "init", "--dialect", "sqlite")
+    cli(tmp_path, "generate")
+    cli(tmp_path, "generate", "--custom")
+    first, second = sorted((tmp_path / "migrations").glob("*/snapshot.json"))
+    second.write_bytes(first.read_bytes())
+    assert "duplicate" in cli(tmp_path, "check", "--fix", fails=True)
+    assert second.read_bytes() == first.read_bytes()
+    data = json.loads(second.read_text())
+    data["prev_id"] = data["id"]
+    second.write_text(json.dumps(data))
+    assert "duplicate" in cli(tmp_path, "check", fails=True)
+
+
+@pytest.mark.parametrize("invalid", [{}, [], {"tables": None}, {"dialect": "postgresql"}])
+def test_check_rejects_invalid_snapshot(tmp_path: Path, invalid: object) -> None:
+    cli(tmp_path, "init", "--dialect", "sqlite")
+    cli(tmp_path, "generate")
+    path = next((tmp_path / "migrations").glob("*/snapshot.json"))
+    if invalid:
+        invalid = json.loads(path.read_text()) | invalid
+    path.write_text(json.dumps(invalid))
+    for args in [("check",), ("check", "--fix"), ("generate",)]:
+        assert "snapshot.json" in cli(tmp_path, *args, fails=True)
+    assert path.read_text() == json.dumps(invalid)
+
+
+@pytest.mark.parametrize("template", [True, False])
+def test_repair_preserves_custom_record_schema(tmp_path: Path, template: bool) -> None:
+    cli(tmp_path, "init", "--dialect", "sqlite")
+    cli(tmp_path, "generate")
+    schema = tmp_path / "db/schema.py"
+    schema.write_text(
+        schema.read_text().replace("name = text()", "name = text()\n    age = integer()")
+    )
+    sql_text = "ALTER TABLE users ADD COLUMN age INTEGER;\nUPDATE users SET age=5;\n"
+    (tmp_path / "seed.sql").write_text(sql_text)
+    args = ["--template", "seed.sql"] if template else []
+    cli(tmp_path, "generate", "--custom", "--record-schema", "--name", "backfill", *args)
+    folder = tmp_path / "migrations"
+    script = folder / "0002_backfill/migration.sql"
+    if not template:
+        script.write_text(script.read_text() + sql_text)
+    (folder / "meta/journal.json").unlink()
+    cli(tmp_path, "check", "--fix")
+    assert "hand-written SQL" in cli(tmp_path, "squash", fails=True)
+    assert sql_text in script.read_text()
+
+
+@pytest.mark.parametrize("rename", [False, True])
+def test_sqlite_migration_avoids_occupied_names(tmp_path: Path, rename: bool) -> None:
+    cli(tmp_path, "init", "--dialect", "sqlite")
+    path = tmp_path / "db/schema.py"
+    prefix = "__mizzle_rename" if rename else "__mizzle_new"
+    path.write_text(
+        path.read_text()
+        + f'''
+
+class Other(Table, name="{prefix}_USERS"):
+    id = integer().primary_key()
+'''
+    )
+    cli(tmp_path, "generate")
+    cli(tmp_path, "migrate")
+    with sqlite3.connect(tmp_path / "data.db") as db:
+        db.execute("INSERT INTO users(email) VALUES ('ada')")
+        db.execute(f"INSERT INTO {prefix}_users VALUES (5)")
+    if rename:
+        path.write_text(path.read_text().replace('name="users"', 'name="Users"'))
+        cli(tmp_path, "generate", "--rename", "users=Users")
+    else:
+        path.write_text(path.read_text().replace("name = text()", "name = text().unique()"))
+        cli(tmp_path, "generate")
+    cli(tmp_path, "migrate")
+    cli(tmp_path, "doctor")
+    with sqlite3.connect(tmp_path / "data.db") as db:
+        assert db.execute("SELECT email FROM users").fetchall() == [("ada",)]
+        assert db.execute(f"SELECT id FROM {prefix}_users").fetchall() == [(5,)]

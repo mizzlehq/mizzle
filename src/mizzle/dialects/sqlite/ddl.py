@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import re
+
 from mizzle.core.errors import SchemaError
 from mizzle.core.snapshot import ColumnSnap, IndexSnap, Snapshot, TableSnap
 from mizzle.dialects.sqlite.compiler import SQLiteCompiler
@@ -27,8 +29,17 @@ def column_sql(c: ColumnSnap, primary: str | None = None) -> str:
         text = f"{quote(c['name'])} INTEGER CONSTRAINT {quote(primary)} PRIMARY KEY AUTOINCREMENT"
     if c["not_null"]:
         text += " NOT NULL"
-    if c["default"] is not None:
-        text += f" DEFAULT ({c['default']})"
+    if (default := c["default"]) is not None:
+        # Defaults can also come from raw .mizzle and Studio expressions. SQLite
+        # silently stores out-of-range decimal integers as approximate REALs.
+        if declared in ("INTEGER", "INTEGER AUTOINCREMENT") and re.fullmatch(
+            r"[+-]?[0-9]+", default.strip()
+        ):
+            digits = default.strip().lstrip("+-0") or "0"
+            limit = 2**63 if default.strip().startswith("-") else 2**63 - 1
+            if len(digits) > 19 or int(digits) > limit:
+                raise SchemaError(f"{c['name']}: SQLite integer default must fit in signed 64 bits")
+        text += f" DEFAULT ({default})"
     if collation := c.get("collation"):
         text += f" COLLATE {quote(collation)}"
     if generated := c.get("generated"):

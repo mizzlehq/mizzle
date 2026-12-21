@@ -3,6 +3,10 @@
 Use SQLite for a local application, a test database or a small script. The driver uses
 Python's built-in `sqlite3`. The example uses `RETURNING` (SQLite 3.35 or later).
 Nested relationships and prepared lists need the SQLite JSON functions.
+For nested reads of `custom()` columns, Mizzle registers `__mizzle_real_text` on each
+connection to preserve floating-point precision and signed zero. To run that generated
+SQL directly on a separate Python connection, register the same function with
+`conn.create_function("__mizzle_real_text", 1, repr, deterministic=True)`.
 
 ## First query
 

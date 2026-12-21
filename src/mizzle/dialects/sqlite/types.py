@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+from typing import cast
+
 from mizzle.core.errors import SchemaError
 from mizzle.core.schema.column import Column
 from mizzle.core.snapshot import TableSnap
@@ -64,6 +67,17 @@ class custom(Column[object]):
         if not declaration.strip() or "\x00" in declaration:
             raise SchemaError("invalid SQLite type name")
         super().__init__(declaration.upper(), None, name)
+        self.json_decoder: Callable[[object], object] | None = _custom_value
+
+
+def _custom_value(raw: object) -> object:
+    """Unpack the storage class and value sent by SQLiteCompiler for nested rows."""
+    kind, value = cast(list[object], raw)
+    if kind == "blob":
+        return bytes.fromhex(str(value))
+    if kind == "real":
+        return float(str(value))
+    return value
 
 
 def builder_name(declared: str) -> str | None:

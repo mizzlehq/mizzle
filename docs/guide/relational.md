@@ -89,9 +89,9 @@ top = await db.query(Users).find_many(
 
 ## Loading relations with with_
 
-Each key of `with_` is a relation name. `True` loads it with all columns. A dict loads it
-with options: `columns`, `where`, `order_by`, `limit`, and its own `with_` for the next
-level.
+Each key of `with_` is a relation name. `True` loads it with all columns. A dict can
+specify `columns`, `where`, `order_by`, `limit`, `offset`, and its own `with_` for the
+next level. Unknown options raise `QueryError`.
 
 ```python
 feed = await db.query(Users).find_many(
@@ -119,8 +119,10 @@ print(first.title, [(c.body, c.author.name if c.author else None) for c in first
 
 - A `many()` relation comes back as a list, empty when there are no related rows.
 - A `one()` relation comes back as the row or `None`.
-- `limit` and `order_by` apply per parent row: "the 5 most viewed posts of each user".
-- `limit` and `order_by` need a `many()` relation. On a `one()` they raise `QueryError`:
+- `order_by`, `limit`, and `offset` apply per parent row. With the ordering above, adding
+  `"offset": 5` skips each user's five most viewed posts and loads the next five.
+  For stable pages, include a unique column in the ordering to break ties.
+- These options require a `many()` relation. On a `one()` they raise `QueryError`.
 
 ```python
 try:

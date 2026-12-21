@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 import sqlite3
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, override
 
@@ -43,6 +43,7 @@ class Rebuild(Step):
     before: TableSnap
     after: TableSnap
     renames: dict[str, str]
+    temporary: str
 
     @property
     @override
@@ -78,11 +79,26 @@ def can_append(column: ColumnSnap) -> bool:
     )
 
 
+def occupied_names(tables: Iterable[TableSnap]) -> set[str]:
+    # Tables and indexes share one case-insensitive namespace in SQLite.
+    return {identifier_key(n) for t in tables for n in (t["name"], *t["indexes"])}
+
+
+def temporary_name(base: str, occupied: set[str]) -> str:
+    candidate = base
+    n = 1
+    while identifier_key(candidate) in occupied:
+        n += 1
+        candidate = f"{base}_{n}"
+    return candidate
+
+
 def plan(old: Snapshot, new: Snapshot, resolve: RenameResolver) -> list[Step]:
     # Validate even when the only change would be an unsupported table option.
     create_statements(new)
     before = {t["name"]: t for t in old["tables"].values()}
     after = {t["name"]: t for t in new["tables"].values()}
+    occupied = occupied_names(before.values()) | occupied_names(after.values())
     moves = resolve(
         "table", "main", sorted(before.keys() - after.keys()), sorted(after.keys() - before.keys())
     )
@@ -98,7 +114,7 @@ def plan(old: Snapshot, new: Snapshot, resolve: RenameResolver) -> list[Step]:
         if name != target:
             if identifier_key(name) == identifier_key(target):
                 # SQLite rejects a direct rename to a name differing only in case.
-                temporary = f"__mizzle_rename_{name}"
+                temporary = temporary_name(f"__mizzle_rename_{name}", occupied)
                 steps.append(RenameTable("main", name, temporary))
                 steps.append(RenameTable("main", temporary, target))
             else:
@@ -121,7 +137,8 @@ def plan(old: Snapshot, new: Snapshot, resolve: RenameResolver) -> list[Step]:
             and all(can_append(col) for col in appended)
         )
         if not simple:
-            steps.append(Rebuild(table, desired, renames))
+            temporary = temporary_name(f"__mizzle_new_{target}", occupied)
+            steps.append(Rebuild(table, desired, renames, temporary))
             indexes.extend(CreateIndex("main", target, i) for i in desired["indexes"].values())
             continue
         steps.extend(AddColumn("main", target, col) for col in appended)
@@ -150,7 +167,7 @@ def _rebuild(step: Rebuild) -> list[str]:
     require_reproducible(step.before)
     table = step.after
     name = table["name"]
-    temporary = f"__mizzle_new_{name}"
+    temporary = step.temporary
     old = step.before["columns"]
     inverse = {v: k for k, v in step.renames.items()}
     pairs = [
