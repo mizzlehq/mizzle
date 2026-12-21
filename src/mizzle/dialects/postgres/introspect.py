@@ -143,6 +143,7 @@ SELECT con.conrelid AS table_oid, con.conname AS name, con.contype::pg_catalog.t
              JOIN pg_catalog.pg_attribute a ON a.attrelid {EQ} con.confrelid AND a.attnum {EQ} k.n
              ORDER BY k.ord) AS ref_columns,
        con.confdeltype::pg_catalog.text AS on_delete,
+       con.confdelsetcols IS NOT NULL AS delete_set_columns,
        con.confupdtype::pg_catalog.text AS on_update,
        pg_catalog.pg_get_constraintdef(con.oid) AS definition,
        con.condeferrable AS deferrable, con.condeferred AS initially_deferred,
@@ -497,13 +498,15 @@ async def _server_version_num(conn: Connection) -> int:
 
 # pg_index.indnullsnotdistinct exists from PostgreSQL 15; on 14 every index reads as
 # distinct, so the column is replaced with a literal false. pg_constraint.conenforced
-# exists from 18; before it every constraint is enforced.
+# exists from 18; before it every constraint is enforced. pg_constraint.confdelsetcols
+# (ON DELETE SET NULL (col, ...)) exists from 15.
 def _constraints_query(version: int) -> str:
     query = _CONSTRAINTS
     if version < 180000:
         query = query.replace("con.conenforced AS enforced", "true AS enforced")
     if version < 150000:
         query = query.replace("AND i.indnullsnotdistinct", "AND false")
+        query = query.replace("con.confdelsetcols IS NOT NULL", "false")
     return query
 
 
@@ -647,6 +650,9 @@ async def _introspect(
                     fk["not_valid"] = True
                 if " MATCH FULL" in str(row["definition"]):
                     _not_modelled(f"foreign key {name}", "MATCH FULL")
+                if row["delete_set_columns"]:  # it would set every FK column (M1)
+                    action = "SET NULL" if row["on_delete"] == "n" else "SET DEFAULT"
+                    _not_modelled(f"foreign key {name}", f"ON DELETE {action} (columns)")
                 table["foreign_keys"][name] = fk
             case _:
                 pass

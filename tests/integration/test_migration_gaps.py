@@ -773,6 +773,26 @@ async def test_pull_writes_valid_code_for_awkward_objects(
     assert any("MATCH FULL" in m for m in messages)
 
 
+async def test_pull_warns_on_set_null_column_list(
+    driver: PostgresDriver, caplog: pytest.LogCaptureFixture
+) -> None:
+    # M1: ON DELETE SET NULL (col) was pulled as a plain SET NULL, which nulls every FK
+    # column, without a warning.
+    if await server_version(driver) < 150000:
+        pytest.skip("ON DELETE SET NULL (columns) is PostgreSQL 15+")
+    async with driver.acquire() as conn:
+        await conn.execute(
+            "CREATE SCHEMA mg; CREATE TABLE mg.p (a int, b int, PRIMARY KEY (a, b)); "
+            "CREATE TABLE mg.c (pa int, pb int, CONSTRAINT c_fk FOREIGN KEY (pa, pb) "
+            "REFERENCES mg.p ON DELETE SET NULL (pa))",
+            [],
+        )
+    with caplog.at_level("WARNING", logger="mizzle"):
+        await live(driver)
+    messages = [r.getMessage() for r in caplog.records]
+    assert any("c_fk" in m and "ON DELETE SET NULL (columns)" in m for m in messages), messages
+
+
 async def test_pull_keeps_index_order_and_collation_and_key_columns(
     driver: PostgresDriver, tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:

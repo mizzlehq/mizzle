@@ -144,9 +144,10 @@ class StrictRenames:
             return result | self.ask(kind, scope, left_removed, left_added)
         if left_removed and left_added:
             # The key _lookup takes: schema-qualified unless in the default schema (H11-2);
-            # a move ("*") names "schema.table" already.
-            key = left_removed[0] if scope == "*" else f"{scope}.{left_removed[0]}"
-            key = key.removeprefix(f"{self.default_schema}.")
+            # a move ("*") names "schema.table" already, and _lookup needs it whole (M2).
+            key = left_removed[0]
+            if scope != "*":
+                key = f"{scope}.{key}".removeprefix(f"{self.default_schema}.")
             raise MigrationError(
                 f"{kind}s {left_removed} were removed and {left_added} added in {scope}: "
                 f"pass --rename {key}={left_added[0]} if it is a rename, or --no-renames"

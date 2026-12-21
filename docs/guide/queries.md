@@ -461,6 +461,11 @@ Rows of an alias decode into the table's own class. Comparisons accept a nullabl
 on one side and a non-null one on the other (`manager_id` is `int | None`, `manager.id` is
 `int`).
 
+Two tables with the same name in different schemas (`auth.users` and `public.users`) need
+an alias when one is used inside a subquery over the other: PostgreSQL would read the
+outer `"users"."id"` as the inner table's column. mizzle refuses such a query with a
+`QueryError` instead of returning the wrong rows.
+
 ## Insert
 
 ```python
