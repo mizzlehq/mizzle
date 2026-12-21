@@ -162,7 +162,8 @@ files = ["src", "tests/typing"]
 # (.github/workflows/mutation.yml) reports the score and fails below a threshold.
 source_paths = ["src/mizzle"]
 pytest_add_cli_args_test_selection = ["tests/unit"]
-also_copy = ["pyproject.toml"]
+# Unit tests read the example schemas and the docs (test_dsl, test_lexer).
+also_copy = ["pyproject.toml", "examples", "docs"]
 # -1 disables mutmut's stack-depth walk. With a positive depth it calls
 # `Path(frame_filename).resolve(strict=True)` on every frame, which raises
 # FileNotFoundError for `<frozen importlib._bootstrap>` when a class is defined
