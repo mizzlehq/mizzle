@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json as _json
 import math
+import re
 from collections.abc import Callable
 from datetime import UTC, datetime
 from datetime import date as _date
@@ -18,6 +19,7 @@ from mizzle.db import Database
 from mizzle.dialects.sqlite import SQLiteDialect
 from mizzle.dialects.sqlite.compiler import encode_json
 from mizzle.dialects.sqlite.ddl import create_statements
+from mizzle.dialects.sqlite.functions import stored_moment
 from mizzle.dialects.sqlite.types import custom
 from mizzle.kit.snapshot import build_snapshot
 
@@ -121,12 +123,17 @@ def date(name: str | None = None) -> Column[_date | None]:
             raise QueryError("SQLite date() requires a calendar date")
         return value.isoformat()
 
+    def decode(value: object) -> _date:
+        if not re.fullmatch(r"\d{4}-\d\d-\d\d", str(value)):
+            raise ValueError  # fromisoformat() also reads 20240101 and 2024-W01-1
+        return _date.fromisoformat(str(value))
+
     column = Column[_date | None](
         "date",
         (_date,),
         name,
         encoder=encode,
-        decoder=_decoder("date", lambda v: _date.fromisoformat(str(v))),
+        decoder=_decoder("date", decode),
     )
     column.json_decoder = lambda v: v
     return column
@@ -144,10 +151,8 @@ def timestamp(name: str | None = None, *, tz: bool = False) -> Column[datetime |
         return value.isoformat(" ")
 
     def decode(value: object) -> datetime:
-        stamp = datetime.fromisoformat(str(value))
-        if not tz:
-            return stamp
-        return stamp.astimezone(UTC) if stamp.tzinfo else stamp.replace(tzinfo=UTC)
+        stamp = stored_moment(value)  # in UTC when another program stored an offset
+        return stamp.replace(tzinfo=UTC) if tz else stamp
 
     column = Column[datetime | None](
         "timestamptz" if tz else "timestamp",

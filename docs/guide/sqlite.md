@@ -101,9 +101,21 @@ on SQLite. All timestamps with a time zone are UTC, so `cast(at, date())` gives 
 to the nearest integer (a half to the even one), and text that is not a number or a date
 raises an error. A float cast to text keeps its fraction (`2.0`, where PostgreSQL writes `2`).
 
+An expression written to a column of another type, in `set()`, `from_select()` or an upsert,
+is converted the same way: `set(count=Items.price)` stores a rounded integer. `QueryError`
+refuses the pairs that have no conversion, such as a number to a date, or any other type to
+`json`. An expression whose type Mizzle does not know, such as `sql()`, is stored as it is.
+
+`date()` reads `YYYY-MM-DD` and `timestamp()` reads ISO 8601 text that starts with it. Other
+text that another program stored, such as a Unix time, raises `DatabaseError`. A timestamp stored with an offset or a `Z`
+is read as UTC, as a naive datetime without `tz=True`.
+
 Integers have 64 bits. A bigger number can be compared, but raises `QueryError` in
 arithmetic, and so does a `Decimal` with a fraction that a float would round to a whole
-number. Division and `mod()` by zero give NULL instead of an error.
+number. When the result of arithmetic in the database passes 64 bits, SQLite makes it an
+approximate float without an error, and `set(n=Items.n + 1)` stores that float. A `STRICT`
+table refuses it, and so does `check("n_is_integer", sql("typeof(n) = 'integer'"))` on a
+column that is not null. Division and `mod()` by zero give NULL instead of an error.
 
 NULLs sort first on SQLite and last on PostgreSQL. Pass `nulls="first"` or `nulls="last"` to
 `asc()` or `desc()` to get the same order on both.
@@ -182,12 +194,40 @@ rebuilds a table, Mizzle compares its live definition with the previous snapshot
 If they differ, review the changes with `mizzle doctor` and reconcile the schema
 before retrying. This protects data and indexes added outside the migration history.
 
-Custom migrations run with foreign key actions such as `ON DELETE CASCADE` enabled.
-Generated rebuilds suspend those actions while replacing the table. Mizzle checks
+Custom migrations run with foreign key actions such as `ON DELETE CASCADE` enabled, so
+`DROP TABLE` deletes the rows of child tables. To rebuild a table by hand, turn them off first:
+
+```sql
+PRAGMA foreign_keys = OFF;
+CREATE TABLE users_new (id INTEGER PRIMARY KEY, name TEXT NOT NULL);
+INSERT INTO users_new SELECT id, name FROM users;
+DROP TABLE users;
+ALTER TABLE users_new RENAME TO users;
+PRAGMA foreign_keys = ON;
+```
+
+SQLite itself ignores this PRAGMA inside a transaction. Mizzle applies it to the statements
+that follow, up to the end of the file, and still runs the file in one transaction. Before
+the commit, it checks that there are no new broken foreign keys. `auto_vacuum`, `encoding`,
+`journal_mode` and `page_size` cannot change inside a transaction: a migration that sets one
+logs a warning, so set them on the database yourself.
+
+Generated rebuilds suspend foreign key actions while replacing the table. Mizzle checks
 foreign keys before commit, including references to missing tables. It refuses only
 the problems a migration adds: rows that already referred to a missing row stay as
 they are, unless the migration changes or renames the columns of that foreign key.
 Allow space for the copy and take a backup before changing a populated database.
+
+When a column changes type, the generated SQL converts the values whose meaning is clear:
+`'5'` to an integer, `'true'` to a boolean, `true` to the text `'true'`, text to the bytes of a
+blob, a timestamp to its date, a date to midnight, and ISO 8601 text to a date or timestamp. A
+value that does not fit, such as `'abc'` or `1.5` for an integer, a Unix time for a timestamp,
+or text that is not JSON, stops the migration with an error that names the column, and nothing
+changes. Correct such values in a custom migration first. This SQL uses only SQLite's built-in
+functions, so any SQLite program can run it. Values of a `custom()` type are copied as they are.
+
+SQLite checks every view and trigger when a table is renamed, so a broken one anywhere in the
+database stops the rename. The error names it: fix it or drop it first.
 
 Give renames explicitly, for example `mizzle generate --rename users.name=nickname`.
 Use `mizzle generate --custom` for custom SQL. The migration runner owns the

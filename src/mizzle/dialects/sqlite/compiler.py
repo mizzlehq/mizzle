@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, TypeGuard, cast, final, override
 
 from mizzle.core.compiler import Compiler
 from mizzle.core.errors import QueryError
-from mizzle.core.query.base import STAMPS, evolve, value_kind
+from mizzle.core.query.base import STAMPS, evolve, table_columns, value_kind
 from mizzle.core.query.returning import Returning
 from mizzle.core.schema.column import MISSING, NOW, Column, ColumnBase
 from mizzle.core.sql.alias import TableAlias, real_table
@@ -29,6 +29,7 @@ from mizzle.core.sql.nodes import (
     Func,
     GroupingSets,
     InList,
+    Node,
     Nullable,
     Operation,
     OrderBy,
@@ -49,7 +50,6 @@ if TYPE_CHECKING:
     from mizzle.core.query.update import Delete
     from mizzle.core.schema.relations import Link
     from mizzle.core.schema.table import Table
-    from mizzle.core.sql.nodes import Node
 
 
 def _check_json_keys(value: object) -> None:
@@ -263,6 +263,56 @@ def _schema_json(left: Node, op: str, right: Node) -> None:
     )
 
 
+def _cast(sql: str, target: str, source: str) -> str:
+    if target == "bool" and source == "int":
+        return f"({sql} <> 0)"
+    if target == "date" and source in STAMPS:
+        return f"date({sql})"
+    return f"__mizzle_cast({sql}, '{target}', '{source}')"
+
+
+_NUMBERS = {"int", "float", "numeric"}
+
+
+def _assigned(column: ColumnBase, sql: str, kinds: set[str | None]) -> str:
+    """``sql``, an expression of ``kinds`` (several for a UNION), as ``column`` stores it.
+    SQLite would store any other type unconverted, and the row could not be read."""
+    target, known = value_kind(column), kinds - {None}
+    others = known - {target}
+    if (
+        target is None
+        or not others
+        or (target == "float" and others <= _NUMBERS)
+        or (target == "text" and not others & {"bool", "interval"})
+        or {target, *known} <= {"timestamp", "timestamptz"}
+    ):
+        return sql
+    if target in STAMPS:
+        allowed = others <= {*STAMPS, "text"}
+    else:
+        allowed = target != "json" and others <= {*_NUMBERS, "bool", "text", "json"}
+    if len(kinds) > 1 and not (known <= _NUMBERS or known <= set(STAMPS)):
+        allowed = False  # one conversion cannot fit every query of the UNION
+    if not allowed:
+        raise QueryError(
+            f"cannot write {' or '.join(sorted(k or '' for k in known))} values to "
+            f"{column.qualified_name}, which is {column.sql_type}: cast the expression"
+        )
+    return _cast(sql, target, min(k or "" for k in others))
+
+
+def _output_kinds(query: SelectBase | CompoundBase) -> list[list[str | None]]:
+    """The kind of each output column, for every SELECT of a UNION."""
+    from mizzle.core.query.select import CompoundBase  # import cycle at module level
+
+    if isinstance(query, CompoundBase):
+        return _output_kinds(query.left) + _output_kinds(query.right)
+    nodes: list[Node] = []
+    for slot in query.slots():
+        nodes.extend([c for _, c in table_columns(slot)] if isinstance(slot, type) else [slot])
+    return [[value_kind(node) for node in nodes]]
+
+
 # PostgreSQL operators that SQLite cannot run, by the function that builds them.
 _UNSUPPORTED = {
     "@>": "contains",
@@ -412,10 +462,8 @@ class SQLiteCompiler(Compiler):
         if node.column is not None and source != target:
             # A cast the user wrote. SQLite's CAST reads any value as some number.
             inner = self.operand(node.expr)
-            if target == "bool" and source == "int":
-                return f"({inner} <> 0)"
-            if target == "date" and source in STAMPS:
-                return f"date({inner})"
+            if (target == "bool" and source == "int") or (target == "date" and source in STAMPS):
+                return _cast(inner, target, source)
             if (
                 target in ("bool", *STAMPS)
                 or (target == "int" and source != "bool")
@@ -423,7 +471,7 @@ class SQLiteCompiler(Compiler):
                 or (target == "text" and source == "bool")
             ):
                 if not self.inline_literals:
-                    return f"__mizzle_cast({inner}, '{target}', '{source or ''}')"
+                    return _cast(inner, target or "", source or "")
                 if target in ("bool", *STAMPS):
                     raise QueryError(f"a SQLite schema expression cannot cast this to {node.type}")
         # Bare DATE and TIMESTAMP have numeric affinity: SQLite takes just the year.
@@ -554,7 +602,26 @@ class SQLiteCompiler(Compiler):
         # SQLite affinity alone permits text in numeric and boolean columns.
         if isinstance(value, Placeholder):
             value = replace(value, column=column, validate_write=True)
-        return super().value(column, value)
+            return super().value(column, value)
+        text = super().value(column, value)
+        return _assigned(column, text, {value_kind(value)}) if isinstance(value, Node) else text
+
+    @override
+    def _insert_select_text(self, node: Insert[Table], source: SelectBase | CompoundBase) -> str:
+        columns = node.source_columns
+        kinds = zip(*_output_kinds(source), strict=True)
+        names = [f"c{i}" for i in range(len(columns))]
+        values = [_assigned(c, n, set(k)) for c, n, k in zip(columns, names, kinds, strict=True)]
+        if values != names:
+            rows = Fragment(
+                (
+                    f'WITH "__mizzle_rows"({", ".join(names)}) AS (',
+                    source,
+                    f') SELECT {", ".join(values)} FROM "__mizzle_rows"',
+                )
+            )
+            source = cast("SelectBase", cast(object, rows))  # only visited
+        return super()._insert_select_text(node, source)
 
     @override
     def visit_InList(self, node: InList) -> str:

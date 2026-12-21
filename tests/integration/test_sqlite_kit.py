@@ -2,18 +2,23 @@
 
 import asyncio
 import json
+import logging
 import os
 import sqlite3
 import subprocess
 import sys
 from pathlib import Path
+from types import new_class
 
 import pytest
 
 from mizzle import Database, Table, sql
 from mizzle.core.errors import MigrationError
+from mizzle.core.snapshot import Snapshot, empty_snapshot
+from mizzle.core.steps import Statement
 from mizzle.kit import migrate
 from mizzle.kit.journal import MigrationsDir
+from mizzle.kit.migrate import apply_statements, migration_lock
 from mizzle.kit.snapshot import build_snapshot
 from mizzle.sqlite import SQLiteDialect, create_all, integer, text
 
@@ -1299,3 +1304,341 @@ def test_format_writes_one_line_ending(tmp_path: Path, sep: str) -> None:
     path.write_bytes(b"\xef\xbb\xbf" + text.encode())
     cli(tmp_path, "format", "app.mizzle")
     assert path.read_bytes() == text.encode()
+
+
+HEADER = "from mizzle import *\nfrom mizzle.sqlite import *\n"
+
+
+def rows(root: Path, *statements: str) -> list[tuple[object, ...]]:
+    """Run statements on the project's database, and return the rows of the last one."""
+    conn = sqlite3.connect(root / "data.db", isolation_level=None)
+    try:
+        return [conn.execute(statement).fetchall() for statement in statements][-1]
+    finally:
+        conn.close()
+
+
+def start(root: Path, schema: str) -> None:
+    cli(root, "init", "--dialect", "sqlite")
+    (root / "db/schema.py").write_text(HEADER + schema)
+    cli(root, "generate")
+    cli(root, "migrate")
+
+
+def change(root: Path, schema: str, *flags: str, fails: bool = False) -> str:
+    (root / "db/schema.py").write_text(HEADER + schema)
+    cli(root, "generate", "--allow-data-loss", *flags)
+    return cli(root, "migrate", fails=fails)
+
+
+def custom_migration(root: Path, text: str, *, fails: bool = False) -> str:
+    cli(root, "generate", "--custom", "--name", "custom")
+    script = max((root / "migrations").glob("*_custom*/migration.sql"))
+    script.write_text(text)
+    return cli(root, "migrate", fails=fails)
+
+
+REBUILD = """
+CREATE TABLE p2(id INTEGER PRIMARY KEY, n TEXT);
+INSERT INTO p2 SELECT * FROM p;
+DROP TABLE p;
+ALTER TABLE p2 RENAME TO p;
+"""
+FAMILY = """
+CREATE TABLE p(id INTEGER PRIMARY KEY, n TEXT);
+CREATE TABLE c(id INTEGER PRIMARY KEY, pid INTEGER REFERENCES p(id) ON DELETE CASCADE);
+INSERT INTO p VALUES(1, 'a'), (2, 'b');
+INSERT INTO c VALUES(1, 1), (2, 2);
+"""
+
+
+async def run_sql(db: Database, text: str, *, custom: bool = True) -> None:
+    async with db.driver.acquire() as conn, migration_lock(conn, db.dialect, 5):
+        await apply_statements(conn, [Statement(text)], custom=custom)
+
+
+@pytest.mark.parametrize(
+    ("off", "honoured"),
+    [
+        ("PRAGMA foreign_keys=OFF", True),
+        ("pragma Main . Foreign_Keys ( 0 )", True),
+        ("/* a */ PRAGMA -- b\n \"foreign_keys\" = 'off'", True),
+        ("PRAGMA [main].[foreign_keys] = no", True),
+        ("PRAGMA foreign_keys = False", True),
+        ("PRAGMA foreign_keys = 256", True),  # SQLite keeps one byte
+        ("PRAGMA foreign_keys", False),
+        ("PRAGMA foreign_keys = 2", False),
+        ("PRAGMA foreign_keys=OFF; PRAGMA foreign_keys=yes", False),
+    ],
+)
+async def test_sqlite_custom_rebuild_turns_foreign_keys_off(off: str, honoured: bool) -> None:
+    async with await Database.connect("sqlite:///:memory:") as db:
+        await run_sql(db, FAMILY)
+        await run_sql(db, f"{off};{REBUILD}PRAGMA foreign_keys=ON; DELETE FROM p WHERE id=2;")
+        left = await db.execute(sql("SELECT id FROM c"))
+        assert left == ([{"id": 1}] if honoured else [])  # the cascade works after ON
+        # The setting ends with the file: the next one cascades again.
+        await run_sql(db, "PRAGMA foreign_keys=OFF")
+        await run_sql(db, "DELETE FROM p")
+        assert await db.execute(sql("SELECT id FROM c")) == []
+        assert await db.execute(sql("PRAGMA foreign_keys")) == [{"foreign_keys": 1}]
+
+
+async def test_sqlite_custom_rebuild_checks_new_foreign_key_problems() -> None:
+    async with await Database.connect("sqlite:///:memory:") as db:
+        await run_sql(db, FAMILY)
+        await db.execute(sql("PRAGMA foreign_keys=OFF"))
+        await db.execute(sql("INSERT INTO c VALUES(9, 99)"))
+        await db.execute(sql("PRAGMA foreign_keys=ON"))
+        await run_sql(db, f"PRAGMA foreign_keys=OFF;{REBUILD}")  # row 9 is not its problem
+        count = sql("SELECT count(*) AS n FROM c JOIN p ON p.id = c.pid")
+        assert await db.execute(count) == [{"n": 2}]
+        with pytest.raises(MigrationError, match="c has rows that refer to no row of p"):
+            await run_sql(db, f"PRAGMA foreign_keys=OFF; DELETE FROM p WHERE id=1;{REBUILD}")
+        assert await db.execute(count) == [{"n": 2}]
+        # Seeds run without the lock and its check.
+        async with db.driver.acquire() as conn:
+            seed = Statement("PRAGMA foreign_keys=OFF; INSERT INTO c VALUES(3, 77)")
+            with pytest.raises(MigrationError, match="c has rows"):
+                await apply_statements(conn, [seed])
+        # A generated migration never cascades, even with a PRAGMA added by hand.
+        await run_sql(db, f"PRAGMA foreign_keys=ON;{REBUILD}", custom=False)
+        assert await db.execute(count) == [{"n": 2}]
+
+
+async def test_sqlite_migration_warns_about_ignored_pragmas(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    async with await Database.connect("sqlite:///:memory:") as db:
+        with caplog.at_level(logging.WARNING, "mizzle"):
+            await run_sql(db, "PRAGMA user_version=3; PRAGMA journal_mode; PRAGMA cache_size=9")
+            assert not caplog.records
+            await run_sql(db, "PRAGMA main.Page_Size(8192); PRAGMA journal_mode = DELETE")
+    assert [r.getMessage().split()[2] for r in caplog.records] == ["page_size", "journal_mode"]
+
+
+def test_sqlite_errors_name_the_cause(tmp_path: Path) -> None:
+    schema = """class A(Table, name="{0}"):
+    id = integer().primary_key()
+    x = text()
+"""
+    start(tmp_path, schema.format("a"))
+    rows(tmp_path, "CREATE VIEW good AS SELECT x FROM a", 'CREATE VIEW "b d" AS SELECT * FROM z')
+    output = change(tmp_path, schema.format("a2"), "--rename", "a=a2", fails=True)
+    assert "because of the view b d (error in view b d: no such table: main.z)" in output
+    assert output.count("no such table") == 1
+    rows(tmp_path, 'DROP VIEW "b d"', "INSERT INTO a VALUES(1, 'v')")
+    cli(tmp_path, "migrate")
+    assert rows(tmp_path, "SELECT x FROM good") == [("v",)]
+
+    output = custom_migration(tmp_path, "INSERT INTO nope VALUES(1);", fails=True)
+    assert "SQLite: no such table: nope" in output
+    rows(tmp_path, "DROP VIEW good")
+    for script, reason in (
+        (
+            "CREATE TABLE t(c NOT NULL); INSERT INTO t VALUES(NULL);",
+            "NOT NULL constraint failed: t.c",
+        ),
+        ("PRAGMA synchronous=OFF;", "Safety level may not be changed inside a transaction"),
+    ):
+        next((tmp_path / "migrations").glob("*_custom/migration.sql")).write_text(script)
+        assert reason in cli(tmp_path, "migrate", fails=True)
+        assert reason in cli(tmp_path, "reset", "--force", "--database", "data.db", fails=True)
+
+
+# from, to, stored value, the value after the change (None: refused)
+TYPE_CHANGES: list[tuple[str, str, object, object]] = [
+    ("text()", "integer()", "5", 5),
+    ("text()", "integer()", "abc", None),
+    ("text()", "integer()", "9223372036854775808", None),
+    ("real()", "integer()", 2.0, 2),
+    ("real()", "integer()", 1.5, None),
+    ("text()", "real()", "1.5", 1.5),
+    ("text()", "real()", "1e999", None),
+    ("text()", "boolean()", " True", 1),
+    ("text()", "boolean()", "off", 0),
+    ("text()", "boolean()", "maybe", None),
+    ("integer()", "boolean()", 1, 1),
+    ("integer()", "boolean()", 3, None),
+    ("boolean()", "text()", 1, "true"),
+    ("boolean()", "json[object]()", 0, "false"),
+    ("text()", "json[object]()", '{"a": 1}', '{"a": 1}'),
+    ("text()", "json[object]()", "plain", None),
+    ("text()", "blob()", "abc", b"abc"),
+    ("integer()", "blob()", 7, None),
+    ("blob()", "text()", b"abc", None),
+    ("integer()", "text()", 7, "7"),
+    ("timestamp()", "date()", "2024-01-02 10:00:00.000001", "2024-01-02"),
+    ("text()", "date()", "2024-01-02T10:00:00Z", "2024-01-02"),
+    ("text()", "date()", "2024-02-30", None),
+    ("text()", "date()", "2024-01-02 later", None),
+    ("text()", "date()", "now", None),
+    ("integer()", "date()", 20240102, None),
+    ("date()", "timestamp()", "2024-01-02", "2024-01-02 00:00:00"),
+    ("text()", "timestamp()", "2024-01-02T10:00:00.000Z", "2024-01-02 10:00:00"),
+    ("text()", "timestamp()", "2024-01-02 10:00:59.9996", "2024-01-02 10:00:59.999600"),
+    ("text()", "timestamp()", "2024-01-02 10:00", "2024-01-02 10:00:00"),
+    ("text()", "timestamp(tz=True)", "2024-01-02 10:00:00+05:00", None),
+    ("text()", "timestamp()", "2024-01-02 24:00:00", None),
+    ("integer()", "timestamp()", 1712101512, None),
+    ("timestamp()", "timestamp(tz=True)", "2024-01-02 10:00:00", "2024-01-02 10:00:00"),
+    ("text()", "custom('MONEY')", "abc", "abc"),
+]
+
+
+@pytest.mark.parametrize(("before", "after", "stored", "expected"), TYPE_CHANGES)
+def test_sqlite_type_change_converts_or_refuses(
+    before: str, after: str, stored: object, expected: object
+) -> None:
+    """The generated SQL runs here without mizzle's functions, as in the sqlite3 shell."""
+    import mizzle.sqlite as lib
+    from mizzle.kit.diff import diff
+
+    dialect = SQLiteDialect()
+
+    def snapshot(kind: str) -> Snapshot:
+        body: dict[str, object] = {
+            "id": integer().primary_key(),
+            "it's": eval(kind, dict(vars(lib))),
+        }
+        return build_snapshot(
+            [new_class("T", (Table,), {"name": "t"}, lambda ns: ns.update(body))], dialect
+        )
+
+    old, new = snapshot(before), snapshot(after)
+    conn = sqlite3.connect(":memory:", isolation_level=None)
+    for table in dialect.render(diff(empty_snapshot("sqlite"), old)):
+        conn.execute(table.sql)
+    conn.execute("INSERT INTO t VALUES(1, ?), (2, NULL)", [stored])
+    script = ";\n".join(s.sql for s in dialect.render(diff(old, new))) + ";"
+    if expected is None:
+        with pytest.raises(sqlite3.IntegrityError, match=r"^t\.it's: a value does not fit "):
+            conn.executescript(script)
+    else:
+        conn.executescript(script)
+        assert conn.execute("SELECT * FROM t").fetchall() == [(1, expected), (2, None)]
+        assert not conn.execute("SELECT 1 FROM sqlite_schema WHERE type='trigger'").fetchall()
+    conn.close()
+
+
+def test_sqlite_type_change_error_names_the_column(tmp_path: Path) -> None:
+    schema = """class A(Table, name="a"):
+    id = {}
+    x = {}
+"""
+    start(tmp_path, schema.format("text().primary_key()", "text()"))
+    rows(tmp_path, "INSERT INTO a VALUES('1', 'secret')")
+    output = change(tmp_path, schema.format("text().primary_key()", "integer()"), fails=True)
+    assert "error: a.x: a value does not fit INTEGER. Change the values" in output
+    assert "secret" not in output
+    assert rows(tmp_path, "SELECT * FROM a") == [("1", "secret")]
+    rows(tmp_path, "UPDATE a SET x='5'")
+    cli(tmp_path, "migrate")
+    assert rows(tmp_path, "SELECT * FROM a") == [("1", 5)]
+    rows(tmp_path, "INSERT INTO a VALUES('k', 6)")
+    output = change(tmp_path, schema.format("integer().primary_key()", "integer()"), fails=True)
+    assert "datatype mismatch. Change the values" in output
+
+
+P = """class P(Table, name="p"):
+    id = serial().primary_key()
+    n = text(){}
+    up = integer().references(lambda: P.id, on_delete="cascade")
+"""
+C = """class C(Table, name="c"):
+    id = integer().primary_key()
+    n = text(){}
+    pid = integer().references(lambda: P.id, on_delete="cascade")
+"""
+
+
+@pytest.mark.parametrize("child", ["", ".not_null()"])
+def test_sqlite_rebuild_keeps_children_and_counter(tmp_path: Path, child: str) -> None:
+    start(
+        tmp_path,
+        P.format("")
+        + C.format("")
+        + "class E(Table, name='e'):\n    id = serial().primary_key()\n    n = text()\n",
+    )
+    rows(
+        tmp_path,
+        "INSERT INTO p VALUES(1, 'a', NULL), (2, 'b', 1), (3, 'c', 3)",
+        "INSERT INTO c VALUES(1, 'x', 1), (2, 'y', 2)",
+        "INSERT INTO e(id) VALUES(7)",
+        "DELETE FROM e",
+    )
+    empty = (
+        "class E(Table, name='e'):\n    id = serial().primary_key()\n    n = text().not_null()\n"
+    )
+    change(tmp_path, P.format(".not_null()") + C.format(child) + empty)
+    assert rows(tmp_path, "SELECT * FROM p") == [(1, "a", None), (2, "b", 1), (3, "c", 3)]
+    assert rows(tmp_path, "SELECT * FROM c") == [(1, "x", 1), (2, "y", 2)]
+    assert rows(tmp_path, "INSERT INTO e(n) VALUES('z') RETURNING id") == [(8,)]
+    cli(tmp_path, "doctor")
+
+
+SWAPPED = """class {0}(Table, name="{1}"):
+    id = integer().primary_key()
+    x = text(){3}
+
+    @classmethod
+    def config(cls):
+        return [{2}.on(cls.x)]
+"""
+
+
+def test_sqlite_indexes_change_owner_and_kind(tmp_path: Path) -> None:
+    def tables(a: str, b: str, default: str = "") -> str:
+        return SWAPPED.format("A", "a", a, default) + SWAPPED.format("B", "b", b, default)
+
+    start(tmp_path, tables("index('one')", "unique_index('two')"))
+    change(tmp_path, tables("index('two')", "unique_index('one')"))
+    listed = (
+        "SELECT name, tbl_name, sql LIKE '%UNIQUE%' FROM sqlite_schema "
+        "WHERE sql LIKE '%INDEX%' ORDER BY 1"
+    )
+    assert rows(tmp_path, listed) == [("one", "b", 1), ("two", "a", 0)]
+    default = """a;b -- c 'd' "e" /* f"""
+    change(tmp_path, tables("index('two')", "index('one')", f".default({default!r})"))
+    assert rows(tmp_path, listed) == [("one", "b", 0), ("two", "a", 0)]
+    assert rows(tmp_path, "INSERT INTO a DEFAULT VALUES RETURNING x") == [(default,)]
+    cli(tmp_path, "doctor")
+
+
+def test_sqlite_pull_multiline_definitions_settles(tmp_path: Path) -> None:
+    rows(
+        tmp_path,
+        """CREATE TABLE t ( -- the "main" table; really
+  id INTEGER PRIMARY KEY, /* a
+  key, */
+  n INTEGER CHECK (
+    n > 0 -- positive, not 'zero'
+    AND n < 9
+  ),
+  s TEXT DEFAULT 'a;--b', -- last )
+  CONSTRAINT "s ok" CHECK (s <> ''
+    /* , */ OR n IS NULL)
+)""",
+    )
+    cli(tmp_path, "init", "--dialect", "sqlite")
+    cli(tmp_path, "pull", "--out", "db/schema.py", "--force")
+    assert "up to date" in cli(tmp_path, "push", "--force")
+
+
+async def test_sqlite_six_connections_migrate_a_new_file(tmp_path: Path) -> None:
+    class Accounts(Table, name="accounts"):
+        id = integer().primary_key()
+
+    from mizzle.kit.diff import diff
+
+    dialect = SQLiteDialect()
+    snapshot = build_snapshot([Accounts], dialect)
+    directory = MigrationsDir(tmp_path / "migrations", "sqlite")
+    directory.write("create", dialect.render(diff(empty_snapshot("sqlite"), snapshot)), snapshot)
+    dbs = [await Database.connect(f"sqlite:///{tmp_path / 'new.db'}") for _ in range(6)]
+    try:
+        done = await asyncio.gather(*(migrate(db, directory.root) for db in dbs))
+        assert sorted(map(len, done)) == [0, 0, 0, 0, 0, 1]
+    finally:
+        for db in dbs:
+            await db.close()
