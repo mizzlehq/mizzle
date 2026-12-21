@@ -225,6 +225,14 @@ per_author = await (
 - `sum_`, `avg`, `min_` and `max_` can be NULL (no rows), so their types include `None`.
   `sum_` of an integer column is `int | Decimal`: PostgreSQL sums `bigint` as `numeric`.
   `avg` of integers is `Decimal`.
+- An expression that holds a Python value must be the same object in `select` and
+  `group_by`. Written twice, its value is sent as two parameters, and PostgreSQL refuses
+  the query because it cannot tell that the two are equal:
+
+```python
+bucket = Posts.views / 100
+per_bucket = await db.select(bucket, count()).from_(Posts).group_by(bucket).order_by(bucket)
+```
 
 ## Expressions and functions
 
@@ -305,6 +313,18 @@ soon = await db.select().from_(Events).where(gt(Events.starts_at, now() - timede
 
 A `timedelta` is sent as an `interval`. `now()` is the start time of the current
 transaction.
+
+A placeholder after a minus can be a moment or an interval, and PostgreSQL takes it for a
+moment. Cast it to subtract a `timedelta`:
+
+```python
+from mizzle import cast, placeholder
+from mizzle.pg import interval
+
+since = now() - cast(placeholder("ago"), interval())
+recent = db.select().from_(Events).where(gt(Events.starts_at, since)).prepare()
+last_week = await recent.execute(ago=timedelta(days=7))
+```
 
 ## Subqueries
 
@@ -390,6 +410,30 @@ rows = await db.with_(reports).select(reports.c("id", int)).from_(reports)
 
 The step runs until it adds no new rows, so it must stop by itself: here, at people with
 no reports. A step that always finds rows (`n - 1` with no `where`) never ends.
+
+To count the levels, give the first number a type with `cast()`. PostgreSQL needs the same
+type in the seed and in the step, and a bare `sql("0")` is an `integer` while the `1` added
+to a column of unknown type is a `bigint`:
+
+```python
+from mizzle import cast, sql
+from mizzle.pg import bigint
+
+levels = db.recursive(
+    "levels",
+    db.select({"id": Users.id, "depth": cast(sql("0"), bigint())})
+    .from_(Users)
+    .where(eq(Users.id, boss_id)),
+).step(
+    lambda levels: db.select({"id": Users.id, "depth": levels.c("depth", int) + 1})
+    .from_(Users)
+    .join(levels, eq(Users.manager_id, levels.c("id", int)))
+)
+```
+
+On SQLite the step must be one select that joins the CTE directly, without its own
+`order_by`, `limit` or `with_`. mizzle raises a `QueryError` for a step it would have to
+write as a subquery.
 
 `query.cte(name, recursive=True)` still works when you already have the step query built
 against a CTE of the same name.

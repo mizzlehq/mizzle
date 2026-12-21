@@ -248,3 +248,27 @@ def test_raw_comment_does_not_swallow_the_parenthesis() -> None:
 )
 def test_raw_without_an_open_comment_keeps_its_text(text: str) -> None:
     assert compile_(and_(sql(text), sql("b"))) == (f"({text}) AND (b)", ())
+
+
+def test_nested_conditions_keep_their_brackets() -> None:
+    # Up to 50 conditions, so the text of CHECK constraints and of cached queries stays.
+    a, b, c = is_null(Users.id), sql("x OR y -- z"), gt(Users.id, 1)
+    x, z = '"users"."id" IS NULL', '"users"."id" > $1'
+    raw = "(x OR y -- z\n)"
+    assert compile_(and_(and_(a, b), c))[0] == f"({x} AND {raw}) AND {z}"
+    assert compile_(or_(a, or_(b, c)))[0] == f"{x} OR ({raw} OR {z})"
+    assert compile_(and_(a, or_(b, and_(b, a)), c))[0] == (
+        f"{x} AND ({raw} OR ({raw} AND {x})) AND {z}"
+    )
+    assert compile_(and_(and_(b), a))[0] == f"({raw}) AND {x}"
+
+
+def test_many_nested_conditions_are_flat() -> None:
+    # A RecursionError after a few hundred rounds of c = or_(c, x).
+    condition = and_(sql("a OR b -- c"), eq(Users.id, 0))
+    for i in range(3000):
+        condition = or_(condition, eq(Users.id, i)) if i else or_(condition, sql("d -- e"))
+    text, params = compile_(condition)
+    start = '((a OR b -- c\n) AND "users"."id" = $1) OR (d -- e\n) OR "users"."id" = $2 OR '
+    assert text.startswith(start)
+    assert text.count("(") == 3 and params == (0, *range(1, 3000))

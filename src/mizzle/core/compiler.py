@@ -393,7 +393,7 @@ class _LiftWith(Exception):
         self.arm = arm
 
 
-def _plain_column(item: Node) -> bool:
+def plain_column(item: Node) -> bool:
     expr = item.expr if isinstance(item, OrderBy) else item
     return isinstance(expr, ColumnBase | CteColumn)
 
@@ -402,6 +402,11 @@ def _output_key(column: ColumnBase | CteColumn) -> object:
     """How a UNION's ORDER BY finds a selected column again (see ``_output_names``)."""
     return id(column) if isinstance(column, ColumnBase) else (id(column.cte), column.name)
 
+
+# More conditions than this in one AND/OR are written without the brackets of nested ones.
+_LONG_CONDITION = 50
+# Queries in one chain of UNIONs: SQLite allows 500, a longer chain becomes a subquery.
+_LONG_UNION = 400
 
 _EXCLUDED = "excluded"  # what exposes the name ``excluded`` in ON CONFLICT
 
@@ -458,12 +463,17 @@ class Compiler:
     _liftable: list[tuple[int, Sequence[Cte]]]
     # Text of the raw sql() being compiled, outermost first: it may hold a WITH of its own.
     _raw_text: list[str]
+    # Per query being written as a subquery of a UNION (SQLite): how many of _bodies are
+    # around it.
+    _wrapped: list[int]
     _alias_count: int
     # Aliases new_alias() gave out in this attempt, and names it must not give (see compile).
     _generated: set[str]
     _avoid: set[str]
     # Set to compare two queries (see _same_query): CTEs are written where they are read.
     _probing: bool = False
+    # A UNION as the first query of another one is written in brackets; SQLite has none there.
+    nests_unions: bool = True
     # SQLite: a WITH query may read a later one, an ON a later join, and the outer columns
     # in a WITH query are looked up again wherever it is read. Not on PostgreSQL.
     reads_ahead: bool = True
@@ -499,6 +509,7 @@ class Compiler:
         self._lifted = []
         self._liftable = []
         self._raw_text = []
+        self._wrapped = []
         self._alias_count = 0
         self._generated = set()
         self._avoid = set()
@@ -967,10 +978,34 @@ class Compiler:
     def visit_BoolOp(self, node: BoolOp) -> str:
         # Raw SQL is always parenthesized here, as before G32: sql("a OR b") ANDed with
         # another condition was read by PostgreSQL as "(x AND a) OR b" (B01).
-        return f" {node.op} ".join(
-            f"({close_comment(self.visit(item))})" if isinstance(item, Raw) else self.operand(item)
-            for item in node.items
-        )
+        # Nested conditions of the same operator are not visited recursively: a where() per
+        # loop round nests them hundreds deep.
+        texts: list[str] = []
+        brackets: list[tuple[int, int]] = []  # opened before and closed after each text
+        stack: list[tuple[Node, int, int]] = [(node, -1, -1)]
+        while stack:
+            item, opened, closed = stack.pop()
+            inner = item
+            while isinstance(inner, Nullable):
+                inner = inner.expr
+            if isinstance(inner, BoolOp) and inner.op == node.op:
+                nested = [(child, 0, 0) for child in inner.items]
+                nested[0] = (nested[0][0], opened + 1, 0)
+                nested[-1] = (nested[-1][0], nested[-1][1], closed + 1)
+                stack.extend(reversed(nested))
+                continue
+            raw = isinstance(item, Raw)
+            texts.append(f"({close_comment(self.visit(item))})" if raw else self.operand(item))
+            brackets.append((opened, closed))
+        if len(texts) <= _LONG_CONDITION:
+            texts = [
+                "(" * opened + text + ")" * closed
+                for text, (opened, closed) in zip(texts, brackets, strict=True)
+            ]
+        return self.join_conditions(node.op, texts)
+
+    def join_conditions(self, op: str, texts: list[str]) -> str:
+        return f" {op} ".join(texts)
 
     def visit_Not(self, node: Not) -> str:
         return f"NOT ({close_comment(self.visit(node.item))})"
@@ -1181,8 +1216,19 @@ class Compiler:
         self._check_capture(name, node, node.cte)
         return f"{self.quote(name)}.{self.quote(node.name)}"
 
-    def compound_arm(self, query: SelectBase | CompoundBase) -> str:
+    def compound_arm(self, query: SelectBase | CompoundBase, _ordered: bool = False, /) -> str:
+        """One query of a UNION...; ``_ordered``: an ORDER BY takes its columns by name."""
         return f"({self.visit(query)})"
+
+    def _plain_arm(self, query: SelectBase | CompoundBase) -> bool:
+        """Whether a query of a UNION... has no ORDER BY, LIMIT or WITH of its own."""
+        from mizzle.core.query.select import CompoundBase  # import cycle at module level
+
+        if query.order_by_ or query.limit_ is not None or query.offset_ is not None:
+            return False
+        if isinstance(query, CompoundBase):
+            return id(query.right) not in self._lift
+        return not query.ctes or id(query) in self._lifted
 
     def visit_CompoundBase(self, node: CompoundBase) -> str:
         from mizzle.core.query.select import CompoundBase  # import cycle at module level
@@ -1196,10 +1242,25 @@ class Compiler:
         if own and id(node.right) in self._lift:
             prefix = self._with_ctes(first.ctes)
             self._lifted.append(id(first))
-        left = self.compound_arm(node.left)
-        self._liftable.append((id(node.right), () if prefix or not own else first.ctes))
-        parts = [f"{left} {node.op} {self.compound_arm(node.right)}"]
-        if not all(_plain_column(e) for e in node.order_by_):
+        # a UNION b UNION c ... nests one level per query: a loop, not a recursion.
+        chain = [node]
+        while (
+            isinstance(left := chain[-1].left, CompoundBase)
+            and self._plain_arm(left)
+            and len(chain) < _LONG_UNION
+        ):
+            chain.append(left)
+        texts = ["(" * (len(chain) - 1)] if self.nests_unions else []
+        texts.append(self.compound_arm(chain[-1].left, bool(node.order_by_)))
+        for part in reversed(chain):
+            self._liftable.append((id(part.right), () if prefix or not own else first.ctes))
+            texts.append(f" {part.op} {self.compound_arm(part.right)}")
+            if part is not node:
+                self._liftable.pop()
+                if self.nests_unions:
+                    texts.append(")")
+        parts = ["".join(texts)]
+        if not all(plain_column(e) for e in node.order_by_):
             # ORDER BY of a UNION... only takes output column names; ordering by an
             # expression of them needs the combined rows as a subquery.
             parts = ["SELECT * FROM (" + parts[0] + ') AS "_combined"']
