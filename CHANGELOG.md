@@ -1,116 +1,46 @@
 # Changelog
 
-## Unreleased
+## 0.4.3
 
 - Added: SQLite support: queries, migrations, `push`, `pull`, `.mizzle`
   schemas and Studio. See the
   [SQLite guide](https://mizzle.readthedocs.io/en/latest/guide/sqlite/).
-- Added: `generate` warns about changes that lock a table that exists already
-  (index builds, table rewrites, full-table checks), with a safer way for each.
+- Added: `generate` warns about changes that lock a table that exists already,
+  with a safer way for each.
 - Added: removing `not_valid=True` from a check or foreign key now writes
-  `VALIDATE CONSTRAINT`. Before, it dropped the constraint and added it again.
-- Added: a [stability policy](https://mizzle.readthedocs.io/en/latest/stability/):
-  what is public, versioning, deprecations, and what 1.0 needs.
-- mizzle is now marked Beta.
-- Fixed: migrations that failed on apply: foreign keys whose columns change
-  type, generated columns added or dropped with their sources, LOGGED/UNLOGGED
-  on linked tables, names moving between tables, views and enums, identity
-  bounds. Names longer than 63 bytes are refused.
-- Fixed: `pull` no longer drops foreign keys into schemas outside
-  `schema_filter`, follows `casing`, and reads PostgreSQL 18 NOT ENFORCED.
-- Fixed: `migrate` works without CREATE on the database; a squashed name is
-  never reused; `init`, `.env` and `check --fix` edge cases.
-- Fixed: SQL grouping of JSON operators, NOT EXISTS, `nullable()` and IS
-  NULL; `+` on text helpers; `in_` with `None` and fractions next to integer
-  columns now raise.
-- Fixed: array elements are checked; timetz keeps offset seconds; a server
-  `transaction_timeout` is a `QueryTimeout`.
-- Fixed: `.mizzle` comments inside `( )`, lists over several lines, and
-  error lines.
-- Fixed: Studio read-only blocks more writing functions; the console shows
-  PostgreSQL's own text; domain keys and filters.
-- Fixed: a failed migration that adds an enum value can run again; new enum
-  values, identity changes and freed names are applied in a safe order.
-- Fixed: values next to `excluded()`, in integer arrays, `any_()` lists and
-  `in_()` placeholders are checked like other values; raw `sql()` keeps its
-  meaning next to operators; `UNION ... ORDER BY` refuses columns it does not
-  select.
-- Fixed: `copy_into()` raises your rows' own errors; `listen()` reports a
-  dropped notification and closes cleanly; `time` 24:00 gives a clear error.
-- Fixed: `.mizzle` reads `$$` strings, `/* */` comments and `E''` strings
-  inside `( )`.
-- Fixed: `.mizzle` view columns are NOT NULL unless marked `?`; `@ops` goes on
-  each expression key, before `DESC`; a quoted enum default must be a label;
-  SQLite schemas are pulled without `main.` and PostgreSQL-only parts are
-  refused at their line; `@storage(strict)` is refused for PostgreSQL.
-- Fixed: `Database.connect()` refuses a `reset_connections` other than
-  `"auto"` or `"always"`.
-- Fixed: the Studio console runs a statement once; Add column can add a
-  primary key.
-- Fixed: `pull` and `push` leave tables with no columns alone; `drop` works
-  for a read-only role.
-- Fixed: `migrate` never applies a migration twice: the history table is
-  always schema-qualified and recorded with the last batch; `search_path` set
-  by one migration no longer reaches the next.
-- Fixed: values next to integer math, aggregates and `excluded()` are typed
-  and checked; `sql()` slots keep their grouping; joins of same-named tables
-  in two schemas.
-- Fixed: migrations that rename, swap or reuse names, and narrow identities.
-- Fixed: Studio's structure editor reads the live table; an untouched NULL
-  cell stays NULL.
-- Fixed: the language server survives bad messages; `.mizzle` error lines.
-- Fixed: a column of a same-named table in another schema is refused inside a
-  subquery (ask for `alias()`); before, it could match the wrong table.
-- Fixed: `pull` warns about `ON DELETE SET NULL (columns)`; the schema-move
-  hint names a `--rename` that works.
-- Fixed: a CTE named like a table, or a subquery column next to a same-named
-  table, is refused instead of reading the wrong table; a `select()` used as a
-  value is wrapped in brackets; `listen()` keeps a message sent while it starts.
-- Fixed: expression indexes on collated columns and indexes on materialized
-  views no longer show a change on every `push`.
+  `VALIDATE CONSTRAINT`.
+- Added: a [stability policy](https://mizzle.readthedocs.io/en/latest/stability/).
+  mizzle is now marked Beta.
+- Changed: mizzle needs asyncpg 0.32 or newer. `stream()` failed with older
+  versions.
+- Changed: a `datetime` for a `date()` column is refused. Before, its time was
+  lost without an error.
 - Changed: with `casing = "snake_case"`, `mizzle schema` keeps the column names
   written in the `.mizzle` file: `createdAt` stays `createdAt`. Before, the
   database got `created_at`. `generate` asks before it renames a column.
 - Changed: `pull --update` writes migrations that can run, so `reset` and an
   empty database get the whole schema. An older history of this kind is
   refused there; run `mizzle squash` once.
-- Fixed: `push` with a column type change writes checks, policies, views and
-  indexes as you declared them, not with casts to the old type.
-- Fixed: `push` and `doctor` show no false changes for `name` columns, domains
-  with a collation, `DEFAULT NULL`, and roles that cannot create temporary
-  tables; `SELECT *` views follow their table.
-- Fixed: a fraction in `sql()`, `func()` or `executemany()` is never cut to an
-  integer; it raises an error with a hint.
-- Fixed: after a column type change, open connections use the new type in
-  queries, `stream()`, `copy_to()` and `copy_into()`.
-- Fixed: `copy_into()` works with MAC address columns; an error in `on_connect`
-  is raised as it is; connection errors never show parts of the URL.
-- Fixed: two subqueries or CTEs with one name no longer read each other's
-  rows; a CTE used without its `with_()` is refused; `with_()` on the first
-  query of a `UNION` covers all of them.
-- Fixed: `mizzle format` gives the same result on a second run, and writes one
-  kind of line ending.
-- Changed: a `datetime` for a `date()` column is refused on PostgreSQL too.
-  Before, its time was lost without an error.
+- Changed: more mistakes raise an error instead of reading the wrong rows: a
+  column of a same-named table, a CTE without its `with_()`, a fraction for an
+  integer column, and `in_()` with `None`.
 - Fixed: a query that times out or is cancelled outside a transaction is
   cancelled on the server. Before, a write could still commit.
-- Fixed: `ROLLBACK` and `copy_into()` no longer hang when the server stops
-  answering or the connection is lost.
-- Fixed: database URLs with several hosts and with common options such as
-  `connect_timeout`.
-- Fixed: arrays of composites inside related rows came back in the wrong order
-  and with only one field.
-- Fixed: `push`, `pull --update` and `doctor` no longer report the same change
-  every time for `varchar IN (...)`, index keys such as `asc(col)`, and
-  expressions that name their table.
-- Fixed: an index that PostgreSQL marks INVALID (a failed `CREATE INDEX
-  CONCURRENTLY`) no longer counts as present.
+- Fixed: connections no longer hang when the server stops answering; database
+  URLs with several hosts and options such as `connect_timeout` work.
+- Fixed: `migrate` never applies a migration twice, and settings changed by one
+  migration do not reach the next.
+- Fixed: migrations that rename, swap or reuse names, change column types,
+  add enum values, or change generated columns and identities.
+- Fixed: `push`, `pull` and `doctor` no longer report changes that are not
+  there, and an INVALID index no longer counts as present.
 - Fixed: `bpchar` without a length is no longer changed to `character(1)`.
-- Fixed: settings changed by one migration no longer reach the next; views are
-  created in the right order; empty chunks and a byte order mark are skipped.
-- Fixed: long conditions and unions built in a loop work.
-- Fixed: mizzle now needs asyncpg 0.32 or newer: `stream()` failed with older
-  versions.
+- Fixed: queries with JSON operators, integer math, `UNION`, subqueries, long
+  conditions, and arrays of composites in related rows.
+- Fixed: `copy_into()`, `listen()` and `stream()` after errors, cancels and
+  column type changes.
+- Fixed: `.mizzle` comments, quoted strings, error lines and `mizzle format`.
+- Fixed: Studio's read-only mode, structure editor, filters and console.
 
 ## 0.4.2
 
