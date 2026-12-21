@@ -177,6 +177,10 @@ await db.retry(transfer, attempts=5, backoff=0.1)
 `SerializationFailure` when attempts run out. Other errors are raised at once. The
 function must open its own transaction: calling `retry` inside one raises `QueryError`.
 
+On SQLite, `SerializationFailure` means that another connection kept the database locked for
+longer than `connect_timeout`, or wrote to it after this transaction first read. A wait that
+reaches `query_timeout` first raises `QueryTimeout`, which `retry` does not catch.
+
 ## Row locks
 
 ```python
@@ -245,6 +249,11 @@ except UniqueViolation as exc:
     print(exc.constraint)  # txdoc_accounts_owner_key
 ```
 
+SQLite does not report the name of a unique constraint, so there `exc.constraint` holds the
+columns, such as `accounts.owner` or `members.team, members.user`. It is the name for a `CHECK`
+and for a unique index on an expression. `exc.column` is set for `NOT NULL` and for a unique
+constraint on one column. A foreign key error names nothing.
+
 Messages leave your values out: the server's detail line
 (`Key (owner)=(ann) already exists`) is not in them
 ([the exception](../production.md): text from a `RAISE` of your own).
@@ -256,7 +265,7 @@ Messages leave your values out: the server's detail line
 | `ForeignKeyViolation` | A referenced row is missing, or a delete or update is blocked by a foreign key (`NO ACTION`, `RESTRICT`). `exc.constraint`. |
 | `NotNullViolation` | A `NOT NULL` column got `NULL`. `exc.column` names it. |
 | `CheckViolation` | A `CHECK` constraint failed. `exc.constraint`. |
-| `SerializationFailure` | A serialization conflict (`40001`) or a deadlock (`40P01`). Safe to retry: use `db.retry`. |
+| `SerializationFailure` | A serialization conflict (`40001`) or a deadlock (`40P01`), or a locked SQLite database. Safe to retry: use `db.retry`. |
 | `QueryTimeout` | The statement ran longer than its timeout and was cancelled. |
 | `ConnectionError` | No connection could be made or taken from the pool, or the connection was lost. A plain read is retried once on a new connection first; writes and raw SQL are never retried. |
 | `QueryError` | A query cannot be built: `update`/`delete` without `.where()` (use `.all_rows()` to mean every row), `retry()` inside a transaction, isolation on a nested transaction, `batch_size < 1`... |

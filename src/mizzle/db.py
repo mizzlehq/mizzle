@@ -698,8 +698,8 @@ class Session(QueryBuilder):
         self, fn: Callable[[], Awaitable[R]], *, attempts: int = 3, backoff: float = 0.05
     ) -> R:
         """Call ``fn`` again when it raises ``SerializationFailure`` (a serialization
-        conflict or a deadlock), waiting a little longer each time. ``fn`` should run its
-        own whole transaction, so each attempt starts fresh::
+        conflict, a deadlock or a locked SQLite database), waiting a little longer each time.
+        ``fn`` should run its own whole transaction, so each attempt starts fresh::
 
             async def transfer() -> None:
                 async with db.transaction("serializable") as tx: ...

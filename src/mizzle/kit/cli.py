@@ -1356,6 +1356,21 @@ def _parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _sqlite_reason(exc: BaseException | None) -> str:
+    """What SQLite said, which DatabaseError leaves out: a trigger's own message may hold
+    data. The CLI binds no values, and its user runs the SQL."""
+    import sqlite3
+
+    message, seen = str(exc), set[int]()
+    while exc is not None and id(exc) not in seen:  # an error can be its own cause
+        seen.add(id(exc))
+        if isinstance(exc, DatabaseError) and isinstance(exc.original, sqlite3.Error):
+            reason = str(exc.original)
+            return "" if reason in message else f"\nSQLite: {reason}"
+        exc = exc.__cause__
+    return ""
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     # argparse sets these attributes dynamically; _parser defines them to match Args.
     args = cast(Args, cast(object, _parser().parse_args(argv)))
@@ -1371,7 +1386,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         config = load_config(args.config)
         return args.func(config, args)
     except (MizzleError, OSError) as exc:  # OSError: missing --config, unwritable --out (K10)
-        print(f"error: {exc}", file=sys.stderr)
+        print(f"error: {exc}{_sqlite_reason(exc)}", file=sys.stderr)
         return 1
     except KeyboardInterrupt:
         return 130

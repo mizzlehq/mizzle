@@ -5,6 +5,7 @@ the file do not have them."""
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 from datetime import UTC, datetime, timedelta
 from decimal import ROUND_HALF_UP, Context, Decimal
@@ -88,11 +89,19 @@ def _boolean(text: str) -> bool:
     raise ValueError("invalid boolean")
 
 
-def _moment(text: object) -> datetime:
+def _parse(text: str, *, compact: bool = False) -> datetime:
+    # fromisoformat() alone reads the digits of a Unix time as a date.
+    text = text.strip()
+    if not re.match(r"\d{4}-\d\d-\d\d" + (r"|\d{8}(?!\d)" if compact else ""), text):
+        raise ValueError("expected YYYY-MM-DD")
+    return datetime.fromisoformat(text)
+
+
+def stored_moment(text: object) -> datetime:
     """A stored date or timestamp as a naive datetime (UTC for aware ones)."""
     if not isinstance(text, str):
         raise TypeError("expected a stored date or timestamp")
-    stamp = datetime.fromisoformat(text.strip())
+    stamp = _parse(text)
     return stamp if stamp.tzinfo is None else stamp.astimezone(UTC).replace(tzinfo=None)
 
 
@@ -112,9 +121,9 @@ def cast_value(value: Value, target: str, source: str) -> Value:
     if target in ("date", "timestamp", "timestamptz"):
         if source == "text" and target != "timestamptz" and isinstance(item, str):
             # PostgreSQL ignores a zone in text it reads as a naive value.
-            stamp = datetime.fromisoformat(item.strip()).replace(tzinfo=None)
+            stamp = _parse(item, compact=True).replace(tzinfo=None)
         else:
-            stamp = _moment(item)
+            stamp = stored_moment(item)
         return stamp.date().isoformat() if target == "date" else stamp.isoformat(" ")
     if target == "text":  # only from a boolean
         return "true" if item else "false"
@@ -155,14 +164,14 @@ def round_value(value: Value, digits: int | None, source: str) -> Value:
 def date_add(value: str | None, microseconds: int | None) -> str | None:
     if value is None or microseconds is None:
         return None
-    return (_moment(value) + timedelta(microseconds=microseconds)).isoformat(" ")
+    return (stored_moment(value) + timedelta(microseconds=microseconds)).isoformat(" ")
 
 
 def date_diff(left: str | None, right: str | None) -> int | None:
     """``left - right`` in microseconds."""
     if left is None or right is None:
         return None
-    return (_moment(left) - _moment(right)) // _MICROSECOND
+    return (stored_moment(left) - stored_moment(right)) // _MICROSECOND
 
 
 def register(db: sqlite3.Connection) -> None:

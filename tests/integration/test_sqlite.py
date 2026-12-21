@@ -9,6 +9,7 @@ from datetime import UTC, datetime, timedelta, timezone
 from datetime import date as _date
 from decimal import Decimal
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -54,13 +55,16 @@ from mizzle.core.errors import (
     CheckViolation,
     DatabaseError,
     ForeignKeyViolation,
+    NotNullViolation,
     QueryError,
     QueryTimeout,
+    SerializationFailure,
     UniqueViolation,
 )
+from mizzle.core.query.select import Select
 from mizzle.core.schema.column import ColumnBase
 from mizzle.core.schema.constraints import Constraint
-from mizzle.core.sql.nodes import Expr
+from mizzle.core.sql.nodes import Expr, ExprBase
 from mizzle.core.steps import Statement
 from mizzle.kit.migrate import apply_statements, migration_lock
 from mizzle.sqlite import (
@@ -1708,3 +1712,217 @@ async def test_sqlite_query_slots_scalar_subqueries_and_names(lite: Database) ->
         else:
             with pytest.raises(QueryError, match="alias"):
                 await query
+
+
+class Kinds(Table, name="kinds"):
+    id = integer().primary_key()
+    n = integer()
+    r = real()
+    ok = boolean()
+    day = date()
+    at = timestamp()
+    tz = timestamp(tz=True)
+    s = text()
+    j = json[object]()
+
+
+@pytest.fixture
+async def kinds() -> AsyncIterator[Database]:
+    async with await Database.connect("sqlite:///:memory:", schema=[Kinds]) as db:
+        await create_all(db)
+        await db.insert(Kinds).values(
+            id=1,
+            n=3,
+            r=2.5,
+            ok=True,
+            day=_date(2024, 1, 2),
+            at=datetime(2024, 1, 2, 5),
+            s="7",
+            j={"n": 4},
+        )
+        yield db
+
+
+# column, expression, the value read back (None: refused)
+WRITES: list[tuple[str, Callable[[], ExprBase], object]] = [
+    ("n", lambda: Kinds.r, 2),  # half to even, as a double rounds on PostgreSQL
+    ("n", lambda: Kinds.r * 3, 8),
+    ("n", lambda: Kinds.s, 7),
+    ("n", lambda: Kinds.ok, 1),
+    ("n", lambda: get_field(Kinds.j, "n"), 4),
+    ("n", lambda: Kinds.day, None),
+    ("r", lambda: Kinds.n, 3.0),
+    ("r", lambda: Kinds.s, 7.0),
+    ("ok", lambda: Kinds.n, True),
+    ("ok", lambda: Kinds.at, None),
+    ("day", lambda: Kinds.at, _date(2024, 1, 2)),
+    ("day", lambda: Kinds.n, None),
+    ("at", lambda: Kinds.day, datetime(2024, 1, 2)),
+    ("tz", lambda: Kinds.at, datetime(2024, 1, 2, 5, tzinfo=UTC)),
+    ("s", lambda: Kinds.ok, "true"),
+    ("s", lambda: Kinds.n, "3"),
+    ("s", lambda: Kinds.at - Kinds.at, None),
+    ("j", lambda: Kinds.s, None),
+    ("j", lambda: Kinds.n, None),
+]
+
+
+@pytest.mark.parametrize(("name", "make", "expected"), WRITES)
+async def test_sqlite_writes_convert_or_refuse(
+    kinds: Database, name: str, make: Callable[[], ExprBase], expected: object
+) -> None:
+    column = Kinds.__table__.columns[name]
+    one = eq(Kinds.id, 1)
+
+    async def update() -> None:
+        await kinds.update(Kinds).set(**{name: make()}).where(one)
+
+    async def upsert() -> None:
+        conflict = kinds.insert(Kinds).values(id=1)
+        await conflict.on_conflict_do_update(target=Kinds.id, set_={name: make()})
+
+    async def select() -> None:
+        query = kinds.select(Kinds.id + 1, make()).from_(Kinds).where(one)
+        insert = kinds.insert(Kinds).from_select([Kinds.id, column], query)
+        await insert.on_conflict_do_nothing()
+
+    async def union() -> None:
+        query = kinds.select(Kinds.id + 2, make()).from_(Kinds).where(one)
+        both = query.union_all(kinds.select(Kinds.id + 3, make()).from_(Kinds).where(one))
+        await kinds.insert(Kinds).from_select([Kinds.id, column], both)
+
+    for key, write in ((2, select), (3, union), (1, update), (1, upsert)):
+        await kinds.execute(sql("UPDATE kinds SET n=3, r=2.5, ok=1, s='7' WHERE id=1"))
+        if expected is None:
+            with pytest.raises(QueryError, match=f"Kinds.{name}"):
+                await write()
+            continue
+        await write()
+        [row] = await kinds.select().from_(Kinds).where(eq(Kinds.id, key))
+        assert getattr(row, name) == expected
+        assert type(getattr(row, name)) is type(expected)
+
+
+async def test_sqlite_refused_conversions_change_nothing(kinds: Database) -> None:
+    await kinds.execute(sql("UPDATE kinds SET s='zz'"))
+    with pytest.raises(DatabaseError):
+        await kinds.update(Kinds).set(n=Kinds.s).where(eq(Kinds.id, 1))
+    flags: Select[Any] = kinds.select(Kinds.ok).from_(Kinds)
+    mixed = kinds.select(Kinds.s).from_(Kinds).union_all(flags)
+    with pytest.raises(QueryError, match="bool or text"):  # 'zz' is not a boolean
+        await kinds.insert(Kinds).from_select(Kinds.s, mixed)
+    assert await kinds.select(Kinds.n, Kinds.s).from_(Kinds) == [(3, "zz")]
+
+
+def test_sqlite_writes_of_one_kind_keep_their_sql() -> None:
+    db = Database(dialect=SQLiteDialect())
+    update = db.update(Kinds).set(n=Kinds.n + 1, r=Kinds.n, at=now(), s=Kinds.s, tz=Kinds.at)
+    assert update.all_rows().to_sql()[0] == (
+        'UPDATE main."kinds" SET "n" = ("kinds"."n" + ?1), "r" = "kinds"."n", '
+        '"at" = CURRENT_TIMESTAMP, "s" = "kinds"."s", "tz" = "kinds"."at"'
+    )
+    copy = db.insert(Kinds).from_select(
+        [Kinds.n, Kinds.s], db.select(Kinds.n, Kinds.s).from_(Kinds)
+    )
+    assert "WITH" not in copy.to_sql()[0]
+
+
+@pytest.mark.parametrize("wal", [False, True])
+async def test_sqlite_retry_runs_a_locked_transaction_again(tmp_path: Path, wal: bool) -> None:
+    url = f"sqlite:///{tmp_path / 'locked.db'}"
+    async with (
+        await Database.connect(url, schema=[Kinds], query_timeout=4) as a,
+        await Database.connect(url, schema=[Kinds], connect_timeout=0.05) as b,
+    ):
+        if wal:
+            await a.execute(sql("PRAGMA journal_mode=WAL"))
+        await create_all(a)
+        await a.insert(Kinds).values(id=1, n=0)
+        tries = 0
+
+        async def add() -> None:
+            nonlocal tries
+            tries += 1
+            async with a.transaction() as tx:
+                [(n,)] = await tx.select(Kinds.n).from_(Kinds)
+                if wal and tries == 1:  # a write after this snapshot
+                    await b.update(Kinds).set(n=10).all_rows()
+                    n = 0
+                await tx.update(Kinds).set(n=(n or 0) + 1).all_rows()
+
+        if wal:  # fails at once: waiting cannot help, so it is not a timeout
+            await a.retry(add)
+            assert (tries, await a.select(Kinds.n).from_(Kinds)) == (2, [(11,)])
+            return
+        async with b.transaction() as tx:
+            await tx.update(Kinds).set(n=5).all_rows()
+            with pytest.raises(QueryTimeout):  # a wait that reached query_timeout
+                await a.with_timeout(0.05).insert(Kinds).values(id=2)
+        async with a.transaction() as tx:
+            await tx.update(Kinds).set(n=6).all_rows()
+            attempts = 0
+
+            async def write() -> None:
+                nonlocal attempts
+                attempts += 1
+                await b.insert(Kinds).values(id=3)
+
+            with pytest.raises(SerializationFailure) as failed:
+                await b.retry(write, attempts=2, backoff=0.01)
+            assert attempts == 2
+            assert "SQLITE_BUSY" in str(failed.value)
+
+
+async def test_sqlite_errors_name_constraints_and_columns() -> None:
+    async with await Database.connect("sqlite:///:memory:") as db:
+        for statement in (
+            "CREATE TABLE u(id INTEGER PRIMARY KEY, email TEXT UNIQUE, n INT NOT NULL DEFAULT 1, "
+            'a, b, CONSTRAINT "n\'s ok" CHECK (n > 0), UNIQUE(a, b))',
+            'CREATE UNIQUE INDEX "it\'s" ON u(lower(email))',
+            "CREATE TRIGGER t BEFORE DELETE ON u BEGIN "
+            "SELECT RAISE(ABORT, 'UNIQUE constraint failed: private.data'); END",
+            "INSERT INTO u VALUES(1, 'x', 1, 1, 1)",
+        ):
+            await db.execute(sql(statement))
+        cases: list[tuple[str, type[DatabaseError], tuple[str | None, str | None, str | None]]] = [
+            ("INSERT INTO u(id) VALUES(1)", UniqueViolation, ("u.id", "u", "id")),
+            ("INSERT INTO u(email) VALUES('x')", UniqueViolation, ("it's", None, None)),
+            ("INSERT INTO u(a, b) VALUES(1, 1)", UniqueViolation, ("u.a, u.b", "u", None)),
+            ("INSERT INTO u(n) VALUES(0)", CheckViolation, ("n's ok", None, None)),
+            ("INSERT INTO u(n) VALUES(NULL)", NotNullViolation, (None, "u", "n")),
+            ("DELETE FROM u", DatabaseError, (None, None, None)),
+        ]
+        for statement, kind, names in cases:
+            with pytest.raises(DatabaseError) as failed:
+                await db.execute(sql(statement))
+            exc = failed.value
+            assert type(exc) is kind
+            assert (exc.constraint, exc.table, exc.column) == names
+
+
+@pytest.mark.parametrize(
+    ("stored", "expected"),
+    [
+        ("1712101512345", None),
+        ("20240101", None),
+        ("2024-W01-1", None),
+        ("2024-01-02T03:04:05Z", datetime(2024, 1, 2, 3, 4, 5)),
+        ("2024-01-02 03:04:05+05:00", datetime(2024, 1, 1, 22, 4, 5)),
+        ("2024-01-02", datetime(2024, 1, 2)),
+    ],
+)
+async def test_sqlite_reads_timestamp_text(
+    kinds: Database, stored: str, expected: datetime | None
+) -> None:
+    await kinds.execute(sql("UPDATE kinds SET at={}, tz={}, day={}", stored, stored, stored))
+    later = Kinds.at + timedelta(0)
+    if expected is None:
+        for item in (Kinds.at, Kinds.tz, Kinds.day, later):
+            with pytest.raises(DatabaseError):
+                await kinds.select(item).from_(Kinds)
+        return
+    # An offset is converted to UTC, as everywhere else on SQLite.
+    aware = expected.replace(tzinfo=UTC)
+    assert await kinds.select(Kinds.at, Kinds.tz, later).from_(Kinds) == [
+        (expected, aware, expected)
+    ]

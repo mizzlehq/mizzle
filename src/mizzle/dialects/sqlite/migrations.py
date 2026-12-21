@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import copy
+import logging
 import re
 import sqlite3
 from collections import Counter
 from collections.abc import Iterable, Sequence
+from contextlib import closing
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, cast, override
 
@@ -38,6 +40,8 @@ from mizzle.dialects.sqlite.types import identifier_key, rowid_column
 
 if TYPE_CHECKING:
     from mizzle.kit.diff import RenameResolver
+
+log = logging.getLogger("mizzle")
 
 
 @dataclass(frozen=True)
@@ -198,7 +202,70 @@ def _rowid_alias(table: TableSnap) -> str:
     raise MigrationError(f"cannot preserve the hidden rowid of {table['name']}, use custom SQL")
 
 
+# Types that hold the same values.
+_SAME = {"INTEGER AUTOINCREMENT": "INTEGER", "TIMESTAMPTZ TEXT": "TIMESTAMP TEXT"}
+
+
+def _conversion(ref: str, new: str, source: str, target: str) -> tuple[str, str]:
+    """Plain SQL for a column that changes type: ``ref`` converted where its meaning is
+    clear (unchanged otherwise), and the condition for the stored value ``new`` to be
+    readable. An empty condition needs no check."""
+    source, target = _SAME.get(source, source), _SAME.get(target, target)
+    if source == target:
+        return ref, ""
+    day = f"substr({ref}, 1, 10)"
+    # date() moves February 30 to March, and reads 'now' and numbers.
+    valid = f"date({day}) = {day} AND datetime({ref}) IS NOT NULL"
+    if source == "BOOLEAN INTEGER" and target in ("TEXT", "JSON TEXT"):
+        ref = f"CASE {ref} WHEN 1 THEN 'true' WHEN 0 THEN 'false' ELSE {ref} END"
+    match target:
+        case "INTEGER":
+            return ref, f"typeof({new}) = 'integer'"
+        case "BOOLEAN INTEGER":
+            return (
+                f"CASE WHEN lower(trim({ref})) IN ('true', 't', 'yes', 'y', 'on', '1') THEN 1 "
+                f"WHEN lower(trim({ref})) IN ('false', 'f', 'no', 'n', 'off', '0') THEN 0 "
+                f"ELSE {ref} END",
+                f"{new} IN (0, 1)",
+            )
+        case "REAL":
+            numeric = f"typeof({new}) IN ('real', 'integer')"
+            return ref, f"{numeric} AND {new} > -9e999 AND {new} < 9e999"
+        case "TEXT":
+            return ref, f"typeof({new}) = 'text'"
+        case "JSON TEXT":
+            return ref, f"typeof({new}) = 'text' AND json_valid({new})"
+        case "BLOB":
+            return (
+                f"CASE typeof({ref}) WHEN 'text' THEN CAST({ref} AS BLOB) ELSE {ref} END",
+                f"typeof({new}) = 'blob'",
+            )
+        case "DATE TEXT":
+            return f"CASE WHEN {valid} THEN {day} ELSE {ref} END", (
+                f"date({new}) = {new} AND {new} > '0001'"
+            )
+        case "TIMESTAMP TEXT":
+            # As timestamp() writes it: a space, seconds, and six digits of a fraction. An
+            # offset other than Z is left as it is, and refused.
+            text = f"rtrim(replace({ref}, 'T', ' '), 'Z ')"
+            fraction = f"substr({text}, 20)"
+            seconds = f"substr({new}, 1, 19)"
+            return (
+                f"CASE WHEN {valid} AND {fraction} NOT GLOB '*[^.0-9]*' "
+                f"THEN datetime(substr({text}, 1, 19)) || CASE WHEN CAST({fraction} AS REAL) > 0 "
+                f"THEN substr({fraction} || '000000', 1, 7) ELSE '' END ELSE {ref} END",
+                f"datetime({seconds}) = {seconds} AND substr({new}, 12, 2) < '24' "
+                f"AND {new} > '0001' AND (length({new}) = 19 "
+                f"OR substr({new}, 20) GLOB '.{'[0-9]' * 6}')",
+            )
+        case _:
+            return ref, ""
+
+
 def _rebuild(step: Rebuild) -> list[str]:
+    from mizzle.dialects.sqlite.compiler import SQLiteCompiler
+
+    literal = SQLiteCompiler().literal
     require_reproducible(step.before)
     table = step.after
     name = table["name"]
@@ -227,8 +294,19 @@ def _rebuild(step: Rebuild) -> list[str]:
     if not pairs:
         raise MigrationError(f"rebuilding {name} has no columns to copy, use a custom migration")
 
+    misfits: list[str] = []
+
     def copy_value(dest: str, src: str) -> str:
         ref = "src." + quote(src)
+        if dest in table["columns"] and src in old:
+            declared = table["columns"][dest]["type"]
+            new = "NEW." + quote(dest)
+            ref, fits = _conversion(ref, new, old[src]["type"], declared)
+            if fits:
+                text = literal(f"{name}.{dest}: a value does not fit {declared}")
+                misfits.append(
+                    f"WHEN {new} IS NOT NULL AND NOT coalesce({fits}, 0) THEN RAISE(ABORT, {text})"
+                )
         if dest == identity and src in old and not old[src]["not_null"]:
             # NULL in an INTEGER PRIMARY KEY silently generates a new ID.
             # Use a non-integer sentinel so SQLite aborts the copy instead.
@@ -236,12 +314,15 @@ def _rebuild(step: Rebuild) -> list[str]:
         return ref
 
     source = ", ".join(copy_value(dest, src) for dest, src in pairs)
+    # Only a trigger can stop plain SQL with a message.
+    trigger = f"main.{quote(temporary + '_check')}"
+    check = [
+        f"CREATE TRIGGER {trigger} BEFORE INSERT ON {quote(temporary)} "
+        f"BEGIN SELECT CASE {' '.join(misfits)} END; END"
+    ]
     sequence: list[str] = []
     if any(c["type"] == "INTEGER AUTOINCREMENT" for c in table["columns"].values()):
         # Copy the historical high-water mark even if the largest row was deleted.
-        from mizzle.dialects.sqlite.compiler import SQLiteCompiler
-
-        literal = SQLiteCompiler().literal
         sequence.append(
             "UPDATE main.sqlite_sequence SET seq = max(seq, coalesce("
             f"(SELECT seq FROM main.sqlite_sequence WHERE name={literal(name)}),0)) "
@@ -250,8 +331,10 @@ def _rebuild(step: Rebuild) -> list[str]:
     columns = names_sql([dest for dest, _ in pairs])
     return [
         create_table({**table, "name": temporary}, strict=True),
+        *(check if misfits else []),
         f"INSERT INTO main.{quote(temporary)} {columns} "
         f"SELECT {source} FROM main.{quote(name)} AS src",
+        *([f"DROP TRIGGER {trigger}"] if misfits else []),
         *sequence,
         f"DROP TABLE main.{quote(name)}",
         # Views and triggers of other tables that use the table are valid again after
@@ -588,6 +671,64 @@ async def check_views_and_triggers(conn: Connection, before: _Dependents) -> Non
             )
 
 
+def _foreign_keys_after(sql: str, enabled: bool) -> bool | None:
+    """The foreign key setting after ``sql``, or None when it is not that PRAGMA."""
+    from mizzle.dialects.sqlite.driver import pragma
+    from mizzle.dialects.sqlite.introspect import statement_command
+
+    if statement_command(sql) != "PRAGMA" or pragma(sql)[0] != "foreign_keys":
+        return None
+    # SQLite reads every spelling of the value itself, outside a transaction.
+    with closing(sqlite3.connect(":memory:", isolation_level=None)) as db:
+        db.execute(f"PRAGMA foreign_keys = {int(enabled)}")
+        try:
+            db.execute(sql)
+        except sqlite3.Error:
+            return None  # running it reports the error
+        return bool(db.getconfig(sqlite3.SQLITE_DBCONFIG_ENABLE_FKEY))
+
+
+# SQLite accepts these inside a transaction, and does not say that it ignores them.
+_IGNORED_PRAGMAS = ("auto_vacuum", "encoding", "journal_mode", "page_size")
+
+
+async def _execute(conn: Connection, sql: str) -> None:
+    """Run one migration statement, and say what to do about errors that need it."""
+    from mizzle.dialects.sqlite.driver import pragma
+    from mizzle.dialects.sqlite.introspect import statement_command
+
+    if statement_command(sql) == "PRAGMA":
+        name, changes = pragma(sql)
+        if changes and name in _IGNORED_PRAGMAS:
+            log.warning(
+                "mizzle: PRAGMA %s has no effect in a migration, which runs in a transaction: "
+                "run it on the database yourself",
+                name,
+            )
+    try:
+        await conn.execute(sql, [])
+    except DatabaseError as exc:
+        reason = str(exc.original)
+        if broken := re.match(r"error in (view|trigger) (.+?)( after [a-z ]+)?: ", reason, re.S):
+            kind, name = broken[1], broken[2]
+            raise MigrationError(
+                f"SQLite cannot make this change because of the {kind} {name} ({reason}). Fix "
+                f"the {kind}, or drop it before the change and recreate it after, in a custom "
+                f"migration\nSQL: {sql}"
+            ) from exc
+        if 'INSERT INTO main."__mizzle_new_' in sql and getattr(
+            exc.original, "sqlite_errorcode", 0
+        ) in (
+            sqlite3.SQLITE_CONSTRAINT_TRIGGER,
+            3091,  # SQLITE_CONSTRAINT_DATATYPE, in a STRICT table
+            sqlite3.SQLITE_MISMATCH,  # an INTEGER PRIMARY KEY
+        ):
+            raise MigrationError(
+                f"{reason}. Change the values that do not fit first\nSQL: {sql}"
+            ) from exc
+        raise
+
+
 async def apply_sqlite(
     conn: Connection, statements: Sequence[Statement], after: tuple[str, list[object]] | None
 ) -> None:
@@ -598,9 +739,21 @@ async def apply_sqlite(
     # A rebuild sets legacy_alter_table, and a failed transaction does not undo a PRAGMA.
     [(legacy,)] = await conn.fetch("PRAGMA legacy_alter_table", [])
     relaxed = any("legacy_alter_table" in s.sql.lower() for s in statements)
+    [(enforced,)] = await conn.fetch("PRAGMA foreign_keys", [])
+    # A generated migration runs without them from start to end, whatever it says.
+    sets_keys = enforced and any(
+        _foreign_keys_after(sql, True) is not None
+        for s in statements
+        if "foreign_keys" in s.sql.lower()
+        for sql in split_sql(s.sql)
+    )
+    # migration_lock checks the foreign keys itself, before it commits. A seed has no lock.
+    commits = not conn._db.in_transaction  # pyright: ignore[reportPrivateUsage]
     try:
-        async with conn.transaction():
+        async with conn.foreign_keys(bool(enforced)), conn.transaction():
             before = await _dependents(conn) if relaxed else {}
+            keys = await foreign_key_problems(conn) if sets_keys and commits else None
+            enabled = bool(enforced)
             for statement in statements:
                 if not statement.transactional:
                     raise MigrationError("SQLite migrations must be transactional")
@@ -622,7 +775,14 @@ async def apply_sqlite(
                             raise MigrationError(
                                 f"{name} has triggers, use a custom migration to preserve them"
                             )
-                    await conn.execute(sql, [])
+                    await _execute(conn, sql)
+                    # SQLite ignores PRAGMA foreign_keys in a transaction, and the usual
+                    # table rebuild would then delete the rows of child tables.
+                    if sets_keys and (value := _foreign_keys_after(sql, enabled)) is not None:
+                        await conn.set_foreign_keys(value)
+                        enabled = value
+            if keys is not None:
+                await check_foreign_keys(conn, keys)
             if relaxed:
                 await check_views_and_triggers(conn, before)
             if after is not None:

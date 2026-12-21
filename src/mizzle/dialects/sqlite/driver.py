@@ -23,6 +23,7 @@ from mizzle.core.errors import (
     NotNullViolation,
     QueryError,
     QueryTimeout,
+    SerializationFailure,
     UniqueViolation,
 )
 from mizzle.core.query.base import Row
@@ -38,7 +39,7 @@ _ERRORS: dict[int, type[DatabaseError]] = {
 }
 
 
-def _pragma(sql: str) -> tuple[str, bool]:
+def pragma(sql: str) -> tuple[str, bool]:
     """Return the pragma name and whether it has an argument."""
     from mizzle.dialects.sqlite.introspect import tokens, unquote
 
@@ -53,7 +54,7 @@ def _check_managed_statement(sql: str) -> None:
     command = statement_command(sql)
     if command in TRANSACTION_COMMANDS:
         raise DatabaseError(f"cannot run {command} as raw SQL in a managed SQLite transaction")
-    if command == "PRAGMA" and _pragma(sql) == ("query_only", True):
+    if command == "PRAGMA" and pragma(sql) == ("query_only", True):
         raise DatabaseError("cannot change query_only in a managed SQLite transaction")
 
 
@@ -61,7 +62,7 @@ def _busy_pragma(sql: str) -> bool:
     # A temporary deadline must neither mask a timeout read nor undo an explicit write.
     from mizzle.dialects.sqlite.introspect import statement_command
 
-    return statement_command(sql) == "PRAGMA" and _pragma(sql)[0] == "busy_timeout"
+    return statement_command(sql) == "PRAGMA" and pragma(sql)[0] == "busy_timeout"
 
 
 def _like_glob(pattern: object) -> str | None:
@@ -104,10 +105,30 @@ def database_path(url: str) -> str:
 
 
 def _database_error(exc: sqlite3.Error, sql: str) -> DatabaseError:
-    kind = _ERRORS.get(getattr(exc, "sqlite_errorcode", 0), DatabaseError)
+    code = getattr(exc, "sqlite_errorcode", 0)
+    # Another connection holds the lock, or wrote since this transaction first read
+    # (SQLITE_BUSY_SNAPSHOT): running the whole transaction again can work.
+    busy = code & 0xFF == sqlite3.SQLITE_BUSY
+    kind = SerializationFailure if busy else _ERRORS.get(code, DatabaseError)
     # Errors (including user-defined trigger messages) may contain bound data.
     name = getattr(exc, "sqlite_errorname", "SQLite error")
-    return kind(f"SQLite statement failed ({name})", sql=sql, original=exc)
+    error = kind(f"SQLite statement failed ({name})", sql=sql, original=exc)
+    if kind in (UniqueViolation, NotNullViolation, CheckViolation):
+        _name_constraint(error, str(exc).partition(" constraint failed: ")[2])
+    return error
+
+
+def _name_constraint(error: DatabaseError, failed: str) -> None:
+    """Read SQLite's "u.email", "u.a, u.b", "index 'name'" or the name of a CHECK."""
+    if isinstance(error, CheckViolation):
+        error.constraint = failed or None
+    elif failed.startswith("index '"):
+        error.constraint = failed[7:-1].replace("''", "'")
+    elif failed:
+        if isinstance(error, UniqueViolation):
+            error.constraint = failed
+        error.table, _, column = failed.partition(", ")[0].rpartition(".")
+        error.column = column if ", " not in failed else None
 
 
 async def _settle[T](future: asyncio.Future[T]) -> asyncio.CancelledError | None:
@@ -165,6 +186,7 @@ class SQLiteConnection:
             self._check_transaction()
             # interrupt() alone cannot wake SQLite's busy handler during a lock wait.
             previous_busy_ms: int | None = None
+            start = time.monotonic()
             self._db.set_progress_handler(lambda: int(cancelled.is_set()), 1000)
             try:
                 if seconds is not None and math.isfinite(seconds) and not _busy_pragma(sql):
@@ -183,7 +205,11 @@ class SQLiteConnection:
                         running = False
             except sqlite3.Error as exc:
                 code = getattr(exc, "sqlite_errorcode", 0)
-                if previous_busy_ms is not None and code == sqlite3.SQLITE_BUSY:
+                # SQLite does not wait where waiting would be a deadlock: no timeout then.
+                waited = (
+                    seconds is not None and time.monotonic() - start >= int(seconds * 1000) / 1000
+                )
+                if previous_busy_ms is not None and code == sqlite3.SQLITE_BUSY and waited:
                     raise QueryTimeout("SQLite lock wait timed out", sql=sql) from None
                 raise _database_error(exc, sql) from None
             except (OverflowError, UnicodeError) as exc:
@@ -422,19 +448,15 @@ class SQLiteConnection:
         # in the same atomic migration batch as copy-and-replace operations.
         option = sqlite3.SQLITE_DBCONFIG_ENABLE_FKEY
         previous = await self._run("PRAGMA foreign_keys", lambda: self._db.getconfig(option))
-
-        async def set_enabled(value: bool) -> None:
-            await self._run("PRAGMA foreign_keys", lambda: self._db.setconfig(option, value))
-
         try:
-            if previous != enabled:
-                await set_enabled(enabled)
+            await self.set_foreign_keys(enabled)
             yield
-        finally:
-            if previous != enabled:
-                await self._finish(
-                    "PRAGMA foreign_keys", lambda: self._db.setconfig(option, previous)
-                )
+        finally:  # always: a PRAGMA in the block may have changed it
+            await self._finish("PRAGMA foreign_keys", lambda: self._db.setconfig(option, previous))
+
+    async def set_foreign_keys(self, enabled: bool) -> None:
+        option = sqlite3.SQLITE_DBCONFIG_ENABLE_FKEY
+        await self._run("PRAGMA foreign_keys", lambda: self._db.setconfig(option, enabled))
 
     async def studio_query(
         self, sql: str, limit: int, readonly: bool
