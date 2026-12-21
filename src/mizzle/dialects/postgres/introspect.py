@@ -735,19 +735,30 @@ async def _normalize_indexes(snapshot: Snapshot, read_back: _ReadBack, version: 
     query = _indexes_query(version).replace(
         "ANY($1::pg_catalog.oid[])", f"ANY(ARRAY[{rel}::pg_catalog.oid])"
     )
+    # Each column with its collation: an expression key on a collated column prints its
+    # COLLATE (M1). A materialized view's columns are those of its query (M2).
+    relations: list[tuple[dict[str, IndexSnap], str]] = []
     for table in snapshot["tables"].values():
         columns = ", ".join(
             f"{quote(c['name'])} {SERIAL_TYPES.get(c['type'], c['type'])}"
+            + (f" COLLATE {quote(collation)}" if (collation := c.get("collation")) else "")
             for c in table["columns"].values()
         )
-        for index in table["indexes"].values():
+        relations.append((table["indexes"], f"({columns})"))
+    relations += [
+        (view["indexes"], f"AS {view['definition']} WITH NO DATA")
+        for view in snapshot.get("views", {}).values()
+        if "indexes" in view
+    ]
+    for indexes, body in relations:
+        for index in indexes.values():
             if "opclasses" not in index and "expression" not in index and index["where"] is None:
                 continue
             temp_index = copy.copy(index)
             temp_index["name"] = f"{_NORM}_index"  # not the table's name
             row = await read_back(
                 [
-                    f"CREATE TEMP TABLE {quote(_NORM)} ({columns})",
+                    f"CREATE TEMP TABLE {quote(_NORM)} {body}",
                     create_index("pg_temp", _NORM, temp_index),
                 ],
                 query,

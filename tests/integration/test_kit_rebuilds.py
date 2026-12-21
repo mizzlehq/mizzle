@@ -1233,3 +1233,50 @@ async def test_renames_onto_names_other_renames_vacate(
     # H17: renames ran in table order, so one took a name before the rename that vacates
     # it: 'relation "ix2" already exists'. A swap goes through a temporary name.
     await migrated(kit_url, before, after, renames=renames)
+
+
+_MV = "table t {\n id serial @id\n name text\n}\nview mv @materialized {\n id integer\n name text\n"
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        'table t {\n id serial @id\n code text @collate("C")\n'
+        ' @@index(lower(code)) @name("t_lower_code")\n}',
+        'table t {\n id serial @id\n code text @collate("dotted.c")\n'
+        ' @@index(lower(code)) @name("t_lower_code")\n}',
+        _MV + ' @@index(id) @where(id > 0) @name("mv_where")\n} as (SELECT id, name FROM t)',
+        _MV + " @@index((name || 'x')) @name(\"mv_expr\")\n} as (SELECT id, name FROM t)",
+        _MV + ' @@index(id DESC) @ops(int4_ops) @name("mv_ops")\n} as (SELECT id, name FROM t)',
+        'table t {\n id serial @id\n code text @collate("C")\n}\n'
+        'view mv @materialized {\n code text\n @@index(lower(code)) @name("mv_lower")\n}'
+        " as (SELECT code FROM t)",
+    ],
+    ids=[
+        "collated-expression",
+        "collation-with-a-dot",
+        "matview-where",
+        "matview-expression",
+        "matview-default-opclass",
+        "matview-collated-expression",
+    ],
+)
+async def test_indexes_the_database_reprints_show_no_drift(kit_url: str, source: str) -> None:
+    # M1: the temporary table lost the column's collation, so an expression key printed
+    # without the COLLATE the real index has. M2: materialized-view indexes were neither
+    # normalized nor compared as table indexes are. Push and doctor saw drift forever.
+    from mizzle.kit.dsl import to_snapshot
+
+    # A dot is part of a collation's name (en_US.utf8), never a schema separator.
+    await execute(kit_url, 'CREATE COLLATION IF NOT EXISTS "dotted.c" FROM "C"')
+    desired = to_snapshot(source)
+    await migrate(kit_url, empty_snapshot("postgresql"), desired)
+    driver = await PostgresDriver.connect(kit_url, pool_size=1)
+    try:
+        async with driver.acquire() as conn:
+            normalized = await dialect.normalize_snapshot(conn, desired)
+    finally:
+        await driver.close()
+    current = await live(kit_url)
+    changes = diff(current, normalized, compare_expressions=False, normalized=True)
+    assert [s.describe() for s in changes] == []
