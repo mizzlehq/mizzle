@@ -192,6 +192,9 @@ plain select. A `transaction_timeout` on a single query is a `QueryTimeout`.
 - Composite columns are shown read-only.
 - A key or filter on an array of a domain compares as the domain type, so the domain's
   check still runs on the value you filter by.
+- The "contains" filter matches a value's PostgreSQL text and the form the grid shows. The
+  whole text of a composite, or of an array with integers past 2^53, may not match: search
+  for a part of it, or use `=`.
 - In the SQL console, rows from `FETCH` on your own cursor are read by the driver, not as
   PostgreSQL text: `infinity` dates and month intervals show as Python values. Select
   such columns `::text` in the cursor's query.

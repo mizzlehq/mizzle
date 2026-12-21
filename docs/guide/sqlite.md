@@ -201,9 +201,14 @@ The grid supports filtering, sorting, editing by primary key and CSV or JSON exp
 The grid shows a blob as hexadecimal with a `\x` prefix. A cell that holds a blob, or
 an empty cell in a `BLOB` column, takes hexadecimal the same way; any other cell keeps
 the text you type. Filters compare a blob by that hexadecimal form. In a column with
-no type or a `BLOB` type, a filter value such as `5` or `1.5` matches number cells by
-value and text cells as text. The grid shows an infinite `REAL` as `inf` or `-inf`, and
-saving that text in a numeric column stores the number again. The "contains"
+no type or a `BLOB` type, and in an `ANY` column of a `STRICT` table, a filter value such
+as `5` or `1.5` matches number cells by value and text cells as text. The grid shows an
+infinite `REAL` as `inf` or `-inf`. Typing that text over a `REAL` cell stores the number,
+as it does in an empty cell of a column declared `REAL`, `FLOAT`, `DOUBLE`, `NUMERIC` or
+`DECIMAL`; anywhere else it stays text. A filter for `inf` matches both. An integer
+column refuses a number outside 64 bits that SQLite would round. A text cell that is not
+valid in the database's encoding shows its bytes as hexadecimal: saving it unchanged
+keeps them, and plain text replaces them. The SQL console cannot show such a cell. The "contains"
 filter ignores case only for ASCII letters, as SQLite's `LIKE` does, so `é` does not
 match `É`. The SQL console, relationship diagram and structure editor use the
 configured SQLite database.

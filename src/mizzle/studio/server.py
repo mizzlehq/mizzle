@@ -234,6 +234,7 @@ class Studio:
     history: list[dict[str, object]] = field(default_factory=list)
     saved: dict[str, str] = field(default_factory=dict)
     state_path: Path | None = None
+    encoding: str = "UTF-8"  # of a SQLite database's text
 
     @property
     def sqlite(self) -> bool:
@@ -241,13 +242,27 @@ class Studio:
 
     def grid_projection(self, table: TableSnap, base: Mapping[str, str]) -> str:
         if self.sqlite:
-            return ", ".join(quote(c) for c in table["columns"])
+            return ", ".join(_sqlite_cell(quote(c)) for c in table["columns"])
         return _row_sql(base, self.text_columns(table))
 
     def grid_row(self, table: TableSnap, row: Row) -> JSON:
         if self.sqlite:
-            return {name: jsonable(v) for name, v in zip(table["columns"], row, strict=True)}
+            cells = self.sqlite_cells(row)
+            return {name: jsonable(v) for name, v in zip(table["columns"], cells, strict=True)}
         return _row_json(cast(str, row[0]))
+
+    def sqlite_cells(self, row: Row) -> list[object]:
+        """The values of cells read through ``_sqlite_cell``."""
+        cells: list[object] = []
+        for v in row:
+            if isinstance(v, bytes):
+                try:
+                    cells.append(v.decode(self.encoding))
+                except UnicodeDecodeError:
+                    cells.append(_BadText(v))
+            else:
+                cells.append(bytes.fromhex(v) if isinstance(v, str) else v)
+        return cells
 
     def pool(self) -> Driver:
         if self.driver is None:
@@ -264,6 +279,8 @@ class Studio:
                     for s in self.schemas
                 ]
                 rows = [] if self.sqlite else await conn.fetch_dicts(_BASE_TYPES, [self.schemas])
+                if self.sqlite:
+                    self.encoding = str((await conn.fetch("PRAGMA encoding", []))[0][0])
             self.tables = {
                 (t["schema"], t["name"]): t for s in snapshots for t in s["tables"].values()
             }
@@ -296,6 +313,11 @@ class Studio:
             table = (await self.load_snapshot(refresh=True)).get(k)
         if table is None:
             raise StudioError(f"unknown table {schema}.{name}", 404)
+        if self.sqlite and table.get("options", {}).get("strict"):
+            # ANY has NUMERIC affinity, but in a STRICT table it has none, like no type at all.
+            return table, {
+                c: "" if t["type"] == "ANY" else t["type"] for c, t in table["columns"].items()
+            }
         return table, {
             c: self.bases.get(k, {}).get(c, t["type"]) for c, t in table["columns"].items()
         }
@@ -551,22 +573,62 @@ def _blob_affinity(base: str) -> bool:
     return "BLOB" in t and not any(s in t for s in ("INT", "CHAR", "CLOB", "TEXT"))
 
 
-def _numeric_affinity(base: str) -> bool:
-    """SQLite's INTEGER, REAL or NUMERIC affinity: these convert text that reads as a number."""
-    t = base.upper()
-    return "INT" in t or not (t == "" or any(s in t for s in ("CHAR", "CLOB", "TEXT", "BLOB")))
+class _BadText(bytes):
+    """A SQLite text cell that is not valid in the database's encoding, as its bytes."""
+
+
+def _sqlite_cell(ref: str) -> str:
+    """A cell as ``Studio.sqlite_cells`` reads it: text as its bytes (the driver fails the whole
+    query on text that does not decode), so a blob as hex to tell the two apart."""
+    return (
+        f"CASE typeof({ref}) WHEN 'text' THEN CAST({ref} AS BLOB)"
+        f" WHEN 'blob' THEN hex({ref}) ELSE {ref} END"
+    )
+
+
+# Declared types an infinite number is at home in. Others have numeric affinity by accident
+# (STRING, TIMESTAMP), and there "Infinity" is text.
+_REAL_TYPE = re.compile(
+    r"(?:REAL|FLOAT[48]?|DOUBLE(?: PRECISION)?|NUMERIC|DEC(?:IMAL)?|NUMBER)(?: ?\(.*\))?",
+    re.IGNORECASE,
+)
+
+
+def _storage(cell: object, base: str) -> str:
+    """The storage class that text typed over a SQLite ``cell`` is read as. An empty cell, or
+    one of a new row, goes by its declared type."""
+    if cell is None:
+        return "blob" if _blob_affinity(base) else "real" if _REAL_TYPE.fullmatch(base) else "text"
+    if isinstance(cell, bytes) and not isinstance(cell, _BadText):
+        return "blob"
+    return "real" if isinstance(cell, float) else "text"
 
 
 _NUMBER = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?")
+_INFINITY = re.compile(r"[+-]?inf(?:inity)?", re.IGNORECASE | re.ASCII)
 
 
 def _number(value: object) -> int | float | None:
-    """A filter's text as the number it reads as, if any."""
-    if not isinstance(value, str) or not _NUMBER.fullmatch(value):
+    """A text as the number SQLite reads it as, if any, or an infinity as the grid shows it."""
+    if not isinstance(value, str) or not (_NUMBER.fullmatch(value) or _INFINITY.fullmatch(value)):
         return None
-    if value.lstrip("+-").isdigit() and -(2**63) <= (n := int(value)) < 2**63:
-        return n
-    return float(value)
+    number = float(value)
+    if value.lstrip("+-").isdigit() and abs(number) <= 2**63:
+        n = int(Decimal(value))  # int() refuses more than 4300 digits, leading zeros too
+        if -(2**63) <= n < 2**63:
+            return n
+    return number
+
+
+def _check_integer(value: str) -> None:
+    """SQLite stores a number outside 64 bits as REAL, rounded. One that a REAL holds, or that
+    is how a REAL cell prints, is stored as typed."""
+    value = value.strip(" \t\n\v\f\r")  # as SQLite's affinity does
+    number = _number(value)
+    if not _NUMBER.fullmatch(value) or not isinstance(number, float) or abs(number) < 2**63:
+        return
+    if math.isinf(number) or Decimal(value) not in (Decimal(number), Decimal(repr(number))):
+        raise StudioError("integer out of range: SQLite integers have 64 bits")
 
 
 def _param(
@@ -575,16 +637,16 @@ def _param(
     value: object,
     base: str,
     sqlite: bool = False,
-    blob: bool = False,
+    storage: str | None = None,
 ) -> str:
     """``value`` cast to ``type_name``: the column's type for a value written,
-    ``_compared_type`` for one compared. ``blob``: the SQLite cell written holds a blob, so
-    ``value`` is its ``\\x`` hex (decided by storage class: SQLite's declared type does not
-    fix it, and the grid shows every blob as hex)."""
+    ``_compared_type`` for one compared. ``storage``: the ``_storage`` of the SQLite cell
+    written. A blob takes its ``\\x`` hex (decided by storage class: SQLite's declared type does
+    not fix it, and the grid shows every blob as hex)."""
     if sqlite:
         if isinstance(value, dict | list):
             value = json.dumps(value)
-        if blob and isinstance(value, str):
+        if storage == "blob" and isinstance(value, str):
             if not value.startswith("\\x"):
                 raise StudioError("enter binary values as hexadecimal with a backslash-x prefix")
             if (value := _hex(value)) is None:
@@ -595,12 +657,10 @@ def _param(
             and value.lower() in ("true", "false")
         ):
             value = value.lower() == "true"
-        if (
-            _numeric_affinity(base)
-            and isinstance(value, str)
-            and value.lower().lstrip("+-") in ("inf", "infinity")
-        ):
+        if storage == "real" and isinstance(value, str) and _INFINITY.fullmatch(value):
             value = float(value)  # the grid shows an infinite REAL as "inf"; affinity keeps text
+        if storage is not None and "INT" in base and isinstance(value, str):
+            _check_integer(value)
         params.append(value)
         return f"?{len(params)}"
     if not _JSON_TYPE.fullmatch(base) and isinstance(value, dict | list):
@@ -641,22 +701,41 @@ def _compare(op: str, ref: str, value: str, ops: Ops | None) -> str:
     return f"NOT ({expr})" if op == "ne" else expr
 
 
+def _composite_value(text: str) -> object:
+    """A composite as the grid shows it (to_jsonb's JSON), or its own text, "(1,2)"."""
+    try:
+        value = cast(object, json.loads(text))
+    except (ValueError, RecursionError):
+        return text
+    return cast(object, value) if isinstance(value, dict | list) else text
+
+
+def _shown(ref: str, base: str) -> str | None:
+    """A PostgreSQL value as the grid shows it, where that is not its text form: a timestamp
+    has a "T", an array is JSON. None for text and for columns shown as their text."""
+    if _EXACT_TEXT.fullmatch(base) or re.fullmatch(r"text|character varying(?:\(\d+\))?", base):
+        return None
+    # to_jsonb() writes "1, 2" where the browser has "1,2", but a float as the grid does.
+    function = "to_jsonb" if base in ("real", "double precision") else "to_json"
+    return f"(pg_catalog.{function}({ref}) OPERATOR(pg_catalog.#>>) '{{}}'::pg_catalog.text[])"
+
+
 def _where(
+    studio: Studio,
     table: TableSnap,
     base: Mapping[str, str],
     filters: list[object],
     params: list[object],
-    ops: Mapping[str, Ops],
-    sqlite: bool = False,
 ) -> str:
+    sqlite, ops = studio.sqlite, studio.operators(table)
     parts: list[str] = []
     for item in filters:
         f = _object(item, "filter")
         column = _column(table, f.get("column"))
         ref = f"t.{quote(column['name'])}"
         op = f.get("op")
+        b = base[column["name"]]
         if isinstance(op, str) and op in _COMPARE:
-            b = base[column["name"]]
             if sqlite:
                 operator = {"eq": "=", "ne": "<>", "lt": "<", "lte": "<=", "gt": ">", "gte": ">="}[
                     op
@@ -665,8 +744,13 @@ def _where(
                     _sqlite_compare(params, ref, operator, f.get("value"), b, from_filter=True)
                 )
                 continue
-            value = _param(params, _compared_type(column, b), f.get("value"), b)
-            parts.append(_compare(op, ref, value, ops.get(column["name"])))
+            given = f.get("value")
+            if isinstance(given, str) and column["name"] in studio.read_only_columns(table):
+                given = _composite_value(given)
+            value = _param(params, _compared_type(column, b), given, b)
+            # point[] has the array operators, but they fail: its elements have none.
+            column_ops = None if _UNSORTABLE.fullmatch(b) else ops.get(column["name"])
+            parts.append(_compare(op, ref, value, column_ops))
         elif op in ("like", "ilike"):
             pattern = _as_text(f.get("value")) or ""
             if sqlite:
@@ -684,7 +768,11 @@ def _where(
             params.append(pattern)
             like = "~~" if op == "like" else "~~*"
             pattern = f"${len(params)}::pg_catalog.text"
-            parts.append(f"{ref}::pg_catalog.text OPERATOR(pg_catalog.{like}) {pattern}")
+            match = f"{ref}::pg_catalog.text OPERATOR(pg_catalog.{like}) {pattern}"
+            grid = _shown(ref, b)
+            if grid and column["name"] not in studio.text_columns(table):
+                match = f"({match} OR {grid} OPERATOR(pg_catalog.{like}) {pattern})"
+            parts.append(match)
         elif op == "is_null":
             parts.append(f"{ref} IS NULL")
         elif op == "is_not_null":
@@ -705,11 +793,13 @@ def _sqlite_compare(
     """``ref <operator> value``. A ``\\x`` hex value is compared as its bytes with a blob cell
     and as text with any other: the grid shows a blob as hex, and text may look the same.
     ``from_filter``: ``value`` is a filter's text, so it also matches a number cell by the number
-    it reads as. A column without numeric or text affinity does not convert it."""
+    it reads as. A column without numeric or text affinity does not convert it, and none
+    converts "inf"."""
     text = _param(params, base, value, base, True)
     if (blob := _hex(value)) is None:
-        number = _number(value) if from_filter and (base == "" or _blob_affinity(base)) else None
-        if number is None:
+        number = _number(value)
+        untyped = from_filter and (base == "" or _blob_affinity(base))
+        if number is None or not (untyped or math.isinf(number)):
             return f"{ref} {operator} {text}"
         params.append(number)
         return (
@@ -743,7 +833,7 @@ def _sqlite_key(value: object) -> JSON:
     # SQLite's declared type does not determine a key's storage class. A
     # blob and its hex display string can both be keys in the same column.
     if isinstance(value, bytes):
-        return {"blob": value.hex()}
+        return {"bad text" if isinstance(value, _BadText) else "blob": value.hex()}
     if isinstance(value, str):
         return {"text": value}
     if isinstance(value, int) and abs(value) > _EXACT_INT:
@@ -763,6 +853,8 @@ def _sqlite_key_value(value: object) -> object:
                     return raw
                 if kind == "blob":
                     return bytes.fromhex(raw)
+                if kind == "bad text":
+                    return _BadText.fromhex(raw)
                 if kind == "integer":
                     return int(raw)
                 if kind == "real" and not math.isnan(number := float(raw)):
@@ -791,8 +883,11 @@ def _key_match(
         to = _compared_type(_column(table, c), base[c])
         ref = f"t.{quote(c)}"
         if sqlite and isinstance(values[c], dict):
-            params.append(_sqlite_key_value(values[c]))
-            parts.append(f"{ref} IS ?{len(params)}")
+            params.append(value := _sqlite_key_value(values[c]))
+            param = f"?{len(params)}"
+            if isinstance(value, _BadText):
+                param = f"CAST({param} AS TEXT)"
+            parts.append(f"{ref} IS {param}")
         elif sqlite:
             parts.append(_sqlite_compare(params, ref, "IS", values[c], base[c]))
         else:
@@ -1078,7 +1173,7 @@ async def list_rows(studio: Studio, request: Request) -> Response:
     if limit < 0 or offset < 0:
         raise StudioError("limit and offset must be >= 0")
     params: list[object] = []
-    where = _where(table, base, filters, params, studio.operators(table), studio.sqlite)
+    where = _where(studio, table, base, filters, params)
     order_sql = _order_sql(table, base, q, studio.sqlite)
     source = f"{_relation(table)} AS t"
     # S7-1: READ ONLY, also in a read-write Studio. Reading a table runs code of the
@@ -1097,7 +1192,8 @@ async def list_rows(studio: Studio, request: Request) -> Response:
     }
     if studio.sqlite and (pk := table["primary_key"]):
         positions = {name: i for i, name in enumerate(table["columns"]) if name in pk["columns"]}
-        result["keys"] = [{name: _sqlite_key(r[i]) for name, i in positions.items()} for r in rows]
+        cells = [studio.sqlite_cells(r) for r in rows]
+        result["keys"] = [{name: _sqlite_key(r[i]) for name, i in positions.items()} for r in cells]
     return JSONResponse(result)
 
 
@@ -1133,7 +1229,7 @@ async def export_rows(studio: Studio, request: Request) -> Response:
     except ValueError as exc:
         raise StudioError(f"bad query parameters: {exc}") from exc
     params: list[object] = []
-    where = _where(table, base, filters, params, studio.operators(table), studio.sqlite)
+    where = _where(studio, table, base, filters, params)
     order_sql = _order_sql(table, base, q, studio.sqlite)
     source = f"{_relation(table)} AS t"
     row = (
@@ -1150,9 +1246,20 @@ async def export_rows(studio: Studio, request: Request) -> Response:
 
     def chunk(batch: Sequence[Row], first: bool) -> bytes:
         if studio.sqlite:
-            batch = [(json.dumps(studio.grid_row(table, r)),) for r in batch]
-        if fmt == "csv":
-            return _csv_chunk(columns, types, batch)
+            cells = [studio.sqlite_cells(r) for r in batch]
+            if fmt == "csv":  # the value, not its declared type, tells a number from text
+                return _csv_chunk(
+                    [_cell(v if isinstance(v, int | float) else jsonable(v), "") for v in r]
+                    for r in cells
+                )
+            # Integers stay numbers of any size, as in PostgreSQL's own JSON.
+            exact = [[v if isinstance(v, int) else jsonable(v) for v in r] for r in cells]
+            batch = [(json.dumps(dict(zip(columns, r, strict=True))),) for r in exact]
+        elif fmt == "csv":
+            named = (cast("Mapping[str, object]", _row_json(cast(str, r[0]))) for r in batch)
+            return _csv_chunk(
+                [_cell(r.get(c), t) for c, t in zip(columns, types, strict=True)] for r in named
+            )
         # The server's own JSON text: exact numbers, nothing re-encoded.
         rows = [cast(str, row[0]).encode() for row in batch]
         return (b"" if first or not rows else b",") + b",".join(rows)
@@ -1199,12 +1306,9 @@ async def export_rows(studio: Studio, request: Request) -> Response:
     return StreamingResponse(rest(), media_type=media, headers=headers)
 
 
-def _csv_chunk(columns: Sequence[str], types: Sequence[str], batch: Sequence[Row]) -> bytes:
+def _csv_chunk(rows: Iterable[Sequence[str]]) -> bytes:
     buffer = io.StringIO()
-    writer = csv.writer(buffer)
-    for row in batch:
-        values = cast("Mapping[str, object]", _row_json(cast(str, row[0])))
-        writer.writerow([_cell(values.get(c), t) for c, t in zip(columns, types, strict=True)])
+    csv.writer(buffer).writerows(rows)
     return buffer.getvalue().encode()
 
 
@@ -1228,7 +1332,7 @@ async def insert_row(studio: Studio, request: Request) -> Response:
                 values[c["name"]],
                 base[c["name"]],
                 studio.sqlite,
-                _blob_affinity(base[c["name"]]),
+                _storage(None, base[c["name"]]),
             )
             for c in columns
         )
@@ -1257,21 +1361,29 @@ async def update_row(studio: Studio, request: Request) -> Response:
     target = f"{_relation(table)} AS t"
     returning = studio.grid_projection(table, base)
     async with studio.pool().acquire() as conn, conn.transaction():
-        blobs = [False] * len(columns)
+        cells: Sequence[object] = [None] * len(columns)
         if studio.sqlite:  # a cell's storage class, not its declared type, says it holds a blob
-            kinds = ", ".join(f"typeof(t.{quote(c['name'])})" for c in columns)
-            found = await conn.fetch(f"SELECT {kinds} FROM {target} WHERE {match}", key_params)
-            if found:
-                blobs = [
-                    k == "blob" or (k == "null" and _blob_affinity(base[c["name"]]))
-                    for c, k in zip(columns, found[0], strict=True)
-                ]
-        sets = ", ".join(
-            f"{quote(c['name'])} = "
-            f"{_param(params, c['type'], values[c['name']], base[c['name']], studio.sqlite, b)}"
-            for c, b in zip(columns, blobs, strict=True)
-        )
-        sql = f"UPDATE {target} SET {sets} WHERE {match} RETURNING {returning}"
+            current = ", ".join(_sqlite_cell(f"t.{quote(c['name'])}") for c in columns)
+            found = await conn.fetch(f"SELECT {current} FROM {target} WHERE {match}", key_params)
+            if not found:
+                raise StudioError("row not found", 404)
+            cells = studio.sqlite_cells(found[0])
+        sets: list[str] = []
+        for c, cell in zip(columns, cells, strict=True):
+            name = quote(c["name"])
+            value, b = values[c["name"]], base[c["name"]]
+            if isinstance(cell, _BadText) and (raw := _hex(value)) is not None:
+                # Shown as its bytes: unchanged it keeps them, and other hex is not its text.
+                if raw != cell:
+                    raise StudioError(
+                        f"{c['name']} holds text that is not valid {studio.encoding}:"
+                        " replace it with plain text, or change its bytes with SQL"
+                    )
+                sets.append(f"{name} = {name}")
+                continue
+            param = _param(params, c["type"], value, b, studio.sqlite, _storage(cell, b))
+            sets.append(f"{name} = {param}")
+        sql = f"UPDATE {target} SET {', '.join(sets)} WHERE {match} RETURNING {returning}"
         rows = await conn.fetch(sql, params)
         _one_row(len(rows))
         if not rows and await conn.fetch(f"SELECT 1 FROM {target} WHERE {match}", key_params):

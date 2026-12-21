@@ -49,6 +49,7 @@ import {
   enteredText,
   type Filter,
   type FilterOp,
+  filterValue,
   formatValue,
   type Row,
   type TableInfo,
@@ -99,12 +100,16 @@ function FilterBar({
   const [op, setOp] = useState<FilterOp>("eq")
   const [value, setValue] = useState("")
   const needsValue = OPS.find((o) => o.value === op)?.needsValue ?? true
-  // S16: escape LIKE wildcards (backslash is the default LIKE escape) so "50%" means 50%.
-  const value_ = op === "ilike" ? `%${value.replace(/[\\%_]/g, "\\$&")}%` : value
 
   const add = () => {
     if (!column || (needsValue && value === "")) return
-    onChange([...filters, needsValue ? { column, op, value: value_ } : { column, op }])
+    const composite = table.read_only?.includes(column)
+    onChange([
+      ...filters,
+      needsValue
+        ? { column, op, value: filterValue(table.columns[column], op, value, composite) }
+        : { column, op },
+    ])
     setValue("")
   }
 

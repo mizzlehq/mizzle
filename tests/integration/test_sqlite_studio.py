@@ -4,6 +4,7 @@ import json
 import sqlite3
 from pathlib import Path
 
+import pytest
 from starlette.testclient import TestClient
 
 from mizzle.sqlite import SQLiteDialect
@@ -546,3 +547,165 @@ def test_sqlite_studio_rebuild_keeps_views_and_triggers(tmp_path: Path) -> None:
         db.execute("INSERT INTO log(msg) VALUES ('two')")
         db.execute("UPDATE v SET title = 'three'")
         assert db.execute("SELECT * FROM v").fetchall() == [(1, "three")]
+
+
+def grid(tmp_path: Path, sql: str) -> tuple[TestClient, Path]:
+    path = tmp_path / "grid.db"
+    with sqlite3.connect(path) as db:
+        db.executescript(sql)
+    db.close()
+    return client(path), path
+
+
+def matching(c: TestClient, column: str, op: str, value: str) -> list[int]:
+    filters = json.dumps([{"column": column, "op": op, "value": value}])
+    answer = c.get(ROWS, params={"filters": filters, "order": "id"})
+    assert answer.status_code == 200, answer.text
+    return [row["id"] for row in answer.json()["rows"]]
+
+
+def save(c: TestClient, row: int, **values: object) -> int:
+    return c.patch(ROWS, json={"key": {"id": row}, "values": values}).status_code
+
+
+def test_sqlite_grid_keeps_infinity_text(tmp_path: Path) -> None:
+    c, path = grid(
+        tmp_path,
+        "CREATE TABLE items(id INTEGER PRIMARY KEY, s STRING, e TIMESTAMP, r REAL, u);"
+        "INSERT INTO items VALUES (1, 'Infinity', 'infinity', 9e999, 9e999),"
+        "(2, 'inf', 'x', NULL, 'inf'), (3, 9e999, 9e999, -9e999, 1);",
+    )
+    with c:
+        assert matching(c, "s", "eq", "Infinity") == [1, 3]
+        assert matching(c, "s", "eq", "inf") == [2, 3]
+        assert matching(c, "e", "eq", "infinity") == [1, 3]
+        assert matching(c, "u", "eq", "inf") == [1, 2]
+        assert matching(c, "r", "lt", "inf") == [3]
+        for row in c.get(ROWS, params={"order": "id"}).json()["rows"][:2]:
+            assert save(c, row["id"], s=row["s"], e=row["e"]) == 200
+        assert save(c, 2, r="inf") == 200  # an empty cell goes by its declared type
+        assert c.post(ROWS, json={"values": {"s": "Infinity", "r": "-inf"}}).status_code == 201
+        # Neither a number nor an infinity: ordinary text.
+        for text in ("+-inf", "--inf", "\u0131nf"):
+            assert save(c, 3, r=text) == 200
+            assert matching(c, "r", "eq", text) == [3]
+    with sqlite3.connect(path) as db:
+        inf = float("inf")
+        assert db.execute("SELECT s, e, r, u FROM items ORDER BY id").fetchall() == [
+            ("Infinity", "infinity", inf, inf),
+            ("inf", "x", inf, "inf"),
+            (inf, inf, "\u0131nf", 1),
+            ("Infinity", None, -inf, None),
+        ]
+    db.close()
+
+
+def test_sqlite_grid_strict_any_has_no_affinity(tmp_path: Path) -> None:
+    c, path = grid(
+        tmp_path,
+        "CREATE TABLE items(id INTEGER PRIMARY KEY, a ANY) STRICT;"
+        "INSERT INTO items VALUES (1, 5), (2, '5'), (3, 7), (4, 'inf'), (5, 9e999);",
+    )
+    with c:
+        assert matching(c, "a", "eq", "5") == [1, 2]
+        assert matching(c, "a", "eq", "7") == [3]
+        assert matching(c, "a", "gt", "6") == [3, 4, 5]
+        assert matching(c, "a", "lt", "6") == [1, 2]
+        assert matching(c, "a", "eq", "inf") == [4, 5]
+        assert save(c, 4, a="inf") == 200
+    with sqlite3.connect(path) as db:
+        assert db.execute("SELECT typeof(a) FROM items WHERE id = 4").fetchone() == ("text",)
+    db.close()
+
+
+def test_sqlite_grid_filters_by_very_long_numbers(tmp_path: Path) -> None:
+    c, _ = grid(
+        tmp_path,
+        "CREATE TABLE items(id INTEGER PRIMARY KEY, u); INSERT INTO items VALUES (1, 5);",
+    )
+    with c:
+        assert matching(c, "u", "lt", "1" * 5000) == [1]
+        assert matching(c, "u", "eq", "0" * 5000 + "5") == [1]
+
+
+def test_sqlite_grid_refuses_integers_sqlite_would_round(tmp_path: Path) -> None:
+    c, path = grid(
+        tmp_path,
+        "CREATE TABLE items(id INTEGER PRIMARY KEY, n BIGINT, r REAL, t TEXT);"
+        "INSERT INTO items(id, n) VALUES (1, 1), (2, 1.2345678901234567e19);",
+    )
+    big = "99999999999999999999"
+    with c:
+        for text in (big, "-" + big, f" {big} ", "9223372036854775809", "1e999"):
+            assert save(c, 1, n=text) == 400, text
+        refused = c.post(ROWS, json={"values": {"n": big}})
+        assert refused.status_code == 400
+        assert "out of range" in refused.json()["error"]
+        assert matching(c, "n", "lt", big) == [1, 2]  # a filter may go past the range
+        assert save(c, 1, r=big, t=big) == 200
+        assert save(c, 2, n="12345678901234567000") == 200  # how a browser prints this REAL
+        # Stored exactly, as an integer or as a REAL.
+        for text in ("9223372036854775807", "-9223372036854775808", str(2**64), "1e3"):
+            assert save(c, 1, n=text) == 200, text
+            with sqlite3.connect(path) as db:
+                [stored] = db.execute("SELECT n FROM items WHERE id = 1").fetchone()
+            db.close()
+            assert stored == int(float(text) if "e" in text else text)
+
+
+def test_sqlite_export_tells_numbers_from_text(tmp_path: Path) -> None:
+    c, _ = grid(
+        tmp_path,
+        "CREATE TABLE items(id INTEGER PRIMARY KEY, a INT, b DOUBLE, u, d DATE);"
+        "INSERT INTO items VALUES (1, -9223372036854775807, -9e999, -5, '-2+3'),"
+        "(2, '=1+1', '@x', '-5', x'2d35');",
+    )
+    with c:
+        export = "/api/tables/main/items/export"
+        assert c.get(export).text.splitlines() == [
+            "id,a,b,u,d",
+            "1,-9223372036854775807,-inf,-5,'-2+3",
+            r"2,'=1+1,'@x,'-5,\x2d35",
+        ]
+        first = c.get(export, params={"format": "json"}).json()[0]
+        assert first == {"id": 1, "a": -(2**63) + 1, "b": "-inf", "u": -5, "d": "-2+3"}
+
+
+@pytest.mark.parametrize("encoding", ["UTF-8", "UTF-16le", "UTF-16be"])
+def test_sqlite_grid_shows_text_that_does_not_decode(tmp_path: Path, encoding: str) -> None:
+    bad = {"UTF-8": "ff41", "UTF-16le": "00d8", "UTF-16be": "d800"}[encoding]
+    c, path = grid(
+        tmp_path,
+        f"PRAGMA encoding = '{encoding}'; CREATE TABLE items(id INTEGER PRIMARY KEY, s TEXT, b);"
+        f"INSERT INTO items VALUES (1, 'é😀', x'{bad}'), (2, CAST(x'{bad}' AS TEXT), '');",
+    )
+    with c:
+        rows = c.get(ROWS, params={"order": "id"}).json()["rows"]
+        assert rows == [
+            {"id": 1, "s": "é😀", "b": rf"\x{bad}"},
+            {"id": 2, "s": rf"\x{bad}", "b": ""},
+        ]
+        assert c.get("/api/tables/main/items/export").status_code == 200
+        for row in rows:  # saved back unchanged, every cell keeps its bytes
+            assert save(c, row["id"], s=row["s"], b=row["b"]) == 200
+        assert save(c, 2, s=r"\xff42") == 400
+        with sqlite3.connect(path) as db:
+            stored = "SELECT typeof(s), hex(CAST(s AS BLOB)), typeof(b) FROM items ORDER BY id"
+            assert db.execute(stored).fetchall()[1] == ("text", bad.upper(), "text")
+        db.close()
+        assert save(c, 2, s="good") == 200
+        assert matching(c, "s", "eq", "good") == [2]
+
+
+def test_sqlite_grid_keys_with_text_that_does_not_decode(tmp_path: Path) -> None:
+    c, _ = grid(
+        tmp_path,
+        "CREATE TABLE items(id TEXT PRIMARY KEY, s TEXT);"
+        "INSERT INTO items VALUES (CAST(x'ff41' AS TEXT), 'text'), (x'ff41', 'blob');",
+    )
+    with c:
+        keys = c.get(ROWS).json()["keys"]
+        saved = [c.patch(ROWS, json={"key": k, "values": {"s": "x"}}) for k in keys]
+        assert [r.status_code for r in saved] == [200, 200]
+        assert c.request("DELETE", ROWS, json={"keys": keys[:1]}).json() == {"deleted": 1}
+        assert c.get(ROWS).json()["keys"] == keys[1:]
