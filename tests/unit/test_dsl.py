@@ -1205,3 +1205,60 @@ def test_sqlite_refuses_postgresql_features_at_their_line(source: str, message: 
 def test_sqlite_takes_a_btree_index_by_name() -> None:
     source = "table t {\n  a int\n  @@index(a) @using(btree)\n}"
     assert to_snapshot(source, dialect="sqlite")["tables"]["main.t"]["indexes"]
+
+
+@pytest.mark.parametrize(
+    "source, message",
+    [
+        (
+            "table t @storage(strict: true) {\n  id int @id\n  flag bool\n}",
+            "x.mizzle:3: table 't' column 'flag': SQLite STRICT tables require native storage",
+        ),
+        (
+            "table t @storage(without_rowid: true) {\n  id int\n}",
+            "x.mizzle:1: table 't': SQLite WITHOUT ROWID requires a primary key",
+        ),
+        (
+            "table t {\n  id serial\n  b int @id\n}",
+            "x.mizzle:2: table 't' column 'id': SQLite serial() requires a single-column",
+        ),
+        (
+            "table t @storage(without_rowid: true) {\n  id serial @id\n}",
+            "x.mizzle:2: table 't' column 'id': SQLite WITHOUT ROWID cannot use AUTOINCREMENT",
+        ),
+        ("table t @storage(strict: false) {\n  id int @id\n}", "x.mizzle:1: table 't': SQLite"),
+    ],
+)
+def test_sqlite_table_errors_name_their_line(source: str, message: str) -> None:
+    # L2: SQLite's CREATE TABLE checks had no file, line, table or column.
+    with pytest.raises(SchemaError) as exc:
+        to_snapshot(source, "x.mizzle", dialect="sqlite")
+    assert str(exc.value).startswith(message)
+
+
+def test_sqlite_takes_btree_in_any_case() -> None:
+    # L4: @using(BTREE) was refused as PostgreSQL only.
+    source = "table t {\n  a int\n  @@index(a) @using( BTREE )\n}"
+    assert to_snapshot(source, dialect="sqlite")["tables"]["main.t"]["indexes"]
+
+
+@pytest.mark.parametrize(
+    "keys, expected",
+    [
+        ("lower(a) DESC /* why */", "lower(a) text_pattern_ops DESC /* why */"),
+        ("lower(a) /* x */ DESC", "lower(a) /* x */ text_pattern_ops DESC"),
+        ("lower(a) DESC -- why\n", "lower(a) text_pattern_ops DESC"),
+        ("coalesce(a, '/* -- */')", "coalesce(a, '/* -- */') text_pattern_ops"),
+    ],
+)
+def test_ops_go_before_a_trailing_comment(keys: str, expected: str) -> None:
+    # L5: the operator class went after a trailing /* */ comment.
+    source = f'table t {{\n  a text\n  @@index({keys}) @ops(text_pattern_ops) @name("x")\n}}'
+    assert to_snapshot(source)["tables"]["public.t"]["indexes"]["x"].get("expression") == expected
+
+
+@pytest.mark.parametrize("default", ["NULL", "null"])
+def test_enum_default_null_is_sql(default: str) -> None:
+    # L6: @default(NULL) on an enum column was checked as a label.
+    source = f"enum mood {{ happy, sad }}\ntable t {{\n  m mood? @default({default})\n}}"
+    assert to_snapshot(source)["tables"]["public.t"]["columns"]["m"]["default"] == default

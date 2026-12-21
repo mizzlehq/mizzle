@@ -401,3 +401,25 @@ def test_inline_column_definition_precedes_a_table_with_the_same_name() -> None:
     line = "table t { users int }"
     found = _definition("table users { id int }\n" + line, 1, line.index("users") + 1)
     assert found is not None and found["start"] == {"line": 1, "character": line.index("users")}
+
+
+def test_sqlite_completion_leaves_out_postgresql_only_items() -> None:
+    # L3: a SQLite project was offered enum, role, @identity, @using(gin), ...
+    from unittest.mock import patch
+
+    from mizzle.kit.lsp import _completion
+
+    def labels(text: str) -> set[str]:
+        lines = text.split("\n")
+        found = _completion(text, len(lines) - 1, len(lines[-1]))
+        return {cast(str, item["label"]) for item in found}
+
+    with patch("mizzle.kit.lsp._dialect", return_value="sqlite"):
+        assert labels("") == {"table", "view"}
+        assert labels("table t @") == {"storage"}
+        column = labels("table t {\n  a text @")
+        assert {"default", "collate", "on_delete"} <= column
+        assert not column & {"identity", "comment", "not_valid"}
+        assert labels("table t {\n  @@index(a) @") == {"name", "unique", "where"}
+        assert labels("table t {\n  @@index(a) @using(") == {"btree"}
+        assert not labels("table t {\n  @@") & {"rls", "policy"}

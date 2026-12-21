@@ -435,6 +435,13 @@ def _completion(text: str, line: int, character: int) -> list[Json]:
             depth = 1
             toks = toks[brace + 1 :]
 
+    sqlite = outline.dialect == "sqlite"
+
+    def attributes(names: Iterable[str], kind: str) -> list[Json]:
+        """Leave out what SQLite refuses in a SQLite project."""
+        refused = dsl._NOT_SQLITE.get(kind, set[str]()) if sqlite else set[str]()  # pyright: ignore[reportPrivateUsage]
+        return _items((a for a in names if a not in refused), _PROPERTY)
+
     def columns_of(key: _Key) -> list[Json]:
         return _items((c for t, c in outline.columns if t == key), _FIELD)
 
@@ -459,7 +466,7 @@ def _completion(text: str, line: int, character: int) -> list[Json]:
             choices: dict[str, Iterable[str]] = {
                 "on_delete": dsl._ACTIONS,  # pyright: ignore[reportPrivateUsage]
                 "on_update": dsl._ACTIONS,  # pyright: ignore[reportPrivateUsage]
-                "using": _INDEX_METHODS,
+                "using": ("btree",) if sqlite else _INDEX_METHODS,
                 "for": dsl._COMMANDS,  # pyright: ignore[reportPrivateUsage]
                 "check_option": ("local", "cascaded"),
                 "identity": ("always", "by_default"),
@@ -487,22 +494,22 @@ def _completion(text: str, line: int, character: int) -> list[Json]:
         return columns_of(name) + _items(schema_tables, _CLASS)
     if last == "@@" and statement in ("table", "view") and depth == 1:
         rules = dsl._DIRECTIVES if statement == "table" else dsl._VIEW_DIRECTIVES  # pyright: ignore[reportPrivateUsage]
-        return _items(rules, _PROPERTY)
+        return _items((r for r in rules if not (sqlite and r in ("rls", "policy"))), _PROPERTY)
     if last == "@":
         if len(toks) > 1 and toks[0][1] == "@@":
-            return _items(dsl._DIRECTIVES.get(toks[1][1], ()), _PROPERTY)  # pyright: ignore[reportPrivateUsage]
+            return attributes(dsl._DIRECTIVES.get(toks[1][1], ()), toks[1][1])  # pyright: ignore[reportPrivateUsage]
         if depth == 0:
             attrs = {
                 "table": dsl._TABLE_ATTRS,  # pyright: ignore[reportPrivateUsage]
                 "view": dsl._VIEW_ATTRS,  # pyright: ignore[reportPrivateUsage]
                 "role": dsl._ROLE_ATTRS,  # pyright: ignore[reportPrivateUsage]
             }
-            return _items(attrs.get(statement, ()), _PROPERTY)
+            return attributes(attrs.get(statement, ()), statement)
         if depth == 1 and statement in ("table", "view"):
-            return _items(dsl._COLUMN_ATTRS, _PROPERTY)  # pyright: ignore[reportPrivateUsage]
+            return attributes(dsl._COLUMN_ATTRS, "column")  # pyright: ignore[reportPrivateUsage]
         return []
     if depth == 0 and not toks:
-        return _items(_KEYWORDS, _KEYWORD)
+        return _items(_KEYWORDS[:2] if sqlite else _KEYWORDS, _KEYWORD)
     if (
         depth == 1
         and statement in ("table", "view")

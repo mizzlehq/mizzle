@@ -696,7 +696,9 @@ class _Builder:
 
         def refuse(attrs: _Attrs, kind: str, line: int) -> None:
             bad = [a for a in attrs if a in _NOT_SQLITE.get(kind, ())]
-            if bad := [a for a in bad if (a, attrs[a]) != ("using", "btree")]:
+            if bad := [
+                a for a in bad if (a, (attrs[a] or "").strip().lower()) != ("using", "btree")
+            ]:
                 raise self.error(line, f"@{bad[0]} is PostgreSQL only, not SQLite")
 
         for spec in self.specs.values():
@@ -715,6 +717,38 @@ class _Builder:
                 if d.kind in ("rls", "policy"):
                     raise self.error(d.line, f"@@{d.kind}: SQLite has no row-level security")
                 refuse(d.attrs, d.kind, d.line)
+
+    def check_sqlite_tables(self, snapshot: Snapshot) -> None:
+        """What SQLite's CREATE TABLE refuses, at its table or column line: the same
+        checks in dialects/sqlite/ddl.py name neither."""
+        native = ("INTEGER", "INTEGER AUTOINCREMENT", "INT", "TEXT", "BLOB", "REAL", "ANY")
+        for key, spec in self.specs.items():
+            table = snapshot["tables"][f"main.{spec.name}"]
+            flags, pk = table.get("options", {}), table["primary_key"]
+            at, where = spec.at.get("storage", spec.line), f"table {key!r}"
+            if any(v != "true" for v in flags.values()):
+                raise self.error(
+                    at, f"{where}: SQLite storage takes strict: true, without_rowid: true"
+                )
+            if "without_rowid" in flags and not pk:
+                raise self.error(at, f"{where}: SQLite WITHOUT ROWID requires a primary key")
+            for c in spec.columns:
+                declared = table["columns"][c.name]["type"]
+                column = f"{where} column {c.name!r}"
+                if declared == "INTEGER AUTOINCREMENT" and (not pk or pk["columns"] != [c.name]):
+                    raise self.error(
+                        c.line, f"{column}: SQLite serial() requires a single-column primary key"
+                    )
+                if declared == "INTEGER AUTOINCREMENT" and "without_rowid" in flags:
+                    raise self.error(
+                        c.line, f"{column}: SQLite WITHOUT ROWID cannot use AUTOINCREMENT"
+                    )
+                if "strict" in flags and declared not in native:
+                    raise self.error(
+                        c.line,
+                        f"{column}: SQLite STRICT tables require native storage types,"
+                        f" not {declared}",
+                    )
 
     def build(self) -> tuple[list[type[Table]], list[SchemaObject]]:
         if self.sqlite:
@@ -1034,7 +1068,12 @@ class _Builder:
         return col
 
     def default(self, c: _Column, raw: str) -> ExprBase | enum.StrEnum:
-        if self.is_enum(c) and not c.array and re.fullmatch(rf"\w+|{_TEXT}|'(?:[^']|'')*'", raw):
+        if (
+            self.is_enum(c)
+            and not c.array
+            and raw.upper() != "NULL"  # SQL, not a label
+            and re.fullmatch(rf"\w+|{_TEXT}|'(?:[^']|'')*'", raw)
+        ):
             cls = self.enums[c.enum_key][0]
             if raw[0] == "'":  # 'text' as SQL writes it
                 value = raw[1:-1].replace("''", "'")
@@ -1111,6 +1150,15 @@ def _builtin(type_name: str, args: list[int], name: str | None) -> Column[object
 
 
 _DIRECTION = re.compile(r"((?:\s+(?:ASC|DESC))?(?:\s+NULLS\s+(?:FIRST|LAST))?)$", re.I)
+
+
+def _with_opclass(key: str, opclass: str, path: str, line: int) -> str:
+    """``lower(a) DESC /* why */`` -> ``lower(a) text_pattern_ops DESC /* why */``: the
+    operator class before ASC/DESC/NULLS, which come before any trailing comment."""
+    toks = _Parser(key, path, line, depth=1).toks[:-1]
+    code = [t for t in toks if not t.text.startswith("/*")]
+    end = code[-1].end if code else len(key)
+    return _DIRECTION.sub(rf" {opclass}\1", key[:end], 1) + key[end:]
 
 
 def _index_keys(text: str, path: str, line: int) -> list[str]:
@@ -1217,7 +1265,7 @@ class _Maker:
             keys = _index_keys(d.keys, b.path, d.at[""])
             per_key = item.opclasses(len(keys))
             keyed = [
-                _DIRECTION.sub(rf" {o}\1", k, 1) if o else k
+                _with_opclass(k, o, b.path, d.at[""]) if o else k
                 for k, o in zip(keys, per_key, strict=True)
             ]
             item = item.using(item.method or "btree").on(*map(sql, keyed))
@@ -1270,6 +1318,7 @@ def to_snapshot(text: str, path: str = "schema.mizzle", *, dialect: str = "postg
             from mizzle.dialects.sqlite.ddl import create_statements
 
             snapshot = build_snapshot(tables, SQLiteDialect(), objects=objects)
+            builder.check_sqlite_tables(snapshot)
             create_statements(snapshot)
             return snapshot
         return build_snapshot(tables, PostgresDialect(), objects=objects)
