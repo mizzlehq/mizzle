@@ -384,3 +384,20 @@ def test_editor_positions_respect_all_line_endings() -> None:
         assert _definition(changed, 2, 23) == _definition(text, 2, 23)
         assert _completion(changed, 2, 22) == _completion(text, 2, 22)
         assert _format(URI, changed) is not None
+
+
+def test_inline_table_body_has_the_same_completions_as_a_new_line() -> None:
+    from mizzle.kit.lsp import _completion
+
+    for fragment in ("id ", "id int @", "@@", "@@index(id) @", "name text @default("):
+        inline = "table t { " + fragment
+        multiline = "table t {\n" + fragment
+        assert _completion(inline, 0, len(inline)) == _completion(multiline, 1, len(fragment))
+
+
+def test_inline_column_definition_precedes_a_table_with_the_same_name() -> None:
+    from mizzle.kit.lsp import _definition
+
+    line = "table t { users int }"
+    found = _definition("table users { id int }\n" + line, 1, line.index("users") + 1)
+    assert found is not None and found["start"] == {"line": 1, "character": line.index("users")}

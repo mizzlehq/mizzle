@@ -335,7 +335,7 @@ def _definition(text: str, line: int, character: int) -> Json | None:
             if ref_first > 0 and toks[ref_first - 1][1] == "->":  # -> users(id, ...)
                 ref = [_word(t) for t in toks[ref_first : ref_last + 1 : 2]]
                 table = outline.key(ref)
-        in_type = opened is None and at > 0  # a column's type: an enum (or a table)
+        in_type = opened is None and at > 0 and toks[at - 1][1] != "{"
         if in_type:
             found = names.get(outline.key(parts)) or columns.get((table, word))
         else:  # in ( ), or a column's own name
@@ -426,6 +426,13 @@ def _completion(text: str, line: int, character: int) -> list[Json]:
     outline = _outline(lines)
     depth, table, statement = outline.depth[line], outline.owner[line], outline.statement[line]
     toks = _tokens(before)
+    # The outline records depth at the start of a line. A column or directive
+    # can begin immediately after the opening brace on the header itself.
+    if depth == 0 and statement in ("table", "view"):
+        brace = next((i for i, t in enumerate(toks) if t[1] == "{"), None)
+        if brace is not None:
+            depth = 1
+            toks = toks[brace + 1 :]
 
     def columns_of(key: _Key) -> list[Json]:
         return _items((c for t, c in outline.columns if t == key), _FIELD)
@@ -481,9 +488,8 @@ def _completion(text: str, line: int, character: int) -> list[Json]:
         rules = dsl._DIRECTIVES if statement == "table" else dsl._VIEW_DIRECTIVES  # pyright: ignore[reportPrivateUsage]
         return _items(rules, _PROPERTY)
     if last == "@":
-        line_toks = _tokens(src)
-        if len(line_toks) > 1 and line_toks[0][1] == "@@":
-            return _items(dsl._DIRECTIVES.get(line_toks[1][1], ()), _PROPERTY)  # pyright: ignore[reportPrivateUsage]
+        if len(toks) > 1 and toks[0][1] == "@@":
+            return _items(dsl._DIRECTIVES.get(toks[1][1], ()), _PROPERTY)  # pyright: ignore[reportPrivateUsage]
         if depth == 0:
             attrs = {
                 "table": dsl._TABLE_ATTRS,  # pyright: ignore[reportPrivateUsage]
