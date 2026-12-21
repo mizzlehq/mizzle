@@ -18,7 +18,7 @@ classifiers = [
 readme = "README.md"
 requires-python = ">=3.12"
 license = "MIT"
-dependencies = ["asyncpg>=0.30"]
+dependencies = ["asyncpg>=0.32"]  # older ones refuse the cursor stream() opens
 
 [project.urls]
 Homepage = "https://github.com/mizzlehq/mizzle"

@@ -109,6 +109,8 @@
 - Fixed: settings changed by one migration no longer reach the next; views are
   created in the right order; empty chunks and a byte order mark are skipped.
 - Fixed: long conditions and unions built in a loop work.
+- Fixed: mizzle now needs asyncpg 0.32 or newer: `stream()` failed with older
+  versions.
 
 ## 0.4.2
 
