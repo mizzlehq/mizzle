@@ -24,6 +24,15 @@ _TOKEN = re.compile(
 )
 
 
+def standalone_comments(text: str) -> Iterator[tuple[int, int]]:
+    """Whole-line comments outside SQLite strings and quoted identifiers."""
+    for match in _TOKEN.finditer(text):
+        if match[0].startswith("--"):
+            start = text.rfind("\n", 0, match.start()) + 1
+            if not text[start : match.start()].strip():
+                yield start, match.end()
+
+
 def numbered_parameters(sql: str) -> str:
     """SQLite treats $2 as a name, assigned a slot by order of appearance."""
 

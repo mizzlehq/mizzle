@@ -734,3 +734,30 @@ class Other(Table, name="{prefix}_USERS"):
     with sqlite3.connect(tmp_path / "data.db") as db:
         assert db.execute("SELECT email FROM users").fetchall() == [("ada",)]
         assert db.execute(f"SELECT id FROM {prefix}_users").fetchall() == [(5,)]
+
+
+@pytest.mark.parametrize("command", ["seed", "migrate"])
+def test_sqlite_directives_inside_quoted_names(tmp_path: Path, command: str) -> None:
+    cli(tmp_path, "init", "--dialect", "sqlite")
+    if command == "seed":
+        script = tmp_path / "seeds" / "names.sql"
+        script.parent.mkdir()
+    else:
+        cli(tmp_path, "generate", "--custom", "--name", "names")
+        script = next((tmp_path / "migrations").glob("*names/migration.sql"))
+    script.write_text(
+        "CREATE TABLE names(`name\n-- mizzle:breakpoint\nend` TEXT, "
+        "[other\n-- mizzle:no-transaction\nend] TEXT);\n"
+        "-- mizzle:breakpoint\nINSERT INTO names VALUES ('ok', 'too');"
+    )
+    cli(tmp_path, command)
+    with sqlite3.connect(tmp_path / "data.db") as conn:
+        assert conn.execute("SELECT * FROM names").fetchall() == [("ok", "too")]
+
+
+def test_sqlite_dry_run_rejects_nontransactional_migration(tmp_path: Path) -> None:
+    cli(tmp_path, "init", "--dialect", "sqlite")
+    cli(tmp_path, "generate", "--custom", "--name", "bad")
+    script = next((tmp_path / "migrations").glob("*bad/migration.sql"))
+    script.write_text("-- mizzle:no-transaction\nCREATE TABLE bad(n);")
+    assert "transactional" in cli(tmp_path, "migrate", "--dry-run", fails=True)

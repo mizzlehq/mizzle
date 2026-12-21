@@ -1199,3 +1199,10 @@ def test_repair_will_not_modify_unknown_journal_version(tmp_path: Path, version:
     with pytest.raises(MigrationError, match="version"):
         directory.repair()
     assert directory.journal_path.read_text() == json.dumps(journal)
+
+
+def test_migration_with_invalid_utf8_names_the_file(tmp_path: Path) -> None:
+    migration = Migration(index=1, name="0001_bad", path=tmp_path)
+    migration.sql_path.write_bytes(b"SELECT '\xff'")
+    with pytest.raises(MigrationError, match=r"migration\.sql.*UTF-8"):
+        migration.statements()

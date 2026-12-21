@@ -98,10 +98,15 @@ def resolve_target(migrations: list[Migration], target: str) -> int:
     for migration in migrations:
         if migration.name == target:
             return migration.index
-    if target.isdigit():
-        for migration in migrations:
-            if migration.index == int(target):
-                return migration.index
+    if target.isdecimal():
+        try:
+            index = int(target)
+        except ValueError:  # beyond Python's decimal conversion limit
+            pass
+        else:
+            for migration in migrations:
+                if migration.index == index:
+                    return migration.index
     raise MigrationError(f"no migration matches --to {target!r}")
 
 
@@ -252,6 +257,8 @@ async def run_migrations(
     async with driver.acquire() as conn, migration_lock(conn, dialect, lock_timeout):
         await dialect.ensure_migrations_table(conn, schema)
         applied = await dialect.applied_migrations(conn, schema)
+        # Validate the entire plan before replacing any applied history.
+        pending = pending_migrations(migrations, applied, target, dialect=dialect.name)
         # A squashed migration whose replaced names are all applied is already in
         # effect: replace those names with the squashed one in the history.
         for migration in migrations:
@@ -264,16 +271,13 @@ async def run_migrations(
                     for old in migration.supersedes:
                         await conn.execute(*dialect.forget_migration(schema, old))
                     await conn.execute(*record)
-                for old in migration.supersedes:
-                    applied.pop(old, None)
-                applied[migration.name] = digest
         done: list[str] = []
         previous = {b.name: a for a, b in pairwise(migrations)}
-        for migration in pending_migrations(migrations, applied, target, dialect=dialect.name):
+        for migration in pending:
             if on_apply is not None:
                 on_apply(migration)
             record = dialect.record_migration(schema, migration.name, migration.hash())
-            statements = migration.statements()
+            statements = migration.statements(dialect.name)
             if await baseline_present(conn, dialect, migration):
                 statements = []  # pulled from this database: only recorded (K7)
             elif dialect.name == "sqlite" and not migration.custom and migration.name in previous:

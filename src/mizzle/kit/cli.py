@@ -32,6 +32,7 @@ from mizzle.kit.journal import (
     Migration,
     MigrationsDir,
     comment,
+    decode_sql,
     format_sql,
     parse_sql,
     slugify,
@@ -262,7 +263,7 @@ def cmd_generate(config: Config, args: Args) -> int:
         if args.template:
             template = Path(args.template)
             try:
-                header = template.read_text(encoding="utf-8")
+                header = decode_sql(template.read_bytes(), template)
             except OSError as exc:
                 raise MigrationError(f"cannot read --template {template}: {exc}") from exc
         else:
@@ -482,7 +483,11 @@ def cmd_reset(config: Config, args: Args) -> int:
     # The migrations before the first one that cannot run in a transaction re-run in the
     # same transaction as the drops; the rest run after it commits (B51).
     first = next(
-        (i for i, m in enumerate(migrations) if not all(s.transactional for s in m.statements())),
+        (
+            i
+            for i, m in enumerate(migrations)
+            if not all(s.transactional for s in m.statements(directory.dialect))
+        ),
         len(migrations),
     )
     one_transaction = first == len(migrations)
@@ -538,7 +543,7 @@ def cmd_reset(config: Config, args: Args) -> int:
                     config.migrations_schema, migration.name, migration.hash()
                 )
                 await apply_statements(
-                    conn, migration.statements(), record, custom=migration.custom
+                    conn, migration.statements(dialect.name), record, custom=migration.custom
                 )
 
             try:
@@ -640,7 +645,9 @@ def cmd_seed(config: Config, _args: Args) -> int:
         async with driver.acquire() as conn:
             for script in scripts:
                 print(f"Seeding {script.name}")
-                await apply_statements(conn, parse_sql(script.read_text(encoding="utf-8")))
+                await apply_statements(
+                    conn, parse_sql(decode_sql(script.read_bytes(), script), config.dialect_name)
+                )
         return len(scripts)
 
     count = asyncio.run(_with_driver(config, run))
@@ -793,7 +800,8 @@ def _hand_written(directory: MigrationsDir) -> list[str]:
     return [
         m.name
         for entry, m in zip(directory.journal()["entries"], directory.migrations(), strict=True)
-        if _edited(entry, m) or ((m.custom or entry["hash"] == _CUSTOM_HASH) and m.statements())
+        if _edited(entry, m)
+        or ((m.custom or entry["hash"] == _CUSTOM_HASH) and m.statements(directory.dialect))
     ]
 
 

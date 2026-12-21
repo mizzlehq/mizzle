@@ -2316,3 +2316,22 @@ async def test_reset_refuses_a_target_a_connection_service_picks(
     monkeypatch.setenv("DATABASE_URL", "postgresql://u:pw@db.internal:6543/appdb")
     assert await cli("reset", "--force") == 1
     assert "db.internal:6543/appdb" in capsys.readouterr().err
+
+
+async def test_invalid_migrate_target_does_not_rewrite_squashed_history(
+    project: Path, kit_url: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert await cli("generate") == 0
+    rewrite_schema(project, WITH_AGE, monkeypatch)
+    assert await cli("generate") == 0
+    assert await cli("migrate") == 0
+    assert await cli("squash") == 0
+    conn = await asyncpg.connect(kit_url)
+    history = "SELECT name, hash FROM public.__mizzle_migrations ORDER BY id"
+    try:
+        before = await conn.fetch(history)
+        assert len(before) == 2
+        assert await cli("migrate", "--to", "no_such_target") == 1
+        assert await conn.fetch(history) == before
+    finally:
+        await conn.close()

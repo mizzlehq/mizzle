@@ -80,3 +80,9 @@ async def test_apply_statements_batches_around_nontransactional() -> None:
         "RESET search_path",  # H40
     ]
     assert fake.transactions == 2  # two transactional batches; the odd one runs alone
+
+
+@pytest.mark.parametrize("target", ["²", "9" * 5000], ids=["superscript", "overlong"])
+def test_invalid_migration_number_is_a_migration_error(target: str) -> None:
+    with pytest.raises(MigrationError, match="no migration matches"):
+        resolve_target([migration(1, "0001_users")], target)

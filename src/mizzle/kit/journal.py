@@ -71,7 +71,17 @@ def comment(text: str) -> str:
     )
 
 
-def parse_sql(text: str) -> list[Statement]:
+def decode_sql(data: bytes, path: Path) -> str:
+    try:
+        text = data.decode("utf-8").replace("\r\n", "\n")
+    except UnicodeDecodeError:
+        raise MigrationError(f"{path}: SQL must be UTF-8") from None
+    if "\0" in text:
+        raise MigrationError(f"{path}: SQL cannot contain NUL")
+    return text
+
+
+def parse_sql(text: str, dialect: str = "postgresql") -> list[Statement]:
     statements: list[Statement] = []
     start, transactional = 0, True
 
@@ -80,7 +90,12 @@ def parse_sql(text: str) -> list[Statement]:
             statements.append(Statement(chunk.strip(), transactional))
 
     # A directive inside a stored literal must never change transaction boundaries (B31).
-    for left, right in standalone_comments(text):
+    comments = standalone_comments
+    if dialect == "sqlite":
+        from mizzle.dialects.sqlite.introspect import standalone_comments as sqlite_comments
+
+        comments = sqlite_comments
+    for left, right in comments(text):
         marker = text[left:right].strip()
         if marker == BREAKPOINT:
             append(text[start:left])
@@ -88,6 +103,8 @@ def parse_sql(text: str) -> list[Statement]:
         elif marker == NO_TRANSACTION:
             transactional = False
     append(text[start:])
+    if dialect == "sqlite" and any(not s.transactional for s in statements):
+        raise MigrationError("SQLite migrations must be transactional")
     return statements
 
 
@@ -114,7 +131,7 @@ class Migration:
     def sql(self) -> str:
         # LF line endings, as hash() reads them: a CRLF checkout must not put \r into
         # function bodies (K4-7).
-        return self._read(self.sql_path).decode("utf-8").replace("\r\n", "\n")
+        return decode_sql(self._read(self.sql_path), self.sql_path)
 
     def hash(self) -> str:
         # A CRLF checkout hashes as the LF file did, so it does not look edited (K12).
@@ -127,8 +144,8 @@ class Migration:
             digest == self.hash() or digest == hashlib.sha256(self._read(self.sql_path)).hexdigest()
         )
 
-    def statements(self) -> list[Statement]:
-        return parse_sql(self.sql())
+    def statements(self, dialect: str = "postgresql") -> list[Statement]:
+        return parse_sql(self.sql(), dialect)
 
     def transaction_control(self, dialect: str = "postgresql") -> str | None:
         """The first COMMIT, BEGIN... in the migration. Each statement is read on its own:
@@ -139,13 +156,15 @@ class Migration:
             return next(
                 (
                     w
-                    for s in self.statements()
+                    for s in self.statements(dialect)
                     for sql in split_sql(s.sql)
                     if (w := forbidden_command(sql))
                 ),
                 None,
             )
-        return next((w for s in self.statements() if (w := transaction_control(s.sql))), None)
+        return next(
+            (w for s in self.statements(dialect) if (w := transaction_control(s.sql))), None
+        )
 
     def snapshot(self, dialect: str | None = None) -> Snapshot:
         return self.read_snapshot(dialect)[0]
