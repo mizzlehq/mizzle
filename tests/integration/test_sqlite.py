@@ -1,7 +1,9 @@
 """SQLite runs locally, without any external database."""
 
 import asyncio
-from collections.abc import AsyncIterator
+import sqlite3
+import time
+from collections.abc import AsyncIterator, Awaitable, Callable
 from pathlib import Path
 
 import pytest
@@ -1042,6 +1044,135 @@ async def test_sqlite_timeout_inside_stream_keeps_connection(lite: Database) -> 
     assert await lite.select(Authors.name).from_(Authors).where(eq(Authors.name, "kept")) == [
         ("kept",)
     ]
+
+
+async def _stream(db: Database) -> None:
+    async for _ in db.select().from_(Authors).stream(1):
+        pass
+
+
+async def _stream_in_transaction(db: Database) -> None:
+    async with db.transaction() as tx:
+        await tx.insert(Authors).values(name="cancelled")
+        await _stream(tx)  # pyright: ignore[reportArgumentType]
+
+
+async def _savepoint(db: Database) -> None:
+    async with db.transaction() as tx:
+        await tx.insert(Authors).values(name="cancelled")
+        async with tx.transaction() as inner:
+            await inner.execute(sql("SELECT 1"))
+
+
+async def _readonly(db: Database) -> None:
+    async with db.transaction(readonly=True) as tx:
+        await tx.select().from_(Authors)
+
+
+async def _foreign_keys(db: Database) -> None:
+    async with db.driver.acquire() as conn, conn.foreign_keys(False):  # pyright: ignore[reportAttributeAccessIssue]
+        await conn.fetch("SELECT 1", [])
+
+
+@pytest.mark.parametrize("cancels", [1, 2, 3])
+@pytest.mark.parametrize(
+    "work", [_stream, _stream_in_transaction, _savepoint, _readonly, _foreign_keys]
+)
+async def test_sqlite_cancel_at_every_tick(
+    tmp_path: Path, work: Callable[[Database], Awaitable[None]], cancels: int
+) -> None:
+    uri = f"sqlite:///{tmp_path / 'ticks.db'}"
+    async with (
+        await Database.connect(uri, schema=[Authors, Posts]) as db,
+        await Database.connect(uri, schema=[Authors, Posts]) as other,
+    ):
+        await create_all(db)
+        await db.insert_many(Authors, [{"name": str(i)} for i in range(3)])
+        for ticks in range(1, 200):
+            task = asyncio.ensure_future(work(db))
+            for _ in range(ticks):
+                await asyncio.sleep(0)
+                time.sleep(0.001)  # the worker thread ends its statement first
+            if task.done():
+                break
+            for _ in range(cancels):
+                task.cancel()
+                await asyncio.sleep(0)
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            # The next user writes, really commits, and finds the connection settings intact.
+            async with db.transaction() as tx:
+                await tx.insert(Authors).values(name=f"after {ticks}")
+            saved = other.select().from_(Authors).where(eq(Authors.name, f"after {ticks}"))
+            assert len(await saved) == 1
+            assert await db.execute(sql("PRAGMA foreign_keys")) == [{"foreign_keys": 1}]
+            await db.delete(Authors).where(in_(Authors.name, ["cancelled", f"after {ticks}"]))
+        else:
+            pytest.fail("the work never ended")
+        assert ticks > 5
+
+
+async def test_sqlite_timeout_while_stream_opens(lite: Database) -> None:
+    await lite.insert_many(Authors, [{"name": str(i)} for i in range(3)])
+
+    async def busy_loop(slow_tick: int) -> None:
+        for tick in range(slow_tick + 1):
+            # The deadline passes in the slow tick, when the worker is already done.
+            time.sleep(0.06 if tick == slow_tick else 0.001)
+            await asyncio.sleep(0)
+
+    timeouts = 0
+    for slow_tick in range(12):
+        blocker = asyncio.create_task(busy_loop(slow_tick))
+        try:
+            async with lite.transaction() as tx:
+                await tx.insert(Authors).values(name="undone")
+                await _stream(tx.with_timeout(0.04))  # pyright: ignore[reportArgumentType]
+                await tx.delete(Authors).where(eq(Authors.name, "undone"))
+        except QueryTimeout:
+            timeouts += 1
+        await blocker
+        async with lite.transaction() as tx:
+            await tx.insert(Authors).values(name=f"kept {slow_tick}")
+        assert len(await lite.select().from_(Authors)) == 4 + slow_tick
+    assert timeouts > 2
+
+
+async def test_sqlite_failed_rollback_is_never_handed_on(lite: Database) -> None:
+    from mizzle.core.errors import ConnectionError
+    from mizzle.dialects.sqlite.driver import SQLiteDriver
+
+    driver = lite.driver
+    assert isinstance(driver, SQLiteDriver)
+    conn, worker = driver._conn, driver._worker
+
+    def refuse(action: int, arg: str | None, *_: object) -> int:
+        control = action in (sqlite3.SQLITE_TRANSACTION, sqlite3.SQLITE_SAVEPOINT)
+        return sqlite3.SQLITE_DENY if control and arg == "ROLLBACK" else sqlite3.SQLITE_OK
+
+    # The caller sees its own error, and the next users no half-open transaction.
+    worker.submit(conn._db.set_authorizer, refuse).result()
+    with pytest.raises(ValueError, match="mine"):
+        async with lite.transaction() as tx:
+            await tx.insert(Authors).values(name="lost")
+            raise ValueError("mine")
+    for _ in range(2):
+        with pytest.raises(ConnectionError, match="could not roll back"):
+            async with lite.transaction() as tx:
+                await tx.insert(Authors).values(name="refused")
+    worker.submit(conn._db.set_authorizer, None).result()
+    assert await lite.select().from_(Authors) == []  # and it recovers, with its data
+
+    # A savepoint that could not be undone must not be committed by the outer block.
+    with pytest.raises(DatabaseError, match="could not roll back"):
+        async with lite.transaction() as tx:
+            worker.submit(conn._db.set_authorizer, refuse).result()
+            with pytest.raises(ValueError, match="mine"):
+                async with tx.transaction() as inner:
+                    await inner.insert(Authors).values(name="undone")
+                    raise ValueError("mine")
+            worker.submit(conn._db.set_authorizer, None).result()
+    assert await lite.select().from_(Authors) == []
 
 
 async def test_sqlite_function_results_match_types(lite: Database) -> None:

@@ -102,6 +102,25 @@ def database_path(url: str) -> str:
     return path
 
 
+def _database_error(exc: sqlite3.Error, sql: str) -> DatabaseError:
+    kind = _ERRORS.get(getattr(exc, "sqlite_errorcode", 0), DatabaseError)
+    # Errors (including user-defined trigger messages) may contain bound data.
+    name = getattr(exc, "sqlite_errorname", "SQLite error")
+    return kind(f"SQLite statement failed ({name})", sql=sql, original=exc)
+
+
+async def _settle[T](future: asyncio.Future[T]) -> asyncio.CancelledError | None:
+    """Wait for the worker thread, however often this task is cancelled meanwhile: nobody
+    may use the connection before that. Return the last cancel, for the caller to raise."""
+    cancel: asyncio.CancelledError | None = None
+    while not future.done():
+        try:
+            await asyncio.wait((future,))
+        except asyncio.CancelledError as exc:
+            cancel = exc
+    return cancel
+
+
 @final
 class SQLiteConnection:
     def __init__(
@@ -112,6 +131,13 @@ class SQLiteConnection:
         self._timeout = timeout
         self._depth = 0
         self._streams = 0
+        self._broken = False  # a rollback failed, so uncommitted changes may remain
+
+    def _check_transaction(self) -> None:
+        if self._broken:
+            raise DatabaseError("SQLite could not roll back, exit the transaction block")
+        if self._depth and not self._db.in_transaction:
+            raise DatabaseError("SQLite rolled back this transaction, exit the transaction block")
 
     async def _run[T](
         self,
@@ -126,15 +152,16 @@ class SQLiteConnection:
         # Interrupt the running statement before giving this connection to another task.
         # The progress callback also handles cancellation before the worker starts.
         cancelled = threading.Event()
+        # An interrupt sent once the action is over would hit the busy_timeout restore.
+        guard = threading.Lock()
+        running = False
         seconds = self._timeout if timeout is None else timeout
 
         def run() -> T:
+            nonlocal running
             if cancelled.is_set():
                 raise QueryTimeout("SQLite statement cancelled", sql=sql)
-            if self._depth and not self._db.in_transaction:
-                raise DatabaseError(
-                    "SQLite rolled back this transaction, exit the transaction block"
-                )
+            self._check_transaction()
             # interrupt() alone cannot wake SQLite's busy handler during a lock wait.
             previous_busy_ms: int | None = None
             self._db.set_progress_handler(lambda: int(cancelled.is_set()), 1000)
@@ -147,15 +174,17 @@ class SQLiteConnection:
                         self._db.execute(
                             f"PRAGMA busy_timeout = {max(0, int(seconds * 1000))}"
                         ).close()
-                return action()
+                running = True
+                try:
+                    return action()
+                finally:
+                    with guard:
+                        running = False
             except sqlite3.Error as exc:
                 code = getattr(exc, "sqlite_errorcode", 0)
                 if previous_busy_ms is not None and code == sqlite3.SQLITE_BUSY:
                     raise QueryTimeout("SQLite lock wait timed out", sql=sql) from None
-                kind = _ERRORS.get(code, DatabaseError)
-                # Errors (including user-defined trigger messages) may contain bound data.
-                name = getattr(exc, "sqlite_errorname", "SQLite error")
-                raise kind(f"SQLite statement failed ({name})", sql=sql, original=exc) from None
+                raise _database_error(exc, sql) from None
             except (OverflowError, UnicodeError) as exc:
                 raise DatabaseError("invalid SQLite value", sql=sql, original=exc) from None
             finally:
@@ -171,13 +200,42 @@ class SQLiteConnection:
             cancelled.set()
             # interrupt() fails every statement until none is active, so with an open
             # stream only the progress callback can stop this one.
-            if not self._streams:
-                self._db.interrupt()
-            with suppress(DatabaseError):
-                await asyncio.shield(future)
+            with guard:
+                if running and not self._streams:
+                    self._db.interrupt()
+            cancel = await _settle(future)
+            future.exception()  # retrieved: the cancel or the timeout is what the caller sees
+            if cancel is not None:
+                raise cancel  # noqa: B904 - it came last, and wins over a timeout
             if isinstance(exc, TimeoutError):
                 raise QueryTimeout("SQLite statement timed out", sql=sql) from None
             raise
+
+    async def _finish[T](self, sql: str, action: Callable[[], T]) -> T:
+        """Run a step that must not be skipped (it closes, undoes or restores something).
+        It always runs to its end; a cancel is raised after that."""
+
+        def run() -> T:
+            try:
+                return action()
+            except sqlite3.Error as exc:
+                raise _database_error(exc, sql) from None
+
+        future = asyncio.get_running_loop().run_in_executor(self._worker, run)
+        cancel = await _settle(future)
+        if cancel is not None:
+            future.exception()
+            raise cancel
+        return future.result()
+
+    async def _undo(self, *statements: str) -> None:
+        def undo() -> None:
+            self._broken = True  # until every statement worked
+            for statement in statements:
+                self._db.execute(statement).close()
+            self._broken = False
+
+        await self._finish(statements[0], undo)
 
     async def fetch(
         self,
@@ -275,16 +333,26 @@ class SQLiteConnection:
     ) -> AsyncGenerator[list[Row]]:
         del session_safe  # SQLite keeps one connection for the lifetime of the database.
 
-        cur = await self._run(sql, lambda: self._db.execute(sql, params), timeout)
+        # Filled on the worker thread: a cancelled open still leaves its cursor here to close.
+        opened: list[sqlite3.Cursor] = []
+
+        def close() -> None:
+            for cur in opened:
+                cur.close()
+
+        # Counted before it opens: an interrupt would stay in force until the cursor closes.
         self._streams += 1
         try:
+            await self._run(sql, lambda: opened.append(self._db.execute(sql, params)), timeout)
             while batch := await self._run(
-                sql, lambda: cast(list[Row], cur.fetchmany(batch_size)), timeout
+                sql, lambda: cast(list[Row], opened[0].fetchmany(batch_size)), timeout
             ):
                 yield batch
         finally:
-            self._streams -= 1
-            await self._run(sql, cur.close)
+            try:
+                await self._finish(sql, close)
+            finally:
+                self._streams -= 1
 
     async def _control(self, statement: str) -> None:
         await self._run(statement, lambda: self._db.execute(statement).close(), internal=True)
@@ -295,30 +363,51 @@ class SQLiteConnection:
     ) -> AsyncGenerator[None]:
         if isolation not in (None, "serializable"):
             raise QueryError("SQLite supports serializable transactions")
+        # At depth 0 it is a BEGIN the holder of this connection ran as raw SQL (the migration
+        # lock does): acquire() never hands out a connection with a transaction left open.
         nested = self._depth > 0 or self._db.in_transaction
         name = f"mizzle_{self._depth}"
         enable_readonly = readonly and (await self.fetch("PRAGMA query_only", []))[0][0] == 0
+        # Set on the worker thread: a cancelled BEGIN or COMMIT may still have taken effect.
+        active = entered = False
+
+        def begin() -> None:
+            nonlocal active
+            self._db.execute(f"SAVEPOINT {name}" if nested else "BEGIN").close()
+            active = True
+
+        def end() -> None:
+            nonlocal active
+            self._check_transaction()
+            self._db.execute(f"RELEASE {name}" if nested else "COMMIT").close()
+            active = False
+
         try:
             if enable_readonly:
                 await self._control("PRAGMA query_only = ON")
-            await self._control(f"SAVEPOINT {name}" if nested else "BEGIN")
-            self._depth += 1
             try:
+                await self._run(f"SAVEPOINT {name}" if nested else "BEGIN", begin, internal=True)
+                self._depth += 1
+                entered = True
                 yield
-                await self._control(f"RELEASE {name}" if nested else "COMMIT")
-            except BaseException:
-                if self._db.in_transaction:
-                    if nested:
-                        await self._control(f"ROLLBACK TO {name}")
-                        await self._control(f"RELEASE {name}")
-                    else:
-                        await self._control("ROLLBACK")
+                if nested:  # never waits for a lock
+                    await self._finish(f"RELEASE {name}", end)
+                else:
+                    await self._run("COMMIT", end, internal=True)
+            except BaseException as exc:
+                if active and self._db.in_transaction:
+                    undo = (f"ROLLBACK TO {name}", f"RELEASE {name}") if nested else ("ROLLBACK",)
+                    try:
+                        await self._undo(*undo)
+                    except DatabaseError as failed:  # the connection now refuses to go on
+                        exc.add_note(f"the rollback also failed: {failed}")
                 raise
             finally:
-                self._depth -= 1
+                self._depth -= entered
         finally:
             if enable_readonly:
-                await self._control("PRAGMA query_only = OFF")
+                off = "PRAGMA query_only = OFF"
+                await self._finish(off, lambda: self._db.execute(off).close())
 
     @asynccontextmanager
     async def foreign_keys(self, enabled: bool) -> AsyncGenerator[None]:
@@ -337,7 +426,9 @@ class SQLiteConnection:
             yield
         finally:
             if previous != enabled:
-                await set_enabled(previous)
+                await self._finish(
+                    "PRAGMA foreign_keys", lambda: self._db.setconfig(option, previous)
+                )
 
     async def studio_query(
         self, sql: str, limit: int, readonly: bool
@@ -388,10 +479,11 @@ class SQLiteConnection:
 
     async def reset(self) -> None:
         if self._db.in_transaction:
-            await self._run("ROLLBACK", self._db.rollback)
+            await self._undo("ROLLBACK")
+        self._broken = False
 
     async def close(self) -> None:
-        await asyncio.get_running_loop().run_in_executor(self._worker, self._db.close)
+        await self._finish("", self._db.close)
 
     async def copy_records(self, *_args: object, **_kwargs: object) -> Never:
         raise QueryError("SQLite does not support COPY, use insert_many()")
@@ -457,13 +549,12 @@ class SQLiteDriver:
 
         try:
             opening = asyncio.get_running_loop().run_in_executor(worker, open_db)
-            try:
-                db = await asyncio.shield(opening)
-            except asyncio.CancelledError:
+            cancel = await _settle(opening)
+            if cancel is not None:
                 with suppress(ConnectionError):
-                    db = await opening
-                    await asyncio.get_running_loop().run_in_executor(worker, db.close)
-                raise
+                    worker.submit(opening.result().close)
+                raise cancel
+            db = opening.result()
             conn = SQLiteConnection(db, worker, query_timeout)
             try:
                 await conn.execute("PRAGMA foreign_keys = ON", [])
@@ -492,8 +583,22 @@ class SQLiteDriver:
                 raise ConnectionError("SQLite connection is closed")
             self._wait_ms = (time.monotonic() - start) * 1000
             try:
+                await self._conn.reset()
+            except DatabaseError as exc:
+                # Not replaced by a new connection: that would lose a :memory: database.
+                error = ConnectionError(
+                    "SQLite could not roll back the previous transaction on this connection",
+                    original=exc,
+                )
+                error.lost = False
+                raise error from None
+            try:
                 yield self._conn
-            finally:
+            except BaseException:
+                with suppress(DatabaseError):  # the next acquire() tries again or refuses
+                    await self._conn.reset()
+                raise
+            else:
                 await self._conn.reset()
         finally:
             self._lock.release()
