@@ -223,6 +223,8 @@ def normalize_type(sql_type: str) -> str:
     if "." in base:
         return base + args + array
     base = _TYPE_ALIASES.get(base, base)
+    if base == "numeric" and re.fullmatch(r"\(\d+\)", args):
+        args = args[:-1] + ",0)"  # format_type prints the implicit zero scale.
     if args and base.startswith(("timestamp with", "time with")):  # also "...without"
         base = base.replace(" with", f"{args} with")
         args = ""

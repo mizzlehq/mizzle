@@ -513,3 +513,33 @@ async def test_offset_applies_to_each_parent(db: Database) -> None:
     assert bob.posts == []
     with pytest.raises(QueryError, match="offset"):
         db.query(Posts).find_many(with_={"author": {"offset": 1}})
+
+
+async def test_nested_wide_row_preserves_order_and_types(db: Database) -> None:
+    class Owner(Table, name="wide_owner"):
+        id = integer().primary_key()
+        items = many(lambda: Item)
+
+    class Item(Table, name="wide_item"):
+        owner_id = integer()
+        locals().update({f"n{i}": integer() for i in range(100)})
+        data = jsonb[dict[str, int]]()
+        total = numeric()
+        owner = one(lambda: Owner, fields=lambda: [Item.owner_id], references=lambda: [Owner.id])
+
+    async with db.transaction() as tx:
+        await tx.execute(sql("CREATE TEMP TABLE wide_owner (id int PRIMARY KEY) ON COMMIT DROP"))
+        await tx.execute(sql("INSERT INTO wide_owner VALUES (1)"))
+        fields = ", ".join(f"{i} AS n{i}" for i in range(100))
+        await tx.execute(
+            sql(
+                f"CREATE TEMP TABLE wide_item ON COMMIT DROP AS SELECT 1 AS owner_id, {fields}, "
+                "jsonb_build_object('v', 2) AS data, 3.14159265358979323846 AS total"
+            )
+        )
+        [row] = await tx.query(Owner).find_many(with_={"items": {"with_": {"owner": True}}})
+        [item] = row.items
+        assert [getattr(item, f"n{i}") for i in range(100)] == list(range(100))
+        assert item.total == Decimal("3.14159265358979323846")
+        assert item.data == {"v": 2}
+        assert item.owner is not None and item.owner.id == 1

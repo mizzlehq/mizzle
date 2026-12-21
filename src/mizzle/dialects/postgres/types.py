@@ -18,6 +18,7 @@ from asyncpg import BitString, Line, Point
 from mizzle.core.errors import QueryError, SchemaError
 from mizzle.core.naming import snake_case
 from mizzle.core.schema.column import Column, ColumnBase
+from mizzle.core.schema.types import check_length, temporal_precision
 from mizzle.core.sql.nodes import Expr, Node, Param, TypedOperation
 
 type IPAddress = (
@@ -63,12 +64,31 @@ def interval(name: str | None = None) -> Column[_dt.timedelta | None]:
     return Column("interval", (_dt.timedelta,), name)
 
 
+def timetz_seconds(offset: _dt.timedelta) -> int:
+    """PostgreSQL stores the UTC displacement as whole seconds below 16 hours."""
+    if offset.microseconds or abs(offset) >= _dt.timedelta(hours=16):
+        raise QueryError("timetz needs an offset in whole seconds between -15:59:59 and +15:59:59")
+    return int(offset.total_seconds())
+
+
 def time(
     name: str | None = None, *, tz: bool = False, precision: int | None = None
 ) -> Column[_dt.time | None]:
     """``precision``: digits of fractional seconds kept, 0-6 (default 6)."""
-    digits = f"({precision})" if precision is not None else ""
-    return Column(f"time{'tz' if tz else ''}{digits}", (_dt.time,), name)
+    digits = temporal_precision(precision)
+
+    def encode(value: object) -> object:
+        if not isinstance(value, _dt.time):
+            raise QueryError("time() requires a time value")
+        offset = value.utcoffset()
+        if (offset is not None) != tz:
+            kind = "an aware" if tz else "a naive"
+            raise QueryError(f"time(tz={tz}) requires {kind} time")
+        if offset is not None:
+            timetz_seconds(offset)
+        return value
+
+    return Column(f"time{'tz' if tz else ''}{digits}", (_dt.time,), name, encoder=encode)
 
 
 # -- values nested in relational queries (C30) --------------------------------------
@@ -116,14 +136,15 @@ def bit(length: int | None = None, name: str | None = None) -> Column[BitString 
     ``asyncpg.BitString``."""
     if length is None:
         length = 1
-    if length < 1:
-        raise SchemaError("bit length must be at least 1")
+    check_length("bit", length)
     return _json(Column(f"bit({length})", (BitString,), name), _bits)
 
 
 def varbit(length: int | None = None, name: str | None = None) -> Column[BitString | None]:
     """A variable-length bit string (``bit varying``). Values read and write as
     ``asyncpg.BitString``."""
+    if length is not None:
+        check_length("varbit", length)
     return _json(
         Column("varbit" if length is None else f"varbit({length})", (BitString,), name),
         _bits,
@@ -249,6 +270,8 @@ def vector(dimensions: int, name: str | None = None) -> Column[list[float] | Non
     """A pgvector ``vector(n)`` (float4 values; needs the ``vector`` extension: create it
     in a custom migration). Write a list, a tuple or a numpy array of floats; reads give
     lists."""
+    if dimensions < 1:
+        raise SchemaError("vector dimensions must be at least 1")
     return Column(
         f"vector({dimensions})", _VECTOR_VALUES, name, encoder=_vector_text, decoder=_FLOAT4
     )
@@ -256,6 +279,8 @@ def vector(dimensions: int, name: str | None = None) -> Column[list[float] | Non
 
 def halfvec(dimensions: int, name: str | None = None) -> Column[list[float] | None]:
     """A pgvector ``halfvec(n)``: like ``vector`` with half-precision (float2) values."""
+    if dimensions < 1:
+        raise SchemaError("halfvec dimensions must be at least 1")
     return Column(
         f"halfvec({dimensions})", _VECTOR_VALUES, name, encoder=_vector_text, decoder=_FLOAT2
     )
@@ -298,6 +323,8 @@ def _sparse_dict(text: object) -> object:
 def sparsevec(dimensions: int, name: str | None = None) -> Column[dict[int, float] | None]:
     """A pgvector ``sparsevec(n)``: ``{index: value}`` with indices from 0 to n - 1 (float4
     values). Zeros are not stored, so ``{0: 0.0}`` reads back as ``{}``."""
+    if dimensions < 1:
+        raise SchemaError("sparsevec dimensions must be at least 1")
     return Column(
         f"sparsevec({dimensions})",
         (dict,),

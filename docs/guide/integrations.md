@@ -66,6 +66,8 @@ Each takes `include=` (an allowlist), `exclude=`, `refine=` (replace a field's t
 `name=`. Subclass the result, as above, so type checkers and FastAPI see a normal class.
 Field types follow the columns: `varchar(255)` gets `max_length=255`, `numeric(10, 2)`
 gets `max_digits` and `decimal_places`, `vector(3)` exactly 3 floats, enums the enum.
+A negative numeric scale requires an exact multiple of the rounding unit. For example,
+a model for `numeric(7, -2)` accepts `1200` and rejects `1250` before PostgreSQL rounds it.
 
 Pass a model straight to `values()` or `set()`, and validate rows into a response model:
 

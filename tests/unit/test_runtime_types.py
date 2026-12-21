@@ -142,3 +142,11 @@ async def test_begin_on_a_closed_connection_is_a_connection_error() -> None:
     with pytest.raises(ConnectionError):
         async with conn.transaction():
             pass
+
+
+def test_numeric_scale_needs_precision() -> None:
+    from mizzle import SchemaError
+    from mizzle.pg import numeric
+
+    with pytest.raises(SchemaError, match="precision"):
+        numeric(scale=2)

@@ -318,6 +318,7 @@ class Placeholder(ExprBase):
     in_list: bool = False  # the list of in_()/not_in(): None in it is refused (G28)
     validate_write: bool = False
     page_count: str | None = None  # LIMIT or OFFSET, checked when the value is supplied
+    nonempty: Literal["array", "container"] | None = None
 
 
 @dataclass(frozen=True)

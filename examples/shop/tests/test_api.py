@@ -680,3 +680,33 @@ async def test_tsvector_is_generated(client: httpx.AsyncClient, db: Database) ->
     )
     [expected] = await db.execute(sql(f"SELECT ({want})::text AS v"))
     assert search is not None and search == expected["v"] and "'shoe':2A" in search
+
+
+async def test_inventory_load_is_scoped_to_one_store(client: httpx.AsyncClient) -> None:
+    seller = await make_user(client, "seller", "seller")
+    first = (await make_store(client, seller))["id"]
+    second = (await make_store(client, seller))["id"]
+    local = await make_product(client, seller, first)
+    other = await make_product(client, seller, second)
+    mixed = {str(local["id"]): {"main": 1}, str(other["id"]): {"main": 2}}
+    response = await client.post(f"/stores/{first}/inventory/load", json=mixed, headers=H(seller))
+    assert response.status_code == 404
+    for store_id in (first, second):
+        assert await ok(await client.get("/admin/inventory", params={"store_id": store_id})) == []
+
+
+async def test_cancel_restores_stock_with_only_a_backup_warehouse(
+    client: httpx.AsyncClient,
+) -> None:
+    seller = await make_user(client, "seller", "seller")
+    buyer = await make_user(client, "buyer")
+    sid = (await make_store(client, seller))["id"]
+    product = await make_product(client, seller, sid, stock={"backup": 5})
+    item = {"product_id": product["id"], "quantity": 2}
+    body = {"store_id": sid, "items": [item, item]}
+    order = await ok(await client.post("/orders", json=body, headers=H(buyer)), 201)
+    url = f"/orders/{order['order']['id']}/cancel"
+    await ok(await client.post(url, headers=H(buyer)))
+    assert (await client.post(url, headers=H(buyer))).status_code == 409
+    stock = await ok(await client.get("/admin/inventory", params={"store_id": sid}))
+    assert [(row["warehouse"], row["quantity"]) for row in stock] == [("backup", 5)]

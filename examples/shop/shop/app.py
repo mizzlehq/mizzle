@@ -37,6 +37,7 @@ from mizzle import (
     UniqueViolation,
     alias,
     and_,
+    any_,
     asc,
     between,
     case_,
@@ -165,7 +166,8 @@ DB = Annotated[Database, Depends(get_db)]
 
 
 async def current_user(db: DB, x_user_id: Annotated[uuid.UUID, Header()]) -> Users:
-    user = await db.query(Users).find_first(where=eq(Users.id, x_user_id))
+    # User and ownership checks must see committed changes even while a replica lags.
+    user = await db.primary.query(Users).find_first(where=eq(Users.id, x_user_id))
     if user is None:
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "unknown X-User-Id")
     return user
@@ -186,7 +188,7 @@ async def signed_in(db: Database, user: Users) -> AsyncGenerator[Session]:
 
 
 async def own_store(db: Database, me: Users, store_id: int) -> Stores:
-    store = await db.query(Stores).find_first(where=eq(Stores.id, store_id))
+    store = await db.primary.query(Stores).find_first(where=eq(Stores.id, store_id))
     if store is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "no such store")
     if store.owner_id != me.id:
@@ -365,7 +367,19 @@ async def load_inventory(
         for pid, stock in body.items()
         for w, q in stock.items()
     ]
-    return BulkResult(rows=await db.insert_many(Inventory, rows))
+    if not rows:
+        return BulkResult(rows=0)
+    async with db.transaction() as tx:
+        # Keep the products in this store until the whole batch is written.
+        products = await (
+            tx.select(Products.id)
+            .from_(Products)
+            .where(and_(eq(Products.store_id, store_id), eq(Products.id, any_(list(body)))))
+            .for_share()
+        )
+        if len(products) != len(body):
+            raise HTTPException(status.HTTP_404_NOT_FOUND, "unknown product in this store")
+        return BulkResult(rows=await tx.insert_many(Inventory, rows))
 
 
 @router.get("/products/search")
@@ -684,16 +698,22 @@ async def cancel(db: DB, me: Me, order_id: int) -> OrderOut:
             raise HTTPException(status.HTTP_409_CONFLICT, "cannot cancel this order")
         items = await tx.select().from_(OrderItems).where(eq(OrderItems.order_id, order_id))
         for item in sorted(items, key=lambda i: i.product_id):
-            await (
-                tx.update(Inventory)
-                .set(quantity=Inventory.quantity + item.quantity)
-                .where(
-                    and_(
-                        eq(Inventory.product_id, item.product_id),
-                        eq(Inventory.warehouse, WAREHOUSES[0]),
+            # Return stock to the preferred warehouse that exists for this product.
+            for warehouse in WAREHOUSES:
+                updated = await (
+                    tx.update(Inventory)
+                    .set(quantity=Inventory.quantity + item.quantity)
+                    .where(
+                        and_(
+                            eq(Inventory.product_id, item.product_id),
+                            eq(Inventory.warehouse, warehouse),
+                        )
                     )
                 )
-            )
+                if updated:
+                    break
+            else:
+                raise HTTPException(status.HTTP_409_CONFLICT, "no warehouse to restock")
         [order] = await (
             tx.update(Orders)
             .set(status=OrderStatus.CANCELLED)

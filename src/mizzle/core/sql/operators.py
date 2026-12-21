@@ -13,8 +13,11 @@ from typing import Literal, cast, overload
 from mizzle.core.errors import QueryError
 from mizzle.core.schema.column import Column
 from mizzle.core.sql.functions import (
+    SCALAR_CONTAINERS,
+    array_collection,
     array_type_of,
     bind,
+    check_array_operand,
     column_of,
     membership_values,
     path_keys,
@@ -315,8 +318,10 @@ def is_not_distinct_from[T](left: Expr[T], right: Operand[T] | None) -> Expr[boo
 
 
 def _quantified(quantifier: Literal["ANY", "ALL"], values: object) -> AnyAll[object]:
-    if isinstance(values, (str, bytes)):
+    if isinstance(values, SCALAR_CONTAINERS):
         raise QueryError("any_()/all_() take a sequence of values, not a string; wrap it in a list")
+    if isinstance(values, Placeholder):
+        values = replace(values, nonempty="array")
     if isinstance(values, Node) or not isinstance(values, Iterable):
         return AnyAll[object](quantifier, bind(values))
     items = tuple(values)
@@ -358,20 +363,26 @@ def _container(value: object, like: object = None, *, empty: bool = False) -> No
     column = column_of(like) if like is not None else None
     on_json = column is not None and column.sql_type in ("jsonb", "json")
     on_array = column is not None and column.item is not None
-    if isinstance(value, Placeholder) and value.column is None and column is not None:
-        # Typed like a literal value (Q5).
-        return Cast(value, "jsonb") if on_json else replace(value, column=column)
+    if isinstance(value, Placeholder):
+        # Check an empty operand even when a SQL expression hides the column type.
+        if not empty:
+            value = replace(value, nonempty="array" if on_array else "container")
+        if value.column is None and column is not None:
+            return Cast(value, "jsonb") if on_json else replace(value, column=column)
+        return value
     if isinstance(value, Node):
         return value
     if isinstance(value, dict):
         return Cast(Param(cast("dict[str, object]", value)), "jsonb")
-    if isinstance(value, (list, tuple, set, frozenset)):
+    if isinstance(value, (list, tuple, set, frozenset)) or (on_array and array_collection(value)):
         items: list[object] = list(cast("Iterable[object]", value))
         if not items and not empty:
             raise QueryError("an empty container is never a useful operand")
         if on_json:
             return Cast(Param(items), "jsonb")
         if on_array:
+            if not empty:
+                check_array_operand(items, column)
             # No cast: the server types the parameter from the array column, and an
             # enum array's type name may need quotes or a schema (C38).
             return Param(items, column)

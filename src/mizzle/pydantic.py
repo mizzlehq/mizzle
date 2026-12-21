@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Callable, Mapping, Sequence
+from datetime import time
 from decimal import Decimal
 from typing import Annotated, Any, Literal, TypeAliasType, cast
 
@@ -37,7 +38,7 @@ try:
 except ImportError as exc:  # pragma: no cover - exercised only without the extra
     raise ImportError('mizzle.pydantic needs pydantic: pip install "mizzle[pydantic]"') from exc
 
-from mizzle.core.errors import SchemaError
+from mizzle.core.errors import QueryError, SchemaError
 from mizzle.core.schema.column import ColumnBase
 from mizzle.core.schema.constraints import PrimaryKey
 from mizzle.core.schema.table import Table
@@ -48,8 +49,8 @@ type Mode = Literal["select", "insert", "update"]
 # An array value: items, NULLs and, in a multi-dimensional array, lists of them (Q6-5).
 type _Array[T] = list[T | _Array[T] | None]
 
-_VARCHAR = re.compile(r"(?:varchar|character varying)\((\d+)\)")
-_NUMERIC = re.compile(r"numeric\((\d+)(?:,\s*(\d+))?\)")
+_CHARACTER = re.compile(r"(?:varchar|character varying|character|char)\((\d+)\)")
+_NUMERIC = re.compile(r"numeric\((\d+)(?:,\s*(-?\d+))?\)")
 _VECTOR = re.compile(r"(?:vector|halfvec)\((\d+)\)")
 
 
@@ -87,10 +88,41 @@ def column_type(column: ColumnBase) -> object:
     if column.sql_type.startswith("sparsevec("):
         return dict[int, float]
     base = column.accepts[0]
-    if base is str and (m := _VARCHAR.fullmatch(column.sql_type)):
+    if base is str and (m := _CHARACTER.fullmatch(column.sql_type)):
         return Annotated[str, pydantic.Field(max_length=int(m.group(1)))]
+    if base is time and not isinstance(column, CustomColumn):
+
+        def check_time(value: time) -> time:
+            try:
+                column.encode(value)
+            except QueryError as exc:
+                raise ValueError(str(exc)) from exc
+            return value
+
+        return Annotated[time, pydantic.AfterValidator(check_time)]
     if base is Decimal and (m := _NUMERIC.fullmatch(column.sql_type)):
         digits, places = int(m.group(1)), int(m.group(2) or 0)
+        if places < 0:
+            # A negative scale requires trailing zeroes. Decimal modulo (including
+            # Pydantic's multiple_of) loses precision beyond the active context.
+            bound = Decimal(1).scaleb(digits - places)
+
+            def exact(value: Decimal) -> Decimal:
+                _, coefficient, exponent = value.as_tuple()
+                if (
+                    isinstance(exponent, int)
+                    and (cut := exponent + places) < 0
+                    and any(coefficient[cut:])
+                ):
+                    raise ValueError(f"numeric scale {places} requires a multiple of 10^{-places}")
+                return value
+
+            return Annotated[
+                Decimal,
+                pydantic.Field(gt=-bound, lt=bound),
+                pydantic.AfterValidator(exact),
+                pydantic.WrapValidator(_or_nan),
+            ]
         if places > digits:
             # numeric(2,4) allows -0.0099 through 0.0099. Pydantic's max_digits
             # also counts the leading fractional zeroes (B28).

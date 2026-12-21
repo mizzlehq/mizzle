@@ -273,7 +273,7 @@ class _SchemaWriter:
             return f"{fn}({', '.join([*args, kwargs] if kwargs else args)})"
         if match := re.fullmatch(
             r"(character varying|character|numeric|vector|halfvec|sparsevec|bit|varbit|bit varying)"
-            r"\(([\d,]+)\)",
+            r"\((\d+(?:,-?\d+)?)\)",
             sql_type,
         ):
             fn = _SIMPLE_TYPES[match.group(1)]

@@ -21,9 +21,10 @@ from mizzle.core.naming import Casing
 from mizzle.core.schema.column import MISSING, ColumnBase
 from mizzle.core.sql.alias import TableAlias
 from mizzle.core.sql.functions import (
-    SCALAR_CONTAINERS,
     CaseBase,
+    array_collection,
     array_type_of,
+    check_array_operand,
     column_of,
     membership_values,
     typed_case,
@@ -127,6 +128,8 @@ class CompiledQuery:
                 value = values[p.name]
                 if p.page_count is not None:
                     value = page_count(p.page_count, value)
+                if p.nonempty is not None:
+                    check_array_operand(value, p.column, array=p.nonempty == "array")
                 if p.in_list:  # as a literal list (G28)
                     value = _list_values(p.column, value)
                 if p.validate_write and p.column is not None:
@@ -167,13 +170,17 @@ def _ints(column: ColumnBase, value: object) -> tuple[int | None, list[object]]:
     if limit is None or column.item is None:
         return limit, [value]
     leaves: list[object] = []
-    stack = [value]
-    while stack:
-        item = stack.pop()
-        if isinstance(item, list | tuple):
-            stack.extend(cast("Sequence[object]", item))
-        else:
+
+    def visit(item: object, depth: int) -> None:
+        if not array_collection(item):
             leaves.append(item)
+            return
+        if depth == 6:
+            raise QueryError("too many array dimensions")
+        for child in item:
+            visit(child, depth + 1)
+
+    visit(value, 0)
     return limit, leaves
 
 
@@ -205,8 +212,8 @@ def _too_big(column: ColumnBase, value: object) -> list[int]:
 def _as_ints(value: object) -> object:
     """``value`` with each whole float or Decimal as an int, nested lists too: the integer
     type a too big one is sent as must get an int (H08)."""
-    if isinstance(value, list | tuple):
-        return [_as_ints(v) for v in cast("Sequence[object]", value)]
+    if array_collection(value):
+        return [_as_ints(v) for v in value]
     if _whole(value) and not isinstance(value, int):
         return int(cast("float | Decimal", value))
     return value
@@ -225,10 +232,7 @@ def _list_values(column: ColumnBase | None, value: object) -> Sequence[object]:
     # JSON arrays and vectors can themselves be individual candidates.
     accepts = column.base_column().accepts if column is not None else ()
     if accepts is not None and any(
-        isinstance(v, Collection)
-        and not isinstance(v, SCALAR_CONTAINERS)
-        and (object in accepts or not isinstance(v, accepts))
-        for v in items
+        array_collection(v) and (object in accepts or not isinstance(v, accepts)) for v in items
     ):
         raise QueryError("in_()/not_in() need a flat list of values")
     return items
@@ -271,9 +275,9 @@ def _encode(column: ColumnBase, value: object) -> object:
 
 
 def _check_coercion(column: ColumnBase, accepts: tuple[type, ...], value: object) -> None:
-    if column.item is not None and isinstance(value, list | tuple):
-        for item in cast(Sequence[object], value):
-            if isinstance(item, accepts) and isinstance(item, list | tuple):
+    if column.item is not None and array_collection(value):
+        for item in value:
+            if isinstance(item, accepts) and array_collection(item):
                 continue  # vectors and other list-valued scalar types
             _check_coercion(column, accepts, item)
     elif (
@@ -697,6 +701,7 @@ class Compiler:
         decide the cast."""
         items = list(values)
         column = column_of(other) if other is not None else None
+        check_array_operand(items, column)
         if column is None:
             return self.visit(Cast(Param(items), array_type_of(items)))
         array = self._array_column(column)

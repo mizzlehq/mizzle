@@ -1032,3 +1032,48 @@ def test_sqlite_integer_default_does_not_round_to_real(number: int) -> None:
 def test_sqlite_integer_default_at_boundary(number: int) -> None:
     snap = to_snapshot(f"table numbers {{ n int @default({number}) }}", dialect="sqlite")
     assert snap["tables"]["main.numbers"]["columns"]["n"]["default"] == str(number)
+
+
+@pytest.mark.parametrize(
+    "sql_type",
+    [
+        "timestamp(7)",
+        "timestamptz(8)",
+        "timetz(7)",
+        "time(12)",
+        "numeric(0)",
+        "numeric(1001)",
+        "decimal(7,1001)",
+        "numeric(7,-1001)",
+        "varchar(0)",
+        "char(10485761)",
+        "varbit(0)",
+        "bit(83886081)",
+        "vector(0)",
+        "halfvec(0)",
+        "sparsevec(0)",
+    ],
+)
+def test_invalid_column_sizes_name_the_line(sql_type: str) -> None:
+    with pytest.raises(SchemaError, match=r"sizes\.mizzle:2: .*must be"):
+        to_python(f"table prices {{\n  n {sql_type}\n}}", "sizes.mizzle")
+
+
+def test_negative_numeric_scale_round_trips_as_decimal(tmp_path: Path) -> None:
+    from decimal import Decimal
+
+    source = "table prices {\n  amount decimal(7, -2)\n  history numeric(9,-3)[]\n}"
+    snapshot = to_snapshot(source)
+    formatted = to_mizzle(snapshot)
+    assert "numeric(7,-2)" in formatted
+    assert to_snapshot(formatted)["tables"] == snapshot["tables"]
+    out = tmp_path / "prices.py"
+    out.write_text(to_python(formatted))
+    [table] = tables_of(out)
+    assert build_snapshot([table], dialect)["tables"] == snapshot["tables"]
+    for column in table.__table__.columns.values():
+        assert Decimal in (column.base_column().accepts or ())
+
+
+def test_custom_negative_modifier_keeps_its_quoting() -> None:
+    round_trip(to_snapshot("table t { a `amount(4,-1)` }"))

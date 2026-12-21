@@ -2515,3 +2515,32 @@ def test_grid_keeps_very_large_composite_numbers(client: TestClient) -> None:
     assert response.status_code == 200, response.text
     [row] = response.json()["rows"]
     assert row["detail"] == {"amount": "1" + "0" * 5000, "n": 7}
+
+
+def test_ddl_preview_checks_precision_and_signed_scale(client: TestClient) -> None:
+    for sql_type, status in (
+        ("numeric(7,-2)[]", 200),
+        ("decimal(8, -1)", 200),
+        ("time(0) with time zone", 200),
+        ("timestamp(7) without time zone", 400),
+        ("timetz(9)[]", 400),
+        ("time(1,2)", 400),
+        ("interval day to second(7)", 400),
+        ("interval(8)", 400),
+        ("varchar(0)", 400),
+        ("character varying(0)", 400),
+        ("bit varying(0)", 400),
+        ("public.amount(7,2)", 200),
+        ('"varchar"(20,2)', 200),
+        ("numeric(10,-1001)", 400),
+        ("numeric(0)", 400),
+        ("numeric(10,--2)", 400),
+        ("numeric(10,-2) unique", 400),
+    ):
+        op = {
+            "operation": "create_table",
+            "name": "st_precision",
+            "columns": [{"name": "n", "type": sql_type}],
+        }
+        preview = client.post(DDL_PREVIEW, json=op, headers=AUTH)
+        assert preview.status_code == status, (sql_type, preview.text)

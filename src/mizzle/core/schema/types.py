@@ -8,7 +8,25 @@ from datetime import datetime as _datetime
 from decimal import Decimal
 from typing import cast
 
+from mizzle.core.errors import SchemaError
 from mizzle.core.schema.column import Column
+
+
+def check_size(label: str, value: int, low: int, high: int) -> None:
+    if type(value) is not int or not low <= value <= high:
+        raise SchemaError(f"{label} must be an integer between {low} and {high}")
+
+
+def check_length(kind: str, length: int) -> None:
+    limit = 83_886_080 if kind in ("bit", "varbit", "bit varying") else 10_485_760
+    check_size(f"{kind} length", length, 1, limit)
+
+
+def temporal_precision(precision: int | None) -> str:
+    if precision is None:
+        return ""
+    check_size("fractional seconds precision", precision, 0, 6)
+    return f"({precision})"
 
 
 def integer(name: str | None = None) -> Column[int | None]:
@@ -28,6 +46,8 @@ def text(name: str | None = None) -> Column[str | None]:
 
 
 def varchar(length: int | None = None, name: str | None = None) -> Column[str | None]:
+    if length is not None:
+        check_length("varchar", length)
     return Column("varchar" if length is None else f"varchar({length})", (str,), name)
 
 
@@ -35,6 +55,7 @@ def char(length: int = 1, name: str | None = None) -> Column[str | None]:
     """A blank-padded fixed-length string: ``char()`` is ``character(1)``, ``char(4)`` is
     ``character(4)``. PostgreSQL pads on write and compares with the padding ignored, but
     reading returns the padding: ``'ab'`` stored in ``char(3)`` reads back as ``'ab '``."""
+    check_length("char", length)
     return Column(f"char({length})", (str,), name)
 
 
@@ -50,16 +71,22 @@ def double_precision(name: str | None = None) -> Column[float | None]:
     return Column("double precision", (float, int), name)
 
 
+def numeric_modifier(precision: int | None, scale: int | None) -> str:
+    if precision is None:
+        if scale is not None:
+            raise SchemaError("numeric scale requires a precision")
+        return ""
+    check_size("numeric precision", precision, 1, 1000)
+    if scale is None:
+        return f"({precision})"
+    check_size("numeric scale", scale, -1000, 1000)
+    return f"({precision}, {scale})"
+
+
 def numeric(
     precision: int | None = None, scale: int | None = None, name: str | None = None
 ) -> Column[Decimal | None]:
-    if precision is None:
-        sql_type = "numeric"
-    elif scale is None:
-        sql_type = f"numeric({precision})"
-    else:
-        sql_type = f"numeric({precision}, {scale})"
-    return Column(sql_type, (Decimal, int), name)
+    return Column(f"numeric{numeric_modifier(precision, scale)}", (Decimal, int), name)
 
 
 def date(name: str | None = None) -> Column[_date | None]:
@@ -71,7 +98,7 @@ def timestamp(
 ) -> Column[_datetime | None]:
     """``precision``: digits of fractional seconds kept, 0-6 (default 6). ``tz=True`` values
     are always read back as aware datetimes (in UTC)."""
-    digits = f"({precision})" if precision is not None else ""
+    digits = temporal_precision(precision)
     if not tz:
         return Column(f"timestamp{digits}", (_datetime,), name)
     return Column(

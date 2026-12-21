@@ -105,8 +105,11 @@ async def test_social_flow(client: httpx.AsyncClient) -> None:
     # feed pagination
     page = (await client.get("/feed?limit=1", headers=as_user(ann))).json()
     assert len(page["items"]) == 1 and page["next_before"] is not None
-    rest = (await client.get(f"/feed?before={page['next_before']}", headers=as_user(ann))).json()
+    rest = (
+        await client.get(f"/feed?limit=2&before={page['next_before']}", headers=as_user(ann))
+    ).json()
     assert len(rest["items"]) == 2
+    assert rest["next_before"] is None
 
     # only the author can delete; cascades remove likes and comments
     assert (await client.delete(f"/posts/{public}", headers=as_user(bob))).status_code == 404
@@ -131,3 +134,26 @@ async def test_errors(client: httpx.AsyncClient) -> None:
     assert (await client.get("/feed", headers=as_user(12345))).status_code == 401
     assert (await client.post("/users/ann/follow", headers=as_user(ann))).status_code == 400
     assert (await client.get("/users/nobody")).status_code == 404
+
+
+async def test_post_removed_during_detail_lookup(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from social import app
+    from social.schema import Posts, Users
+
+    from mizzle import Database, eq
+
+    user = await make_user(client, "ann")
+    response = await client.post("/posts", json={"body": "test"}, headers=as_user(user))
+    post_id = response.json()["id"]
+    visible = app.visible_post
+
+    async def remove_after_lookup(db: Database, me: Users, post_id: int) -> Posts:
+        post = await visible(db, me, post_id)
+        await db.delete(Posts).where(eq(Posts.id, post_id))
+        return post
+
+    monkeypatch.setattr(app, "visible_post", remove_after_lookup)
+    detail = await client.get(f"/posts/{post_id}", headers=as_user(user))
+    assert detail.status_code == 404

@@ -382,3 +382,32 @@ def test_values_python_cannot_hold_raise_a_clear_error(
             await db.delete(Owners).where(eq(Owners.id, owner.id))
 
     loop.run(scenario())
+
+
+@pytest.mark.parametrize("seconds", [1.5, -0.25, 16 * 3600])
+async def test_timetz_refuses_unrepresentable_offsets(pg_url: str, seconds: float) -> None:
+    from mizzle import QueryError
+
+    stamp = dt.time(2, 3, tzinfo=dt.timezone(dt.timedelta(seconds=seconds)))
+    async with await Database.connect(pg_url) as db, db.transaction() as tx:
+        await tx.execute(
+            sql("CREATE TEMP TABLE fuzz_clocks (at timetz, ats timetz[]) ON COMMIT DROP")
+        )
+        with pytest.raises(QueryError):
+            await tx.insert(Clocks).values(at=stamp)
+        with pytest.raises(QueryError):
+            await tx.insert(Clocks).values(ats=[stamp])
+        assert await tx.select(Clocks.at).from_(Clocks) == []
+
+
+async def test_plain_time_does_not_discard_an_offset(pg_url: str) -> None:
+    from mizzle import QueryError
+
+    class Events(Table, name="clock_events"):
+        at = time()
+
+    async with await Database.connect(pg_url) as db, db.transaction() as tx:
+        await tx.execute(sql("CREATE TEMP TABLE clock_events (at time) ON COMMIT DROP"))
+        with pytest.raises(QueryError):
+            await tx.insert(Events).values(at=dt.time(2, 3, tzinfo=dt.UTC))
+        assert await tx.select(Events.at).from_(Events) == []

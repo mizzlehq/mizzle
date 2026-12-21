@@ -68,7 +68,9 @@ export function jsonArrayToPg(text: string, arrayType = ""): string | null {
         return pgQuote(raw)
       }
       default: {
-        const token = /^(?:-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?|true|false|null)/.exec(text.slice(i))
+        const token = /^(?:-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?|true|false|null)/.exec(
+          text.slice(i)
+        )
         if (token === null) throw new SyntaxError("not a JSON value")
         i += token[0].length
         if (token[0] === "null") return "NULL"
@@ -77,6 +79,8 @@ export function jsonArrayToPg(text: string, arrayType = ""): string | null {
     }
   }
   try {
+    space()
+    if (text[i] !== "[") return null
     const literal = value(true)
     space()
     return i === text.length ? literal : null

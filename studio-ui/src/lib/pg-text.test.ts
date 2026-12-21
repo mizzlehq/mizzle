@@ -78,3 +78,11 @@ test("Enter on an untouched NULL cell keeps it NULL (H20)", () => {
   // An empty string that was opened as one stays an empty string.
   assert.equal(enteredText(false, ""), "")
 })
+
+test("malformed array numbers and non-array JSON are left alone", () => {
+  for (const text of ["[01]", "[-01.0]", "[1, 02e3]", "[[00]]", "1", "true", "{}"]) {
+    assert.equal(jsonArrayToPg(text), null)
+    assert.equal(toDbText(column("integer[]"), text), text)
+  }
+  assert.equal(jsonArrayToPg("  [0, -0, 0.5, 0e-3]  "), '{"0","-0","0.5","0e-3"}')
+})

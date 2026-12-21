@@ -16,6 +16,7 @@ from collections.abc import Collection, Mapping
 from typing import Literal, cast
 
 from mizzle.core.errors import SchemaError
+from mizzle.core.schema.types import check_length, numeric_modifier, temporal_precision
 from mizzle.core.snapshot import ColumnSnap, PrimaryKeySnap, TableSnap
 from mizzle.core.steps import (
     AddColumn,
@@ -58,6 +59,7 @@ _TYPE_SHAPE = (
     rf"{_PRECISION}?(?:\s+with(?:out)?\s+time\s+zone)?"
     rf"|interval(?:{_PRECISION}|\s+{_INTERVAL_FIELDS}{_PRECISION}?)?"
     rf"|(?:double\s+precision|(?:character|char|bit)\s+varying){_MODIFIER}?"
+    r"|(?:numeric|decimal)\s*\(\s*[0-9]+\s*,\s*-[0-9]+\s*\)"
     rf"|{_NAME}(?:\.{_NAME})?{_MODIFIER}?)"
     r"(?:\[[0-9]*\])*"
 )
@@ -115,6 +117,33 @@ def _type(data: Mapping[str, object], field: str = "type") -> str:
     value = _str(data, field)
     if len(value) > 100 or not _TYPE.fullmatch(value):
         raise SchemaError(f"unsupported column type {value!r}")
+    # The server silently clamps excessive fractional precision. Validate the
+    # unqualified built-ins here so the preview describes what will be stored.
+    if match := re.match(r"([a-zA-Z\s]+)\(\s*(\d+)(?:\s*,\s*(-?\d+))?\s*\)", value):
+        kind = " ".join(match[1].lower().split())
+        size = int(match[2])
+        scale = int(match[3]) if match[3] else None
+        if kind in ("numeric", "decimal"):
+            numeric_modifier(size, scale)
+        elif kind in ("timestamp", "timestamptz", "time", "timetz", "interval") or kind.startswith(
+            "interval "
+        ):
+            if scale is not None:
+                raise SchemaError(f"{kind} takes one precision")
+            temporal_precision(size)
+        elif kind in (
+            "varchar",
+            "char",
+            "character",
+            "character varying",
+            "char varying",
+            "bit",
+            "varbit",
+            "bit varying",
+        ):
+            if scale is not None:
+                raise SchemaError(f"{kind} takes one length")
+            check_length(kind, size)
     return value
 
 

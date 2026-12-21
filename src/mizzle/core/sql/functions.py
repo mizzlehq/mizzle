@@ -13,11 +13,11 @@ import enum
 import math
 import re
 import uuid
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from dataclasses import replace as _replace
 from decimal import Decimal
-from typing import Literal, get_args, overload
+from typing import Literal, TypeGuard, get_args, overload
 from typing import cast as _cast
 
 from mizzle.core.errors import QueryError
@@ -75,6 +75,38 @@ def sql_type_of(value: object) -> str | None:
 
 
 SCALAR_CONTAINERS = (str, bytes, bytearray, memoryview, Mapping)
+
+
+def array_collection(value: object) -> TypeGuard[Collection[object]]:
+    """asyncpg accepts sized collections such as ranges, sets and deques as arrays."""
+    return isinstance(value, Collection) and not isinstance(value, SCALAR_CONTAINERS)
+
+
+def check_array_operand(value: object, column: ColumnBase | None, *, array: bool = True) -> None:
+    """PostgreSQL flattens nested empty arrays, so ALL and @> can match every row."""
+    if not array:
+        # A JSON or untyped expression can take an object or scalar too.
+        if array_collection(value) and len(value) == 0:
+            raise QueryError("an empty container is never a useful operand")
+        return
+    if not array_collection(value):
+        raise QueryError("expected an array of values")
+    accepts = column.base_column().accepts if column is not None else ()
+    current: Collection[object] = value
+    # An array must be rectangular, so its first element gives the next dimension.
+    # A JSON array or vector, however, may itself be a scalar element.
+    for _ in range(6):  # PostgreSQL supports at most six array dimensions.
+        if len(current) == 0:
+            raise QueryError("an empty array is never a useful operand")
+        first = next(iter(current))
+        if (
+            not array_collection(first)
+            or accepts is None
+            or (object not in accepts and isinstance(first, accepts))
+        ):
+            return
+        current = first
+    raise QueryError("too many array dimensions")
 
 
 def membership_values(values: Iterable[object]) -> list[object]:

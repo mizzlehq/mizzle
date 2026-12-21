@@ -15,7 +15,7 @@ from mizzle.core.compiler import CompiledQuery, Compiler, interval_text
 from mizzle.core.errors import QueryError
 from mizzle.core.sql.alias import real_table
 from mizzle.core.sql.nodes import Node
-from mizzle.dialects.postgres.types import CustomColumn, JsonText
+from mizzle.dialects.postgres.types import CustomColumn, JsonText, timetz_seconds
 
 if TYPE_CHECKING:
     from mizzle.core.query.merge import Merge, MergeWhen
@@ -56,7 +56,7 @@ def _trim_fraction(text: str) -> str:
 
 def _offset_text(offset: datetime.timedelta) -> str:
     """UTC offsets as PostgreSQL prints them: +00, +05:45, -03:30."""
-    seconds = int(offset.total_seconds())
+    seconds = timetz_seconds(offset)
     sign = "-" if seconds < 0 else "+"
     hours, rest = divmod(abs(seconds), 3600)
     minutes, secs = divmod(rest, 60)
@@ -352,11 +352,15 @@ class PostgresCompiler(Compiler):
         self._scopes.append({plan.table: alias})
         try:
             a = self.quote(alias)
-            # ponytail: json_build_array takes at most 100 arguments, so a table loaded
-            # through with_ can have at most 100 columns + relations.
             values = [self.json_value(f"{a}.{self.column_name(c)}", c) for _, c in plan.columns]
             values += [self._child(lk, child, alias) for _, lk, child in plan.children]
-            row = f"json_build_array({', '.join(values)})"
+            if len(values) > 100:
+                # PostgreSQL caps function arguments at 100. An array constructor
+                # preserves the positional decoder's field order without that cap.
+                items = ", ".join(f"to_json({value})" for value in values)
+                row = f"array_to_json(ARRAY[{items}])"
+            else:
+                row = f"json_build_array({', '.join(values)})"
             conditions = [
                 f"{a}.{self.column_name(t)} = {self.quote(parent)}.{self.column_name(s)}"
                 for s, t in zip(link.source_columns, link.target_columns, strict=True)

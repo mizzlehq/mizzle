@@ -471,7 +471,9 @@ class _Parser:
         if not column.quoted_type and self.accept("("):
             column.args.append(self.number())
             while self.accept(","):
-                column.args.append(self.number())
+                # PostgreSQL 15+ permits a negative scale on numeric(p, s).
+                signed = type_name in ("numeric", "decimal") and len(column.args) == 1
+                column.args.append(self.number(signed=signed))
             self.expect(")")
         while self.accept("["):
             self.expect("]")
@@ -492,11 +494,12 @@ class _Parser:
             else:
                 return column
 
-    def number(self) -> int:
+    def number(self, *, signed: bool = False) -> int:
+        sign = "-" if signed and self.accept("-") else ""
         tok = self.next()
         if tok.kind != "num" or "." in tok.text:
             raise self.error(tok.line, f"expected a whole number, found {_found(tok)}")
-        return _integer(tok.text, self.path, tok.line)
+        return _integer(sign + tok.text, self.path, tok.line)
 
 
 def _integer(text: str, path: str, line: int) -> int:
@@ -1030,7 +1033,10 @@ def _builtin(type_name: str, args: list[int], name: str | None) -> Column[object
     if kind in ("timestamp", "time"):
         if len(args) > 1:
             return f"{type_name} takes one size (the precision)"
-        return make(name, tz=tz, precision=args[0] if args else None)
+        try:
+            return make(name, tz=tz, precision=args[0] if args else None)
+        except SchemaError as exc:
+            return str(exc)
     sizes = [
         p
         for p in inspect.signature(make).parameters.values()
@@ -1311,9 +1317,10 @@ class _Writer:
             if m := re.fullmatch(pattern, base):
                 base = m.expand(short)
                 break
-        if (m := re.fullmatch(r"(\w+)(?:\((\d+(?:,\s*\d+)*)\))?", base)) and (
-            m.group(1) not in self.enum_names()
-        ):
+        pattern = r"(\w+)(?:\((\d+(?:,\s*\d+)*)\))?"
+        if base.startswith("numeric("):
+            pattern = r"(numeric)\((\d+(?:,\s*-?\d+)?)\)"
+        if (m := re.fullmatch(pattern, base)) and m.group(1) not in self.enum_names():
             args = [int(a) for a in m.group(2).split(",")] if m.group(2) else []
             built = _builtin(m.group(1), args, None)
             if built is None:

@@ -165,8 +165,7 @@ async def seed(c: httpx.AsyncClient, name: str, server: Server) -> Shop:
         "id"
     ]
     replica = os.environ.get("SHOP_REPLICA_URL")
-    if replica:  # the app looks users up on the replica
-        await wait_for_replica(server.url, with_database(replica, DB_NAME))
+    # Writes check the seller and store on the primary without waiting for replay.
     store = await post("/stores", {"slug": name, "name": name}, seller)
     products = [
         (

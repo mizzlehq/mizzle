@@ -56,7 +56,7 @@ from mizzle.dialects.base import (
     ResetMode,
 )
 from mizzle.dialects.postgres.pool import Pool
-from mizzle.dialects.postgres.types import encode_json
+from mizzle.dialects.postgres.types import encode_json, timetz_seconds
 
 log = logging.getLogger("mizzle")
 
@@ -701,7 +701,7 @@ def _timetz_encode(value: dt.time) -> tuple[int, int]:
         raise TypeError("a timetz value needs a time zone")
     micros = ((value.hour * 60 + value.minute) * 60 + value.second) * 1_000_000
     # PostgreSQL counts the offset west of UTC: the sign is the opposite of Python's.
-    return micros + value.microsecond, -int(offset.total_seconds())
+    return micros + value.microsecond, -timetz_seconds(offset)
 
 
 def _timetz_decode(data: tuple[int, int]) -> dt.time:

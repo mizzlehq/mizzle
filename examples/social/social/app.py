@@ -175,7 +175,9 @@ async def post_detail(db: DB, me: Me, post_id: int) -> PostDetail:
             "comments": {"order_by": Comments.id, "with_": {"author": True}},
         },
     )
-    assert post is not None and post.author is not None
+    # A concurrent delete can remove the post after the visibility check.
+    if post is None or post.author is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "no such post")
     likes = await counts(db, Likes, [post_id])
     return PostDetail(
         post=PostOut.model_validate(post),
@@ -250,8 +252,10 @@ async def feed(
         where=and_(visible, lt(Posts.id, before) if before is not None else None),
         with_={"author": True},
         order_by=desc(Posts.id),
-        limit=limit,
+        limit=limit + 1,
     )
+    has_more = len(posts) > limit
+    posts = posts[:limit]
     ids = [p.id for p in posts]
     likes, comments = await counts(db, Likes, ids), await counts(db, Comments, ids)
     items = [
@@ -263,7 +267,7 @@ async def feed(
         )
         for p in posts
     ]
-    return Feed(items=items, next_before=ids[-1] if len(ids) == limit else None)
+    return Feed(items=items, next_before=ids[-1] if has_more else None)
 
 
 async def _unique_violation(_request: Request, exc: Exception) -> JSONResponse:

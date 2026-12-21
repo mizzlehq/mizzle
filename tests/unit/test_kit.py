@@ -143,6 +143,7 @@ def test_ddl_strings_read_the_same_with_standard_conforming_strings_off(
     [
         ("varchar(255)", "character varying(255)"),
         ("numeric(10, 2)", "numeric(10,2)"),
+        ("numeric(10)[]", "numeric(10,0)[]"),
         ("timestamptz", "timestamp with time zone"),
         ("text[]", "text[]"),
         ("varchar(5)[]", "character varying(5)[]"),

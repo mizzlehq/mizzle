@@ -646,3 +646,79 @@ async def test_contained_by_an_empty_array(vals: Database) -> None:
     for useless in (contains, overlaps):
         with pytest.raises(QueryError, match="empty"):
             useless(Vals.tags, [])
+
+
+@pytest.mark.parametrize("kind", ["any", "all", "contains", "overlaps", "json", "expression"])
+async def test_prepared_predicates_reject_empty_operands_before_delete(
+    vals: Database, kind: str
+) -> None:
+    from mizzle import QueryError, all_, any_, contains, ne, overlaps
+
+    values = placeholder("items")
+    predicate = {
+        "any": eq(Vals.n, any_(values)),
+        "all": ne(Vals.n, all_(values)),
+        "contains": contains(Vals.nums, values),
+        "overlaps": overlaps(Vals.nums, values),
+        "json": contains(Vals.doc, values),
+        "expression": contains(sql("{}", Vals.nums), values),
+    }[kind]
+    delete = vals.delete(Vals).where(predicate).prepare()
+    with pytest.raises(QueryError):
+        await delete.execute(items=[])
+    assert await vals.select(Vals.id).from_(Vals).order_by(Vals.id) == [(1,), (2,), (3,)]
+
+
+@pytest.mark.parametrize("invalid", [[[]], [range(0)], bytearray(b"12"), {"1": 2}])
+async def test_quantifiers_refuse_invalid_arrays(vals: Database, invalid: Any) -> None:
+    from mizzle import QueryError, all_, ne
+
+    with pytest.raises(QueryError):
+        await _ids(vals, ne(Vals.n, all_(invalid)))
+    prepared = vals.select(Vals.id).from_(Vals).where(ne(Vals.n, all_(placeholder("p")))).prepare()
+    with pytest.raises(QueryError):
+        await prepared.execute(p=invalid)
+
+
+async def test_prepared_empty_operands_with_valid_meanings(vals: Database) -> None:
+    from mizzle import any_, contained_by, contains, in_, not_in
+
+    for condition, value, expected in (
+        (contained_by(Vals.tags, placeholder("p")), [], [(2,)]),
+        (in_(Vals.n, placeholder("p")), [], []),
+        (not_in(Vals.n, placeholder("p")), [], [(1,), (2,), (3,)]),
+        (contains(Vals.doc, placeholder("p")), {}, [(2,)]),
+        (eq(Vals.doc, any_(placeholder("p"))), [[], ["x", 5, True]], [(1,)]),
+    ):
+        query = vals.select(Vals.id).from_(Vals).where(condition).order_by(Vals.id).prepare()
+        assert await query.execute(p=value) == expected
+
+
+async def test_contains_rejects_nested_empty_array_but_keeps_nonempty_dimensions(
+    vals: Database,
+) -> None:
+    from mizzle import QueryError, contains
+
+    with pytest.raises(QueryError):
+        await _ids(vals, contains(Vals.nums, [[]]))
+    expr = contains(Vals.nums, placeholder("p"))
+    prepared = vals.select(Vals.id).from_(Vals).where(expr).prepare()
+    with pytest.raises(QueryError):
+        await prepared.execute(p=[[]])
+    assert await prepared.execute(p=[[1, 2]]) == [(1,)]
+
+
+async def test_array_filters_check_other_sized_collections(vals: Database) -> None:
+    from collections import deque
+
+    from mizzle import QueryError, contains
+
+    with pytest.raises(QueryError, match="empty"):
+        await _ids(vals, contains(Vals.nums, range(0)))
+    for operand in (deque([1.9]), [deque([1.9])], {1.9}):
+        with pytest.raises(QueryError, match="truncated"):
+            await _ids(vals, contains(Vals.nums, operand))
+        query = vals.select(Vals.id).from_(Vals).where(contains(Vals.nums, placeholder("p")))
+        with pytest.raises(QueryError, match="truncated"):
+            await query.prepare().execute(p=operand)
+    assert await _ids(vals, contains(Vals.nums, range(1, 3))) == [1]

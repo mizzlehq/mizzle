@@ -101,6 +101,10 @@ class Everything(Table, name="everything"):
 - `timestamp(tz=True)` values always come back as aware datetimes in UTC.
   A naive datetime you write to one means local time, as in Python: it is converted
   with the app's time zone. Pass aware datetimes (`datetime.now(UTC)`) to be exact.
+- Use a naive `datetime.time` with `time()` and an aware one with `time(tz=True)`.
+  PostgreSQL stores offsets in whole seconds from -15:59:59 to +15:59:59.
+- A numeric scale requires a precision. On PostgreSQL 15 and later, `numeric(7, -2)`
+  rounds values to the nearest hundred.
 - `precision=` keeps 0 to 6 digits of fractional seconds (default 6).
 - The pgvector types need the `vector` extension. See [Extensions](extensions.md).
 - `tsvector()` and `tsquery()` hold full-text search values as their text (see

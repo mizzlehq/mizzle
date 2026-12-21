@@ -365,3 +365,39 @@ def test_serialization_alias_keeps_explicit_values(qb: QueryBuilder) -> None:
         qb.insert(Users).values(payload).to_sql()
         == qb.insert(Users).values(email=payload.email, bio="hello").to_sql()
     )
+
+
+def test_negative_numeric_scale_rejects_rounding_and_overflow() -> None:
+    class Rounded(Table):
+        n = numeric(3, -2)
+        big = numeric(50, -2)
+
+    model = insert_model(Rounded)
+    for value in ("99900", "-99900", "0.00", "1.2e3", "100.0000"):
+        assert model(n=value).model_dump()["n"] == Decimal(value)
+    for value in ("1", "100.01", "-101", "100000", "-100000", "Infinity"):
+        with pytest.raises(pydantic.ValidationError):
+            model(n=value)
+    assert model(n="NaN").model_dump()["n"].is_nan()
+    exact = "9" * 50 + "00"
+    assert model(big=exact).model_dump()["big"] == Decimal(exact)
+    with pytest.raises(pydantic.ValidationError):
+        model(big=exact[:-1] + "1")
+
+
+def test_fixed_width_strings_and_clock_values_follow_column_constraints() -> None:
+    from mizzle.pg import char, time
+
+    class Event(Table):
+        code = char(3)
+        at = time()
+        remote = array(time(tz=True))
+
+    model = insert_model(Event)
+    model(code="ABC", at="10:00", remote=["12:30:00+02:00", None])
+    with pytest.raises(pydantic.ValidationError):
+        model(code="ABCD")
+    with pytest.raises(pydantic.ValidationError):
+        model(at="10:00:00+01:00")
+    with pytest.raises(pydantic.ValidationError):
+        model(remote=["10:00"])
