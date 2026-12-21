@@ -218,9 +218,28 @@ except QueryTimeout:
     pass
 ```
 
-The statement is cancelled on the server. `with_timeout(None)` goes back to the pool's
+The statement is cancelled on the server, also when the task is cancelled
+(`asyncio.timeout`, `task.cancel()`). `with_timeout(None)` goes back to the pool's
 default. PostgreSQL's own `statement_timeout` (for example `SET LOCAL statement_timeout`)
 raises `QueryTimeout` too.
+
+**A write that timed out outside a transaction may still have committed.** The cancel can
+reach the server just after the statement finished, and a statement outside a transaction
+commits by itself. So `QueryTimeout` (or `TimeoutError`) does not prove that nothing was
+written. Before you retry such a write, check for it, or make it safe to run twice (an
+`on_conflict` clause, a key of your own). In `db.transaction()` a timeout in the block
+rolls everything back; only a timeout or cancel of the `COMMIT` itself leaves the outcome
+unknown.
+
+The error normally comes once the server has confirmed that the statement ended, a few
+round trips after the timeout. When the server does not answer:
+
+- Outside a transaction the error comes 1 second after the timeout at the latest. mizzle
+  goes on waiting for the server in the background, for 5 seconds in all, then closes the
+  connection. Until then the connection counts as in use, and `db.close()` waits for it.
+- In a transaction the `ROLLBACK` has 5 seconds, then the connection is closed, which rolls
+  back too. You get the error of the block; a note on it tells of the failed `ROLLBACK`. The
+  same limit holds for savepoints and for the reset of a connection.
 
 ## Errors
 
@@ -235,8 +254,9 @@ except MizzleError:
 
 Errors the database raises are `DatabaseError`s. They carry the SQL (`exc.sql`), the
 driver's exception (`exc.original`), and `exc.sqlstate`, PostgreSQL's
-[error code](https://www.postgresql.org/docs/current/errcodes-appendix.html). Constraint
-errors also name the constraint or column:
+[error code](https://www.postgresql.org/docs/current/errcodes-appendix.html). `exc.constraint`,
+`exc.table` and `exc.column` hold the names the server gives, also for an exclusion
+constraint and for `RAISE ... USING CONSTRAINT = '...'`:
 
 ```python
 try:
@@ -257,7 +277,7 @@ Messages leave your values out: the server's detail line
 | `NotNullViolation` | A `NOT NULL` column got `NULL`. `exc.column` names it. |
 | `CheckViolation` | A `CHECK` constraint failed. `exc.constraint`. |
 | `SerializationFailure` | A serialization conflict (`40001`) or a deadlock (`40P01`). Safe to retry: use `db.retry`. |
-| `QueryTimeout` | The statement ran longer than its timeout and was cancelled. |
+| `QueryTimeout` | The statement ran longer than its timeout and was cancelled ([a write may have committed](#timeouts)). |
 | `ConnectionError` | No connection could be made or taken from the pool, or the connection was lost. A plain read is retried once on a new connection first; writes and raw SQL are never retried. |
 | `QueryError` | A query cannot be built: `update`/`delete` without `.where()` (use `.all_rows()` to mean every row), `retry()` inside a transaction, isolation on a nested transaction, `batch_size < 1`... |
 | `RelationNotLoaded` | You read a relation the query did not load: add it to `with_`. |
