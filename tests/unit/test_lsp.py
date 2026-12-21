@@ -415,7 +415,7 @@ def test_sqlite_completion_leaves_out_postgresql_only_items() -> None:
         return {cast(str, item["label"]) for item in found}
 
     with patch("mizzle.kit.lsp._dialect", return_value="sqlite"):
-        assert labels("") == {"table", "view"}
+        assert labels("") == {"table"}  # SQLite refuses a view
         assert labels("table t @") == {"storage"}
         column = labels("table t {\n  a text @")
         assert {"default", "collate", "on_delete"} <= column
@@ -423,3 +423,71 @@ def test_sqlite_completion_leaves_out_postgresql_only_items() -> None:
         assert labels("table t {\n  @@index(a) @") == {"name", "unique", "where"}
         assert labels("table t {\n  @@index(a) @using(") == {"btree"}
         assert not labels("table t {\n  @@") & {"rls", "policy"}
+
+
+def labels_at(text: str, dialect: str = "postgresql") -> set[str]:
+    """The suggestions where | is."""
+    from unittest.mock import patch
+
+    from mizzle.kit.lsp import _completion
+
+    before, after = text.split("|")
+    lines = before.split("\n")
+    with patch("mizzle.kit.lsp._dialect", return_value=dialect):
+        found = _completion(before + after, len(lines) - 1, len(lines[-1]))
+    return {cast(str, item["label"]) for item in found}
+
+
+def test_completion_sees_parens_opened_on_an_earlier_line() -> None:
+    # L8: each line was read on its own.
+    table = "table t {{\n  a int\n  {}\n}}\n"
+    assert labels_at(table.format("@@index(\n    lower(a),\n    |")) == {"a"}
+    index = labels_at(table.format("@@index(\n    a\n  ) @|"))
+    assert index == {"name", "nulls_not_distinct", "ops", "unique", "using", "where", "with"}
+    assert "cascade" in labels_at(table.format("b int -> t.a @on_delete(\n    |"))
+    assert not labels_at(table.format("@@check(\n    a |\n  )"))
+    assert not labels_at("view v {\n  a int\n} as (\n  |\n)")
+    assert labels_at("view v {\n  a int\n} as (\n  SELECT 1\n)\n|") >= {"table", "view"}
+
+
+def test_completion_knows_the_directive_and_statement() -> None:
+    # L8: @using( of a policy offered index methods, a view column table attributes, ...
+    table = "table t {{\n  a int\n  {}\n}}\n"
+    assert "gin" in labels_at(table.format("@@index(a) @using(|"))
+    for line in [
+        "@@policy(p) @using(|",
+        "@@index(a) @on_delete(|",
+        "b int @check_option(|",
+        "@@typo(a) @|",
+        "// @|",
+    ]:
+        assert not labels_at(table.format(line)), line
+    view = "view v {} {{\n  a int{}\n}} as (SELECT 1)"
+    assert not labels_at(view.format("@materialized", " @|"))
+    assert labels_at(view.format("@materialized", "\n  @@|")) == {"index"}
+    assert not labels_at(view.format("", "\n  @@|"))  # only a materialized view has indexes
+    assert not labels_at("table t {\n  a int\n}\n@|")
+    assert not labels_at("view v @|", "sqlite")  # L6
+
+
+def test_a_role_may_have_the_name_of_a_table() -> None:
+    # L8: the role replaced the table of the same name.
+    from mizzle.kit.lsp import _definition
+
+    text = (
+        "table admin {\n  id int\n}\nrole admin\n"
+        "table t {\n  a int -> admin.id\n  @@policy(p) @to(admin)\n}\n"
+    )
+    assert labels_at(text.replace("admin.id", "|")) == {"admin", "t"}
+    for line, expected in [(5, 0), (6, 3), (3, 3)]:
+        at = text.split("\n")[line].index("admin") + 1
+        found = _definition(text, line, at)
+        assert found and cast(dict[str, int], found["start"])["line"] == expected
+
+
+def test_definition_sees_parens_opened_on_an_earlier_line() -> None:
+    from mizzle.kit.lsp import _definition
+
+    text = "enum b { x }\ntable t {\n  a int\n  b text\n  @@index(\n    a, b\n  )\n}\n"
+    found = _definition(text, 5, 8)
+    assert found and cast(dict[str, int], found["start"])["line"] == 3

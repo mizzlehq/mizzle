@@ -40,6 +40,7 @@ from typing import Literal, cast, final
 
 from mizzle import pg
 from mizzle.core.errors import SchemaError
+from mizzle.core.naming import Casing
 from mizzle.core.query.builder import QueryBuilder
 from mizzle.core.schema.column import Column, ColumnBase, ReferentialAction
 from mizzle.core.schema.constraints import (
@@ -615,7 +616,7 @@ class _Builder:
             self.specs[key] = t
         self.classes: dict[str, type[Table]] = {}
         self.attr_of: dict[str, dict[str, str]] = {}  # table -> column -> Python attribute
-        self.index_lines: dict[str, int] = {}  # index name -> its @@index line
+        self.index_lines: dict[tuple[str, str], int] = {}  # (table, index) -> its @@index line
 
     def error(self, line: int, message: str) -> SchemaError:
         return SchemaError(f"{self.path}:{line}: {message}")
@@ -638,11 +639,13 @@ class _Builder:
         # OrderItems.b ..., OrderItems: ... or order_items: ...; a whole name, which may
         # hold a space or a dot (H27).
         found: list[tuple[str, SchemaError]] = []
+        twice = re.search(r": two indexes are both named '(.*)';", message)
         for key, spec in self.specs.items():
+            at = self.index_lines.get((key, twice.group(1)), spec.line) if twice else spec.line
             cls = self.classes[key].__name__
             for table in (cls, spec.name):
                 if message.startswith(f"{table}:"):
-                    found.append((key, self.error(spec.line, key + message[len(table) :])))
+                    found.append((key, self.error(at, key + message[len(table) :])))
             for c in spec.columns:
                 column = f"{cls}.{self.attr_of[key][c.name]}"
                 if message.startswith(column) and message[len(column) :][:1] in (" ", ":"):
@@ -650,8 +653,9 @@ class _Builder:
                     found.append((key, self.error(c.line, f"{key}.{_name(c.name)}{rest}")))
         if found:  # two tables in two schemas: the one being built
             return next((e for key, e in found if key == self.building), found[0][1])
-        if (m := re.match(r"index '(.*?)'", message)) and m.group(1) in self.index_lines:
-            return self.error(self.index_lines[m.group(1)], message)
+        if m := re.match(r"index '(.*?)'", message):
+            found_at = self.index_lines.get((self.building, m.group(1)))
+            return exc if found_at is None else self.error(found_at, message)
         return exc
 
     def names(self) -> Iterator[tuple[str, int]]:
@@ -701,6 +705,10 @@ class _Builder:
             ]:
                 raise self.error(line, f"@{bad[0]} is PostgreSQL only, not SQLite")
 
+        def refuse_sql(text: str | None, line: int, where: str) -> None:
+            if problem := _not_sqlite_sql(text or "", self.path, line):
+                raise self.error(line, f"{where}: {problem}")
+
         for spec in self.specs.values():
             if spec.kind == "view":
                 raise self.error(spec.line, "SQLite schema creation does not support views yet")
@@ -713,19 +721,46 @@ class _Builder:
                 refuse(c.attrs, "column", c.line)
                 for kind in ("id", "unique"):  # @unique(nulls_not_distinct)
                     refuse(dict(_items(c.attrs.get(kind), self.path, c.line)), kind, c.line)
+                if not _is_now(default := c.attrs.get("default") or "", self.path, c.line):
+                    refuse_sql(default, c.line, f"column {c.name!r}: @default")
+                refuse_sql(c.attrs.get("generated"), c.line, f"column {c.name!r}: @generated")
             for d in spec.directives:
                 if d.kind in ("rls", "policy"):
                     raise self.error(d.line, f"@@{d.kind}: SQLite has no row-level security")
                 refuse(d.attrs, d.kind, d.line)
+                if d.kind in ("check", "index"):
+                    refuse_sql(d.keys, d.line, f"@@{d.kind}")
+                refuse_sql(d.attrs.get("where"), d.line, "@where")
 
     def check_sqlite_tables(self, snapshot: Snapshot) -> None:
         """What SQLite's CREATE TABLE refuses, at its table or column line: the same
         checks in dialects/sqlite/ddl.py name neither."""
+        from mizzle.dialects.sqlite.ddl import column_sql
+        from mizzle.dialects.sqlite.types import identifier_key
+
         native = ("INTEGER", "INTEGER AUTOINCREMENT", "INT", "TEXT", "BLOB", "REAL", "ANY")
+        taken: dict[str, str] = {}  # tables and indexes share their names, in any case
+
+        def reserve(what: str, name: str, line: int) -> None:
+            folded = identifier_key(name)
+            if folded == "__mizzle_migrations":
+                raise self.error(line, f"{what}: mizzle keeps its migrations under this name")
+            if folded.startswith("sqlite_"):
+                raise self.error(line, f"{what}: SQLite reserves names that start with sqlite_")
+            if folded in taken:
+                raise self.error(
+                    line, f"{what}: {taken[folded]} has this name already (SQLite ignores case)"
+                )
+            taken[folded] = what
+
         for key, spec in self.specs.items():
             table = snapshot["tables"][f"main.{spec.name}"]
             flags, pk = table.get("options", {}), table["primary_key"]
             at, where = spec.at.get("storage", spec.line), f"table {key!r}"
+            reserve(where, spec.name, spec.line)
+            for name in table["indexes"]:
+                reserve(f"index {name!r}", name, self.index_lines[key, name])
+            columns: dict[str, str] = {}
             if any(v != "true" for v in flags.values()):
                 raise self.error(
                     at, f"{where}: SQLite storage takes strict: true, without_rowid: true"
@@ -735,6 +770,10 @@ class _Builder:
             for c in spec.columns:
                 declared = table["columns"][c.name]["type"]
                 column = f"{where} column {c.name!r}"
+                if (same := columns.setdefault(identifier_key(c.name), c.name)) != c.name:
+                    raise self.error(
+                        c.line, f"{column}: the same name as {same!r} (SQLite ignores case)"
+                    )
                 if declared == "INTEGER AUTOINCREMENT" and (not pk or pk["columns"] != [c.name]):
                     raise self.error(
                         c.line, f"{column}: SQLite serial() requires a single-column primary key"
@@ -749,6 +788,11 @@ class _Builder:
                         f"{column}: SQLite STRICT tables require native storage types,"
                         f" not {declared}",
                     )
+                try:
+                    column_sql(table["columns"][c.name], "")
+                except SchemaError as exc:
+                    message = str(exc).removeprefix(f"{c.name}: ")
+                    raise self.error(c.line, f"{column}: {message}") from exc
 
     def build(self) -> tuple[list[type[Table]], list[SchemaObject]]:
         if self.sqlite:
@@ -782,6 +826,8 @@ class _Builder:
         where = f"{spec.kind} {key!r}"
         allowed = _TABLE_ATTRS if spec.kind == "table" else _VIEW_ATTRS
         self.check_attrs(spec.attrs, allowed, spec.line, where)
+        if not spec.columns:
+            raise self.error(spec.line, f"{where} has no columns")
         attr_of = self.attr_of[key]
         body: dict[str, object] = {}
         for c in spec.columns:
@@ -1071,8 +1117,9 @@ class _Builder:
         if (
             self.is_enum(c)
             and not c.array
-            and raw.upper() != "NULL"  # SQL, not a label
             and re.fullmatch(rf"\w+|{_TEXT}|'(?:[^']|'')*'", raw)
+            # NULL is SQL, unless the enum has that very label
+            and (raw.upper() != "NULL" or raw in list(self.enums[c.enum_key][0]))
         ):
             cls = self.enums[c.enum_key][0]
             if raw[0] == "'":  # 'text' as SQL writes it
@@ -1084,7 +1131,7 @@ class _Builder:
             return cls(value)
         if re.fullmatch(_TEXT, raw):  # not "a" || "b" (G10)
             return sql(_sql_string(_unquote(raw, self.path, c.line)))
-        if self.sqlite and re.fullmatch(r"now\(\s*\)", raw, re.IGNORECASE):
+        if self.sqlite and _is_now(raw, self.path, c.line):
             # SQLite has no now(). date() stores YYYY-MM-DD, without the time.
             return sql("CURRENT_DATE" if c.type == "date" else "CURRENT_TIMESTAMP")
         return sql(raw)  # now(), 0, true, gen_random_uuid(), 'a'::text, ...
@@ -1150,16 +1197,51 @@ def _builtin(type_name: str, args: list[int], name: str | None) -> Column[object
         return str(exc)
 
 
-_DIRECTION = re.compile(r"((?:\s+(?:ASC|DESC))?(?:\s+NULLS\s+(?:FIRST|LAST))?)$", re.I)
+def _code(text: str, path: str, line: int) -> list[_Tok]:
+    """The tokens of SQL from inside ( ), without line ends and comments."""
+    toks = _Parser(text, path, line, depth=1).toks
+    return [t for t in toks if t.kind not in ("nl", "eof") and not t.text.startswith("/*")]
+
+
+def _is_now(text: str, path: str, line: int) -> bool:
+    """Whether SQL is only now(), whatever ( ) or comments are around it."""
+    code = [t.text.lower() for t in _code(text, path, line)]
+    while code[:1] == ["("] and code[-1] == ")":
+        code = code[1:-1]
+    return code == ["now", "(", ")"]
+
+
+def _not_sqlite_sql(text: str, path: str, line: int) -> str | None:
+    """What in this SQL works on PostgreSQL only, if anything."""
+    code = _code(text, path, line)
+    bracket = False  # inside a SQLite [quoted name]
+    for i, tok in enumerate(code):
+        if tok.kind == "op" and tok.text in "[]":
+            bracket = tok.text == "["
+        elif not bracket and tok.text == "::":
+            return "SQLite has no :: casts, use CAST(value AS type)"
+        elif (
+            not bracket
+            and tok.kind == "name"
+            and tok.text.lower() == "now"
+            and [t.text for t in code[i + 1 : i + 2]] == ["("]
+        ):
+            return "SQLite has no now() inside an expression, use CURRENT_TIMESTAMP"
+    return None
 
 
 def _with_opclass(key: str, opclass: str, path: str, line: int) -> str:
     """``lower(a) DESC /* why */`` -> ``lower(a) text_pattern_ops DESC /* why */``: the
     operator class before ASC/DESC/NULLS, which come before any trailing comment."""
-    toks = _Parser(key, path, line, depth=1).toks[:-1]
-    code = [t for t in toks if not t.text.startswith("/*")]
-    end = code[-1].end if code else len(key)
-    return _DIRECTION.sub(rf" {opclass}\1", key[:end], 1) + key[end:]
+    code = _code(key, path, line)
+    words = [t.text.upper() if t.kind == "name" else "" for t in code]
+    n = len(code)  # where ASC/DESC/NULLS starts
+    if words[-2:] in (["NULLS", "FIRST"], ["NULLS", "LAST"]):
+        n -= 2
+    if n and words[n - 1] in ("ASC", "DESC"):
+        n -= 1
+    at = code[n].start if n < len(code) else code[-1].end if code else len(key)
+    return f"{key[:at].rstrip()} {opclass} {key[at:].lstrip()}".rstrip()
 
 
 def _index_keys(text: str, path: str, line: int) -> list[str]:
@@ -1244,7 +1326,8 @@ class _Maker:
         if name is None:
             suffix = "key" if "unique" in d.attrs else "idx"
             name = _made_name(f"{self.spec.name}_{'_'.join(self.columns)}_{suffix}")
-        b.index_lines[name] = d.line
+        key = _key_text(self.spec.schema, self.spec.name, b.default_schema)
+        b.index_lines[key, name] = d.line
         nulls = self.flags(("nulls_not_distinct",))
         item = (unique_index if self.flags(("unique",))["unique"] else index)(name, **nulls)
         ops = _items(d.attrs.get("ops"), b.path, d.at.get("ops", d.line))
@@ -1327,11 +1410,18 @@ def to_snapshot(text: str, path: str = "schema.mizzle", *, dialect: str = "postg
         raise builder.located(exc) from exc
 
 
-def to_python(text: str, path: str = "schema.mizzle", *, dialect: str = "postgresql") -> str:
-    """A Python schema module for a ``.mizzle`` file."""
+def to_python(
+    text: str,
+    path: str = "schema.mizzle",
+    *,
+    dialect: str = "postgresql",
+    casing: Casing | None = None,
+) -> str:
+    """A Python schema module for a ``.mizzle`` file, for a config with this ``casing``: the
+    columns keep the names the file gives them."""
     source = path.replace("\\", "/").rsplit("/", 1)[-1]
     return render_schema_module(
-        to_snapshot(text, path, dialect=dialect), f"`mizzle schema` from {source}"
+        to_snapshot(text, path, dialect=dialect), f"`mizzle schema` from {source}", casing
     )
 
 
@@ -1748,6 +1838,7 @@ def format_mizzle(text: str, path: str = "schema.mizzle", *, dialect: str = "pos
     text = text.removeprefix("\ufeff").replace("\r\n", "\n")  # (F40)
     before = to_snapshot(text, path, dialect=dialect)
     out: list[tuple[str, bool]] = []  # (line, kept as written)
+    opens: set[int] = set()  # lines of out that end in {, before any comment
     group: list[tuple[int, str, list[str]]] = []  # a run of column lines: (index, indent, parts)
     braces, parens, block = 0, 0, ""
 
@@ -1763,6 +1854,10 @@ def format_mizzle(text: str, path: str = "schema.mizzle", *, dialect: str = "pos
 
     def track(kind: str, tok: str) -> None:
         nonlocal parens, braces
+        if kind not in ("ws", "comment"):  # a comment may end in { too
+            opens.discard(len(out))
+            if kind == "op" and tok == "{":
+                opens.add(len(out))
         if kind == "op" and tok in "()":
             parens += 1 if tok == "(" else -1
         elif kind == "op" and tok in "{}" and parens == 0:
@@ -1771,9 +1866,9 @@ def format_mizzle(text: str, path: str = "schema.mizzle", *, dialect: str = "pos
     for raw, carried in zip(text.split("\n"), _carried(text), strict=True):
         if parens > 0:  # inside ( ): SQL, as written
             flush()
-            out.append((raw, True))
             for m in _scan(raw[carried:], parens):  # a { or } after the ")" counts too (F36)
                 track(cast(str, m.lastgroup), m.group())
+            out.append((raw, True))
             continue
         parts: list[str] = []  # the line's words; text inside ( ) stays in one word
         depth, first, gap = braces, "", True
@@ -1813,15 +1908,17 @@ def format_mizzle(text: str, path: str = "schema.mizzle", *, dialect: str = "pos
             flush()
     flush()
     lines: list[str] = []
+    last = -1  # where lines[-1] is in out
     for i, (line, kept) in enumerate(out):
         nxt = next((n.lstrip() for n, _ in out[i + 1 :] if n), "")
         if (
             not kept
             and line == ""
-            and (not lines or lines[-1] == "" or lines[-1].endswith("{") or nxt.startswith("}"))
+            and (not lines or lines[-1] == "" or last in opens or nxt.startswith("}"))
         ):
             continue
         lines.append(line)
+        last = i
     while lines and lines[-1] == "":
         lines.pop()
     formatted = "\n".join(lines) + "\n"

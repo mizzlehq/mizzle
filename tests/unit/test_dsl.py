@@ -1262,3 +1262,215 @@ def test_enum_default_null_is_sql(default: str) -> None:
     # L6: @default(NULL) on an enum column was checked as a label.
     source = f"enum mood {{ happy, sad }}\ntable t {{\n  m mood? @default({default})\n}}"
     assert to_snapshot(source)["tables"]["public.t"]["columns"]["m"]["default"] == default
+
+
+CASED = """enum orderState { newOrder, done }
+
+table Users {
+  id serial @id
+  createdAt text @unique
+  created_at text
+  state orderState @default(newOrder)
+}
+
+table orderItems {
+  itemId integer @id
+  userId integer -> Users.id @on_delete(cascade)
+  plainName text
+  @@index(userId, plainName)
+  @@unique(itemId, userId)
+  @@foreign_key(userId, plainName) -> pair(leftId, rightName) @name("pairFk")
+  @@check("plainName" <> '')
+}
+
+table pair {
+  leftId integer
+  rightName text
+  @@id(leftId, rightName)
+}
+
+view userNames @materialized {
+  fullName text
+  @@index(fullName)
+} as (SELECT "createdAt" AS "fullName" FROM "Users")
+"""
+
+
+def test_casing_keeps_the_written_names(tmp_path: Path) -> None:
+    # L1: under casing = "snake_case" the column createdAt became created_at.
+    out = tmp_path / "cased.py"
+    out.write_text(to_python(CASED, casing="snake_case"))
+    assert "createdAt = text(name='createdAt')" in out.read_text()
+    expected = to_snapshot(CASED)
+    assert strip_ids(build_snapshot(tables_of(out), dialect, "snake_case")) == strip_ids(expected)
+    # A name that casing gives anyway stays short, and no casing changes nothing.
+    assert "    created_at = text().not_null()" in out.read_text()
+    assert "createdAt = text()" in to_python(CASED)
+
+
+def strip_ids(snapshot: Snapshot) -> dict[str, object]:
+    return {k: v for k, v in snapshot.items() if k not in ("id", "prev_id")}
+
+
+@pytest.mark.parametrize(
+    "default",
+    ["now()", "(now())", "now() /* today */", "/* a */ (( NOW /* b */ (\n) ))", "now() -- x\n"],
+)
+@pytest.mark.parametrize("kind", ["date", "timestamp"])
+def test_sqlite_translates_a_default_that_is_only_now(default: str, kind: str) -> None:
+    # L3: only the exact text now() was translated; the rest failed on INSERT.
+    source = f"table t {{\n  id serial @id\n  a {kind} @default({default})\n}}"
+    snap = to_snapshot(source, dialect="sqlite")
+    expected = "CURRENT_DATE" if kind == "date" else "CURRENT_TIMESTAMP"
+    assert snap["tables"]["main.t"]["columns"]["a"]["default"] == expected
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "a date @default(now()::date)",
+        "a date @default(coalesce(now(), 1))",
+        "a text @default('x'::text)",
+        "a text @generated(b::text)",
+        "@@check(b > NOW ())",
+        "@@index(b) @where(b > now())",
+        "@@index(lower(b::text)) @name(i)",
+    ],
+)
+def test_sqlite_refuses_postgresql_sql_at_its_line(line: str) -> None:
+    with pytest.raises(SchemaError, match=r"^x\.mizzle:3: .*SQLite has no (now\(\)|::)"):
+        to_snapshot(f"table t {{\n  b text\n  {line}\n}}", "x.mizzle", dialect="sqlite")
+
+
+@pytest.mark.parametrize(
+    "default",
+    [
+        "'now() ::'",
+        '"now()"',
+        "my_now()",
+        "datetime('now')",
+        "1 /* now() :: */",
+        "upper('::' || 'now(')",
+    ],
+)
+def test_sqlite_keeps_sql_that_only_looks_like_now(default: str) -> None:
+    source = f"table t {{\n  now text\n  a text @default({default})\n  @@check(now > '')\n}}"
+    got = to_snapshot(source, dialect="sqlite")["tables"]["main.t"]["columns"]["a"]["default"]
+    assert got == default.replace('"', "'")
+    to_snapshot("table t {\n  `a::b` int\n  @@check([a::b] > 0)\n}", dialect="sqlite")
+
+
+@pytest.mark.parametrize(
+    "keys, expected",
+    [
+        ("lower(a)DESC", "lower(a) text_pattern_ops DESC"),
+        (
+            "lower(a) DESC /* x */ NULLS LAST",
+            "lower(a) text_pattern_ops DESC /* x */ NULLS LAST",
+        ),
+        ("lower(a) nulls/**/first /* y */", "lower(a) text_pattern_ops nulls/**/first /* y */"),
+        ('"desc" COLLATE "C"ASC', '"desc" COLLATE "C" text_pattern_ops ASC'),
+        ("(a || ' DESC') /* DESC */", "(a || ' DESC') text_pattern_ops /* DESC */"),
+    ],
+)
+def test_ops_go_before_the_direction_however_it_is_written(keys: str, expected: str) -> None:
+    # L4: DESC without a space before it, or a comment inside DESC NULLS LAST.
+    source = f'table t {{\n  a text\n  @@index({keys}) @ops(text_pattern_ops) @name("x")\n}}'
+    assert to_snapshot(source)["tables"]["public.t"]["indexes"]["x"].get("expression") == expected
+
+
+@pytest.mark.parametrize(
+    "source, message",
+    [
+        ("table n {\n  x int\n  n int @default(9223372036854775808)\n}", "3: table 'n' column 'n'"),
+        ("table t {\n  a int\n}\ntable T {\n  a int\n}", "4: table 'T': table 't' has this"),
+        ("table t {\n  a int\n  A int\n}", "3: table 't' column 'A': the same name as 'a'"),
+        ("table t {\n  a int\n  @@index(a) @name(T)\n}", "3: index 'T': table 't' has this"),
+        (
+            "table t {\n  a int\n  @@index(a) @name(x)\n  @@index(a) @name(X)\n}",
+            "4: index 'X': index 'x' has this name",
+        ),
+        (
+            "table t {\n  a int\n  @@index(a) @name(x)\n}\n"
+            "table u {\n  a int\n  @@index(a) @name(x)\n}\n"
+            "table v {\n  a int\n  @@index(a) @name(x)\n}",
+            "7: index 'x': index 'x' has this name",
+        ),
+        ("\ntable __mizzle_migrations {\n  a int\n}", "2: table '__mizzle_migrations': mizzle"),
+        ("\ntable SQLite_x {\n  a int\n}", "2: table 'SQLite_x': SQLite reserves"),
+        ("table t {\n  a int\n  @@index(a) @name(sqlite_i)\n}", "3: index 'sqlite_i': SQLite"),
+        ("\ntable t {\n}", "2: table 't' has no columns"),
+    ],
+)
+def test_sqlite_name_and_value_errors_have_their_line(source: str, message: str) -> None:
+    # L5: these had no line, the line of another table, or failed only in the migration.
+    with pytest.raises(SchemaError) as exc:
+        to_snapshot(source, "x.mizzle", dialect="sqlite")
+    assert str(exc.value).startswith(f"x.mizzle:{message}")
+
+
+def test_an_empty_table_and_a_repeated_index_have_their_line() -> None:
+    with pytest.raises(SchemaError, match=r"^x\.mizzle:2: table 't' has no columns"):
+        to_snapshot("\ntable t {\n}", "x.mizzle")
+    source = "table t {\n  a int\n  @@index(a) @name(x)\n  @@index(a) @name(x) @unique\n}"
+    with pytest.raises(SchemaError, match=r"^x\.mizzle:4: t: two indexes are both named 'x'"):
+        to_snapshot(source, "x.mizzle")
+    same = "table t {\n  a int\n  @@index(a)\n  @@index(a)\n}"  # the same one twice is one
+    assert len(to_snapshot(same)["tables"]["public.t"]["indexes"]) == 1
+
+
+def test_sqlite_takes_names_that_only_look_reserved() -> None:
+    source = (
+        "table sqlitex {\n  sqlite_a int\n  @@check(sqlite_a > 0) @name(sqlite_c)\n"
+        "  @@unique(sqlite_a) @name(sqlitex)\n}"
+    )
+    assert to_snapshot(source, dialect="sqlite")["tables"]
+
+
+@pytest.mark.parametrize(
+    "label, default, expected",
+    [
+        ("null", "null", "'null'"),
+        ("NULL", "NULL", "'NULL'"),
+        ("null", "NULL", "NULL"),
+        ("sad", "null", "null"),
+    ],
+)
+def test_enum_default_null_is_a_label_when_there_is_one(
+    label: str, default: str, expected: str
+) -> None:
+    # L7: @default(null) became SQL NULL for an enum with a label null.
+    source = f"enum mood {{ {label}, happy }}\ntable t {{\n  m mood? @default({default})\n}}"
+    assert to_snapshot(source)["tables"]["public.t"]["columns"]["m"]["default"] == expected
+
+
+@pytest.mark.parametrize(
+    "source, expected",
+    [
+        (  # the blank line goes after a real {, stays after a comment that ends in {
+            "table t {\n\n\n  a int // {\n\n  longer text\n}\n",
+            "table t {\n  a int // {\n\n  longer text\n}\n",
+        ),
+        (
+            "table t { // the { first }\n\n  a int\n\n} // }\n\n// {\n\ntable u {\n  a int\n}\n",
+            "table t { // the { first }\n  a int\n} // }\n\n// {\n\ntable u {\n  a int\n}\n",
+        ),
+        (  # // } is no closing brace: the blank line before it stays
+            "table t {\n  a int\n\n  // }\n  longer text\n}\n",
+            "table t {\n  a int\n\n  // }\n  longer text\n}\n",
+        ),
+        (
+            "table t {\n  a int @default(\n  1) // {\n\n  b text\n}\n",
+            "table t {\n  a int @default(\n  1) // {\n\n  b text\n}\n",
+        ),
+        (
+            "table t @storage(\n  fillfactor: 70) { // x\n\n  a int\n}\n",
+            "table t @storage(\n  fillfactor: 70) { // x\n  a int\n}\n",
+        ),
+    ],
+)
+def test_format_ignores_braces_in_comments(source: str, expected: str) -> None:
+    # L9: a blank line after a comment ending in { was removed, so a second run
+    # lined up more columns.
+    assert format_mizzle(source) == expected
+    assert format_mizzle(expected) == expected
