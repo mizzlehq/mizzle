@@ -63,6 +63,11 @@
   subquery (ask for `alias()`); before, it could match the wrong table.
 - Fixed: `pull` warns about `ON DELETE SET NULL (columns)`; the schema-move
   hint names a `--rename` that works.
+- Fixed: a CTE named like a table, or a subquery column next to a same-named
+  table, is refused instead of reading the wrong table; a `select()` used as a
+  value is wrapped in brackets; `listen()` keeps a message sent while it starts.
+- Fixed: expression indexes on collated columns and indexes on materialized
+  views no longer show a change on every `push`.
 
 ## 0.4.2
 
