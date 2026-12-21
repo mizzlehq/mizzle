@@ -6,12 +6,15 @@ import datetime
 import json
 import math
 import re
-from collections.abc import Sequence
+import sqlite3
+from collections.abc import Generator, Sequence
+from contextlib import closing, contextmanager
 from dataclasses import replace
 from decimal import Decimal
+from functools import cache
 from typing import TYPE_CHECKING, TypeGuard, cast, final, override
 
-from mizzle.core.compiler import Compiler
+from mizzle.core.compiler import CompiledQuery, Compiler, plain_column
 from mizzle.core.errors import QueryError
 from mizzle.core.query.base import STAMPS, evolve, value_kind
 from mizzle.core.query.returning import Returning
@@ -45,7 +48,7 @@ from mizzle.dialects.sqlite.types import custom
 if TYPE_CHECKING:
     from mizzle.core.query.insert import Insert, OnConflict
     from mizzle.core.query.relational import LoadPlan, RelationalStatement
-    from mizzle.core.query.select import CompoundBase, Cte, SelectBase, Slot
+    from mizzle.core.query.select import CompoundBase, Cte, SelectBase, Slot, Source
     from mizzle.core.query.update import Delete
     from mizzle.core.schema.relations import Link
     from mizzle.core.schema.table import Table
@@ -280,8 +283,35 @@ _UNSUPPORTED = {
 }
 
 
+@cache
+def _max_params() -> int:
+    """The most parameters one statement can have in this build of the SQLite library."""
+    with closing(sqlite3.connect(":memory:")) as db:
+        return db.getlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER)
+
+
 @final
 class SQLiteCompiler(Compiler):
+    nests_unions: bool = False
+
+    @override
+    def compile(self, node: Node) -> CompiledQuery:
+        compiled = super().compile(node)
+        if len(compiled.params) > _max_params():
+            raise QueryError(
+                f"query has {len(compiled.params)} parameters; SQLite allows at most "
+                f"{_max_params()}. Split it into smaller batches."
+            )
+        return compiled
+
+    @override
+    def join_conditions(self, op: str, texts: list[str]) -> str:
+        # SQLite nests a OR b OR c one level per item, and allows 1000 levels.
+        while len(texts) > 100:
+            groups = (texts[i : i + 100] for i in range(0, len(texts), 100))
+            texts = [f"({super(SQLiteCompiler, self).join_conditions(op, g)})" for g in groups]
+        return super().join_conditions(op, texts)
+
     @override
     def param_marker(self, index: int, /) -> str:
         # Repeated expressions can refer to the same slot more than once.
@@ -745,8 +775,39 @@ class SQLiteCompiler(Compiler):
         return f"SELECT * FROM ({query}) WHERE 1"
 
     @override
-    def compound_arm(self, query: SelectBase | CompoundBase) -> str:
-        return f"SELECT * FROM ({self.visit(query)})"
+    def compound_arm(self, query: SelectBase | CompoundBase, ordered: bool = False, /) -> str:
+        from mizzle.core.query.select import SelectBase  # import cycle at module level
+
+        # A recursive CTE can only read itself in a bare select. ORDER BY finds a column of
+        # a bare select by its expression, so an ordered one is a subquery.
+        if isinstance(query, SelectBase) and not ordered and self._plain_arm(query):
+            return self.visit(query)
+        with self._subquery():
+            return f"SELECT * FROM ({self.visit(query)})"
+
+    @contextmanager
+    def _subquery(self) -> Generator[None]:
+        self._wrapped.append(len(self._bodies))
+        try:
+            yield
+        finally:
+            self._wrapped.pop()
+
+    @override
+    def from_source(self, source: Source, lateral: Sequence[Source] = ()) -> str:
+        if self._wrapped and not isinstance(source, type) and not source.inline:
+            key = self.name_key(source.name)
+            cte = next((c for c in reversed(self._ctes) if self.name_key(c.name) == key), None)
+            if any(
+                body is cte and body.recursive and self._wrapped[-1] > i
+                for i, (body, _, _) in enumerate(self._bodies)
+            ):
+                raise QueryError(
+                    f"SQLite cannot read the recursive CTE {self.quote(source.name)} in a "
+                    "subquery: the step must be one select without its own ORDER BY, LIMIT "
+                    "or WITH, and the UNION can only be ordered by selected columns"
+                )
+        return super().from_source(source, lateral)
 
     @override
     def window(self, spec: Window) -> str:
@@ -756,12 +817,20 @@ class SQLiteCompiler(Compiler):
 
     @override
     def visit_CompoundBase(self, node: CompoundBase) -> str:
+        from mizzle.core.query.select import CompoundBase  # import cycle at module level
+
         node = evolve(node, order_by_=tuple(map(_sort_key, node.order_by_)))
-        if node.op in ("EXCEPT ALL", "INTERSECT ALL"):
-            raise QueryError(f"SQLite does not support {node.op}")
+        part: SelectBase | CompoundBase = node
+        while isinstance(part, CompoundBase):
+            if part.op in ("EXCEPT ALL", "INTERSECT ALL"):
+                raise QueryError(f"SQLite does not support {part.op}")
+            part = part.left
         if node.offset_ is not None and node.limit_ is None:
             node = replace(node, limit_=-1)
-        return super().visit_CompoundBase(node)
+        if all(map(plain_column, node.order_by_)):
+            return super().visit_CompoundBase(node)
+        with self._subquery():  # the UNION is one, to be ordered by an expression
+            return super().visit_CompoundBase(node)
 
     @override
     def _select_body(self, node: SelectBase) -> str:

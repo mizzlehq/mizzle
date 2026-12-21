@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import datetime
 import enum
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
@@ -191,15 +192,27 @@ class ColumnBase(ExprBase):
             return
         self._check(value, self.qualified_name)
 
+    def takes(self, value: object) -> bool:
+        """Whether ``value`` is of a type this column accepts (an array: not its elements)."""
+        accepts = self.accepts
+        # object accepts anything (custom() without py_type, R8-2).
+        if accepts is None or object in accepts:
+            return True
+        # bool is a subclass of int; True must not slip into an integer column.
+        if isinstance(value, bool) and bool not in accepts:
+            return False
+        # datetime is a subclass of date; a date column would drop its time.
+        if isinstance(value, datetime.datetime):
+            dates = [t for t in accepts if issubclass(t, datetime.date)]
+            accepts = tuple(
+                t for t in accepts if t not in dates or issubclass(t, datetime.datetime)
+            )
+        return isinstance(value, accepts)
+
     def _check(self, value: object, name: str) -> None:
         if self.accepts is None or isinstance(value, Node):
             return
-        # bool is a subclass of int; True must not slip into an integer column.
-        # object accepts anything (custom() without py_type, R8-2).
-        bad_bool = (
-            isinstance(value, bool) and bool not in self.accepts and object not in self.accepts
-        )
-        if bad_bool or not isinstance(value, self.accepts):
+        if not self.takes(value):
             expected = " | ".join(t.__name__ for t in self.accepts)
             raise QueryError(f"{name} expects {expected}; got {type(value).__name__}")
         if self.item is not None:  # each element, as a scalar column checks it (F29)
@@ -412,6 +425,8 @@ class Column[T](ColumnBase, Expr[T]):
 
     def default(self, value: T | ExprBase) -> Self:
         """A database-side default: a literal value or ``sql("now()")``."""
+        if isinstance(value, datetime.datetime):  # date() would drop its time
+            self._check(value, "default()")
         self._set(default=value)
         return self
 

@@ -550,7 +550,10 @@ class CompoundBase(Node):
         return Cte(name, self, inline=True)
 
     def decoder(self) -> Callable[[Row], object]:
-        return self.left.decoder()  # rows have the shape of the first query
+        first = self.left
+        while isinstance(first, CompoundBase):
+            first = first.left
+        return first.decoder()  # rows have the shape of the first query
 
 
 @dataclass(frozen=True, eq=False)

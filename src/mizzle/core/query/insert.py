@@ -64,7 +64,7 @@ def _fits(column: ColumnBase, value: object) -> bool:
         return True
     if column.item is not None and isinstance(value, list | tuple):
         return all(_fits(column.item, v) for v in cast(Sequence[object], value))
-    return isinstance(value, column.accepts)
+    return column.takes(value)
 
 
 def check_values(table: type[Table], values: Mapping[str, object]) -> None:

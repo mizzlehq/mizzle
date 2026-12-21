@@ -260,6 +260,10 @@ and changes to `PRAGMA query_only` inside these blocks. Pass `readonly=True` to
 lock wait. `query_timeout` limits individual statements. All three use seconds.
 Connection settings such as PRAGMAs persist between queries.
 
+One statement can have 32,766 parameters, or as many as your SQLite library was built for.
+A query with more raises a `QueryError`. `insert_many()` splits its rows for you, and
+`in_(column, placeholder("ids"))` sends a list of any length as one parameter.
+
 The migration kit manages tables and indexes in `main`. Use custom SQL for views
 and triggers. Pull reports these objects and a rebuild stops if an existing trigger
 would be lost. Views and triggers of other tables that use a rebuilt table keep working
