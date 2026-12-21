@@ -368,6 +368,17 @@ class _AliasClash(Exception):
         self.name = name
 
 
+class _LiftWith(Exception):
+    """The second query of a UNION reads a CTE of the first one: compile again with that
+    WITH in front of the UNION. ``arm`` is the id() of the second query."""
+
+    arm: int
+
+    def __init__(self, arm: int) -> None:
+        super().__init__(arm)
+        self.arm = arm
+
+
 def _plain_column(item: Node) -> bool:
     expr = item.expr if isinstance(item, OrderBy) else item
     return isinstance(expr, ColumnBase | CteColumn)
@@ -378,6 +389,11 @@ def _output_key(column: ColumnBase | CteColumn) -> object:
     return id(column) if isinstance(column, ColumnBase) else (id(column.cte), column.name)
 
 
+_EXCLUDED = "excluded"  # what exposes the name ``excluded`` in ON CONFLICT
+
+
+# A column as written: the name before the dot, the column, its owner (see _check_capture).
+type _Ref = tuple[str, ColumnBase | CteColumn | Excluded[object], object]
 type _Visitor = Callable[[Compiler, Node], str]
 # (compiler class, node class) -> unbound visit_* method; found once, then reused.
 _VISITORS: dict[tuple[type[Compiler], type[Node]], _Visitor] = {}
@@ -414,12 +430,29 @@ class Compiler:
     _scopes: list[dict[type[Table], str | None]]
     # Per statement being compiled, innermost last: its FROM items by the name they expose.
     _froms: list[dict[str, object]]
-    # Names of the WITH queries in scope, innermost last.
-    _ctes: list[str]
+    # The WITH queries in scope, innermost last.
+    _ctes: list[Cte]
+    # Those whose own body is being compiled: with the number of FROM levels around it, and
+    # the columns it takes from them. _outer_refs keeps these columns by id() of the CTE.
+    _bodies: list[tuple[Cte, int, list[_Ref]]]
+    _outer_refs: dict[int, list[_Ref]]
+    # UNIONs whose WITH goes in front (see _LiftWith), by id() of their second query; the
+    # selects whose WITH was written there; and, while a second query compiles, the CTEs of
+    # the first one, which it could read if they were lifted.
+    _lift: set[int]
+    _lifted: list[int]
+    _liftable: list[tuple[int, Sequence[Cte]]]
+    # Text of the raw sql() being compiled, outermost first: it may hold a WITH of its own.
+    _raw_text: list[str]
     _alias_count: int
     # Aliases new_alias() gave out in this attempt, and names it must not give (see compile).
     _generated: set[str]
     _avoid: set[str]
+    # Set to compare two queries (see _same_query): CTEs are written where they are read.
+    _probing: bool = False
+    # SQLite: a WITH query may read a later one, an ON a later join, and the outer columns
+    # in a WITH query are looked up again wherever it is read. Not on PostgreSQL.
+    reads_ahead: bool = True
 
     def __init__(
         self,
@@ -446,6 +479,12 @@ class Compiler:
         self._scopes = []
         self._froms = []
         self._ctes = []
+        self._bodies = []
+        self._outer_refs = {}
+        self._lift = set()
+        self._lifted = []
+        self._liftable = []
+        self._raw_text = []
         self._alias_count = 0
         self._generated = set()
         self._avoid = set()
@@ -455,7 +494,7 @@ class Compiler:
         self._output_names: dict[object, str] | None = None
 
     def compile(self, node: Node) -> CompiledQuery:
-        start, self._avoid = self._alias_count, set()
+        start, self._avoid, self._lift = self._alias_count, set(), set()
         while True:
             self._params, self._placeholders, self._raw, self._locking = [], [], False, False
             self._dynamic = False
@@ -463,7 +502,8 @@ class Compiler:
             self._writes = False
             self._bound = {}
             self._context = None
-            self._ctes = []
+            self._ctes, self._bodies, self._outer_refs, self._raw_text = [], [], {}, []
+            self._lifted, self._liftable = [], []
             self._generated = set()
             try:
                 text = no_nul(self.visit(node))  # also raw sql() and collate() text (Q4-8)
@@ -471,6 +511,10 @@ class Compiler:
                 # A user's FROM item has the name of a generated alias it would hide: give
                 # out other names. Each retry avoids one more of the user's names (Q3).
                 self._avoid.add(clash.name)
+                self._alias_count = start
+                continue
+            except _LiftWith as lift:  # each retry lifts one more
+                self._lift.add(lift.arm)
                 self._alias_count = start
                 continue
             break
@@ -508,6 +552,11 @@ class Compiler:
 
     def quote(self, ident: str) -> str:
         return '"' + no_nul(ident).replace('"', '""') + '"'
+
+    def name_key(self, name: str) -> str:
+        """Equal for two names the database takes for the same one: SQLite ignores ASCII
+        case, also in quoted names."""
+        return name.lower()
 
     def bind(self, value: object, placeholder: Placeholder | None = None) -> str:
         if self.inline_literals:
@@ -580,6 +629,12 @@ class Compiler:
     def column_name(self, column: ColumnBase) -> str:
         return self.quote(column.db_name(self.casing))
 
+    def scalar(self, node: Node) -> str:
+        """An expression with a delimiter on both sides; a select there is a scalar
+        subquery, which needs its own parentheses (Q7)."""
+        text = self.visit(node)
+        return f"({text})" if _is_query(node) else text
+
     def operand(self, node: Node) -> str:
         """An expression used inside a larger one; boolean groups get parentheses, and so
         does raw SQL that is not one operand already (see ``_grouped``)."""
@@ -631,8 +686,8 @@ class Compiler:
             # was sent raw (C33).
             value = replace(value, column=column)
         if isinstance(value, Node):
-            text = self.visit(typed_case(value, column))  # a CASE of enum members (H06)
-            return f"({text})" if _is_query(value) else text  # SET c = (SELECT ...) (R4)
+            # A CASE of enum members (H06); SET c = (SELECT ...) (R4).
+            return self.scalar(typed_case(value, column))
         return self.bind(column.encode(value))
 
     # -- expressions ------------------------------------------------------------------
@@ -660,62 +715,168 @@ class Compiler:
             # With its schema: "items"."id" was ambiguous next to another schema's items.
             return f"{self.table_name(node.table)}.{self.column_name(node)}"
         name = info.name if qualifier is None else qualifier
-        self._check_capture(name, node)
+        self._check_capture(name, node, node.table)
         return f"{self.quote(name)}.{self.column_name(node)}"
 
-    def _check_capture(self, name: str, column: ColumnBase | CteColumn) -> None:
-        """Refuse ``"name"."col"`` where the nearest FROM item exposing ``name`` is not the
-        column's table: a subquery over ``"shop"."authors"`` exposes ``authors`` too, so an
-        outer ``"authors"."name"`` bound to the inner table and matched every row (Q1).
-        A CTE or subquery column needs a CTE or subquery of its name there."""
-        for level in reversed(self._froms):
-            owner = level.get(name)
-            if owner is None:
-                continue
-            if isinstance(column, CteColumn):
-                if not isinstance(owner, type):
-                    return
-                label, written = f"{name}.{column.name}", self.quote(column.name)
-            else:
-                table = column.table
-                if owner is table or (isinstance(owner, type) and real_table(owner) is table):
-                    return
-                label, written = column.qualified_name, self.column_name(column)
-            what = (
-                self.table_name(real_table(owner))
-                if isinstance(owner, type)
-                else f"the CTE or subquery {self.quote(name)}"
-            )
-            raise QueryError(
-                f"{label} is written {self.quote(name)}.{written}"
-                f", but where it is used {self.quote(name)} means {what}. Give one of the two "
-                "tables another name with alias()"
-            )
+    def _check_capture(
+        self, name: str, column: ColumnBase | CteColumn | Excluded[object], owner: object
+    ) -> None:
+        """Refuse ``"name"."col"`` where it would not mean ``column``. The database takes
+        ``name`` from the nearest FROM level that exposes it, so that level must expose the
+        column's own ``owner`` (its table, alias, CTE or subquery) under it (Q1).
+
+        The same table or query under another object (an alias and its table, ``q.cte("a")``
+        written twice) is accepted too, unless the owner itself is in a level further out:
+        then the column means that one. So is a column of a CTE or subquery that is read
+        nowhere around (``x.c("id", int)`` over a filtered copy of ``x``), as long as only
+        one CTE or subquery there has the name."""
+        key = self.name_key(name)
+        depth = len(self._froms) - 1
+        while depth >= 0 and key not in self._froms[depth]:
+            depth -= 1
+        found = self._froms[depth][key] if depth >= 0 else owner  # nowhere: a database error
+        outer = [level[key] for level in self._froms[: max(depth, 0)] if key in level]
+        handle = isinstance(column, CteColumn) and not isinstance(found, type | str)
+        if (
+            found is owner
+            or (handle and all(isinstance(s, type | str) for s in outer))
+            or (self._same_source(found, owner) and not any(s is owner for s in outer))
+        ):
+            if self.reads_ahead:
+                for _, base, refs in self._bodies:
+                    if depth < base:
+                        refs.append((name, column, owner))
+            return
+        if isinstance(column, CteColumn):
+            label, written = f"{name}.{column.name}", self.quote(column.name)
+        elif isinstance(column, Excluded):
+            written = self.column_name(column.column)
+            label = f"excluded({column.column.qualified_name})"
+        else:
+            label, written = column.qualified_name, self.column_name(column)
+        if found is _EXCLUDED:
+            what = "the row of excluded()"
+        elif isinstance(found, type):
+            table = cast("type[Table]", found)
+            what = "an alias of " if issubclass(table, TableAlias) else ""
+            what += self.table_name(real_table(table))
+        else:
+            other = "another" if isinstance(column, CteColumn) else "the"
+            what = f"{other} CTE or subquery {self.quote(name)}"
+        raise QueryError(
+            f"{label} is written {self.quote(name)}.{written}"
+            f", but where it is used {self.quote(name)} means {what}. Give one of the two "
+            "another name: a table with alias(), a CTE or subquery in cte() or subquery()"
+        )
+
+    def _same_source(self, a: object, b: object) -> bool:
+        """Whether two objects stand for one table, CTE or subquery."""
+        if a is b:
+            return True
+        if isinstance(a, type) and isinstance(b, type):
+            return real_table(cast("type[Table]", a)) is real_table(cast("type[Table]", b))
+        from mizzle.core.query.select import CompoundBase, Cte  # import cycle at module level
+
+        if not isinstance(a, Cte) or not isinstance(b, Cte) or a.inline != b.inline:
+            return False
+        for whole, part in ((a, b), (b, a)):
+            query = whole.query
+            while whole.recursive and isinstance(query, CompoundBase):
+                query = query.left  # the self-reference is a CTE of the seed query only
+                if query is part.query:
+                    return True
+        return self._same_query(a.query, b.query)
+
+    def _same_query(self, a: Node, b: Node) -> bool:
+        """The same query, or one built the same way twice (by a function, say)."""
+        if a is b:
+            return True
+        compiled: list[CompiledQuery] = []
+        for query in (a, b):
+            probe = type(self)(self.casing)
+            probe._probing = True
+            try:
+                compiled.append(probe.compile(query))
+            except QueryError:
+                return False
+        return compiled[0] == compiled[1]
 
     def _check_cte_name(self, table: type[Table]) -> None:
         """Refuse a default-schema table read under the name of a WITH query in scope:
         PostgreSQL reads ``FROM "authors"`` as the CTE, so a select returned the CTE's
         rows and a delete's ``NOT IN (SELECT ... FROM authors)`` removed rows (Q1)."""
         name = table.__table__.name
-        if name in self._ctes and self.table_name(table) == self.quote(name):
+        if self.table_name(table) == self.quote(name) and any(c.name == name for c in self._ctes):
             raise QueryError(
                 f"the WITH query {self.quote(name)} has the name of the table "
                 f"{table.__name__}, so where the table is read the database would read the "
                 "CTE instead: rename the CTE (the name given to cte())"
             )
 
-    def from_source(self, source: Source) -> str:
-        """``source`` read in FROM, JOIN, USING (not a written table): see _check_cte_name."""
+    def _check_cte_scope(self, cte: Cte) -> None:
+        """Refuse a CTE read where its name does not mean it: with no WITH query of that
+        name in scope the database reads a table of that name (Q2). Called with the FROM
+        items next to it hidden, for the columns its query takes from outer levels."""
+        key = self.name_key(cte.name)
+        named = [c for c in reversed(self._ctes) if self.name_key(c.name) == key]
+        if named and self._same_source(named[0], cte):
+            for ref in self._outer_refs.get(id(named[0]), ()):
+                self._check_capture(*ref)
+            return
+        if any(
+            c.recursive and c is body for c in named[:1] for body, _, _ in self._bodies
+        ) and not any(self._same_source(c, cte) for c in named[1:]):
+            return  # a hand-written self-reference: a CTE of the same name over any query
+        for arm, ctes in reversed(self._liftable):
+            if any(self.name_key(c.name) == key and self._same_source(c, cte) for c in ctes):
+                raise _LiftWith(arm)
+        name = self.quote(cte.name)
+        if named:
+            raise QueryError(
+                f"the CTE {name} is read where {name} means another WITH query: give one of "
+                "the two another name in cte()"
+            )
+        written = rf"(?is)\bWITH\b.*(?<!\w){re.escape(cte.name)}(?!\w)"
+        if any(re.search(written, text) for text in self._raw_text):
+            return  # sql("WITH name AS (...) {}", query)
+        raise QueryError(
+            f"the CTE {name} is read where no WITH query of that name is in scope: pass it "
+            "to with_() of this statement, before the CTEs that read it"
+        )
+
+    def from_source(self, source: Source, lateral: Sequence[Source] = ()) -> str:
+        """``source`` read in FROM, JOIN, USING (not a written table): see _check_cte_name.
+        ``lateral``: the FROM items a LATERAL subquery sees."""
         if isinstance(source, type):
             self._check_cte_name(real_table(source))
-        return self.source(source)
+            return self.source(source)
+        if self._probing:
+            source = replace(source, inline=True)
+        # Another subquery sees the outer levels only, not the FROM items next to it.
+        with self._visible(lateral):
+            if not source.inline:
+                self._check_cte_scope(source)
+            return self.source(source)
+
+    def _exposed(self, sources: Iterable[Source]) -> dict[str, object]:
+        return {
+            self.name_key(s.__table__.name if isinstance(s, type) else (s.alias or s.name)): s
+            for s in sources
+        }
+
+    @contextmanager
+    def _visible(self, sources: Sequence[Source]) -> Generator[None]:
+        """Only ``sources`` of the innermost statement's FROM items, for a part of its FROM."""
+        level, self._froms[-1] = self._froms[-1], self._exposed(sources)
+        try:
+            yield
+        finally:
+            self._froms[-1] = level
 
     @contextmanager
     def _from_items(self, sources: Iterable[Source]) -> Generator[None]:
         """Record the names a statement's FROM items expose while its clauses compile."""
-        names: dict[str, object] = {
-            s.__table__.name if isinstance(s, type) else (s.alias or s.name): s for s in sources
-        }
+        names = self._exposed(sources)
         if self._generated and not self._generated.isdisjoint(names):
             raise _AliasClash(next(n for n in names if n in self._generated))
         self._froms.append(names)
@@ -852,11 +1013,11 @@ class Compiler:
 
     def visit_Func(self, node: Func) -> str:
         self._opaque |= node.opaque
-        args = ", ".join(f"({self.visit(a)})" if _is_query(a) else self.visit(a) for a in node.args)
+        args = ", ".join(self.scalar(a) for a in node.args)
         text = f"{node.name}({'DISTINCT ' if node.distinct else ''}{args})"
         if isinstance(node, Aggregate):
             if node.within_group_:
-                ordered = ", ".join(self.visit(item) for item in node.within_group_)
+                ordered = ", ".join(self.scalar(item) for item in node.within_group_)
                 text += f" WITHIN GROUP (ORDER BY {ordered})"
             if node.filter_ is not None:
                 text += f" FILTER (WHERE {self.visit(node.filter_)})"
@@ -866,17 +1027,17 @@ class Compiler:
         return "*"
 
     def visit_Rollup(self, node: Rollup) -> str:
-        return f"ROLLUP ({', '.join(self.visit(item) for item in node.items)})"
+        return f"ROLLUP ({', '.join(self.scalar(item) for item in node.items)})"
 
     def visit_Cube(self, node: Cube) -> str:
-        return f"CUBE ({', '.join(self.visit(item) for item in node.items)})"
+        return f"CUBE ({', '.join(self.scalar(item) for item in node.items)})"
 
     def visit_GroupingSets(self, node: GroupingSets) -> str:
-        rendered = [f"({', '.join(self.visit(item) for item in group)})" for group in node.sets]
+        rendered = [f"({', '.join(self.scalar(item) for item in group)})" for group in node.sets]
         return f"GROUPING SETS ({', '.join(rendered)})"
 
     def visit_OrderBy(self, node: OrderBy) -> str:
-        text = f"{self.visit(node.expr)} {'DESC' if node.descending else 'ASC'}"
+        text = f"{self.scalar(node.expr)} {'DESC' if node.descending else 'ASC'}"
         return f"{text} NULLS {node.nulls.upper()}" if node.nulls else text
 
     def visit_Raw(self, node: Raw) -> str:
@@ -884,6 +1045,7 @@ class Compiler:
         # The context types only the Raw's own parameters, not nodes nested in it.
         context = self._context
         parts: list[str] = []
+        self._raw_text.append(" ".join(part for part in node.parts if isinstance(part, str)))
         for part in node.parts:
             if isinstance(part, str):
                 parts.append(part)
@@ -893,18 +1055,22 @@ class Compiler:
             else:
                 self._context = None
                 # An expression keeps its meaning next to the raw text: NOT {} of a OR b
-                # was NOT a OR b (H02). Raw text in a slot stays as written.
-                parts.append(self.visit(part) if isinstance(part, Raw) else self.operand_of(part))
+                # was NOT a OR b (H02). Raw text in a slot stays as written, and so does a
+                # query: SQLite has no EXISTS ((SELECT ...)) or (SELECT ...) UNION ... (Q5).
+                plain = isinstance(part, Raw) or _is_query(part)
+                parts.append(self.visit(part) if plain else self.operand_of(part))
+        self._raw_text.pop()
         self._context = None
         return "".join(parts)
 
     def visit_Nullable(self, node: Nullable) -> str:
-        return self.visit(node.expr)
+        return self.scalar(node.expr)
 
     def visit_Identifier(self, node: Identifier) -> str:
         return self.quote(node.name)
 
     def visit_Excluded(self, node: Excluded[object]) -> str:
+        self._check_capture(_EXCLUDED, node, _EXCLUDED)
         return f"excluded.{self.column_name(node.column)}"
 
     def visit_Operation(self, node: Operation) -> str:
@@ -920,7 +1086,7 @@ class Compiler:
             and isinstance(expr.value, list | tuple | dict)
         ):  # JSON text, not CAST(ARRAY[1, 2] AS jsonb) (Q4-2)
             return f"CAST({self.literal(json.dumps(cast(object, expr.value)))} AS {node.type})"
-        inner = self._typed_raw(expr, node.type) if isinstance(expr, Raw) else self.visit(expr)
+        inner = self._typed_raw(expr, node.type) if isinstance(expr, Raw) else self.scalar(expr)
         return f"CAST({inner} AS {node.type})"
 
     def visit_Fragment(self, node: Fragment) -> str:
@@ -929,9 +1095,9 @@ class Compiler:
     def visit_CaseBase(self, node: CaseBase) -> str:
         parts = ["CASE"]
         for condition, value in node.whens:
-            parts.append(f"WHEN {self.visit(condition)} THEN {self.visit(value)}")
+            parts.append(f"WHEN {self.scalar(condition)} THEN {self.scalar(value)}")
         if node.default is not None:
-            parts.append(f"ELSE {self.visit(node.default)}")
+            parts.append(f"ELSE {self.scalar(node.default)}")
         parts.append("END")
         return " ".join(parts)
 
@@ -946,9 +1112,9 @@ class Compiler:
         if spec.base is not None:
             parts.append(self.quote(spec.base))
         if spec.partition_by:
-            parts.append("PARTITION BY " + ", ".join(self.visit(e) for e in spec.partition_by))
+            parts.append("PARTITION BY " + ", ".join(self.scalar(e) for e in spec.partition_by))
         if spec.order_by:
-            parts.append("ORDER BY " + ", ".join(self.visit(e) for e in spec.order_by))
+            parts.append("ORDER BY " + ", ".join(self.scalar(e) for e in spec.order_by))
         if spec.frame is not None:
             parts.append(self.frame(spec.frame))
         return " ".join(parts)
@@ -998,14 +1164,27 @@ class Compiler:
                 )
             return self.quote(name)
         name = node.cte.alias or node.cte.name
-        self._check_capture(name, node)
+        self._check_capture(name, node, node.cte)
         return f"{self.quote(name)}.{self.quote(node.name)}"
 
     def compound_arm(self, query: SelectBase | CompoundBase) -> str:
         return f"({self.visit(query)})"
 
     def visit_CompoundBase(self, node: CompoundBase) -> str:
-        parts = [f"{self.compound_arm(node.left)} {node.op} {self.compound_arm(node.right)}"]
+        from mizzle.core.query.select import CompoundBase  # import cycle at module level
+
+        first: SelectBase | CompoundBase = node
+        while isinstance(first, CompoundBase):
+            first = first.left
+        # The first query's WITH covers that query only, unless the rest reads it (Q6).
+        prefix, depth, lifted = "", len(self._ctes), len(self._lifted)
+        own = bool(first.ctes) and id(first) not in self._lifted
+        if own and id(node.right) in self._lift:
+            prefix = self._with_ctes(first.ctes)
+            self._lifted.append(id(first))
+        left = self.compound_arm(node.left)
+        self._liftable.append((id(node.right), () if prefix or not own else first.ctes))
+        parts = [f"{left} {node.op} {self.compound_arm(node.right)}"]
         if not all(_plain_column(e) for e in node.order_by_):
             # ORDER BY of a UNION... only takes output column names; ordering by an
             # expression of them needs the combined rows as a subquery.
@@ -1013,11 +1192,6 @@ class Compiler:
         if node.order_by_:
             # The combined result has only its output columns: refer to them by name. A
             # column selected under a dict key is named by that key (C42).
-            from mizzle.core.query.select import CompoundBase  # import cycle at module level
-
-            first: SelectBase | CompoundBase = node
-            while isinstance(first, CompoundBase):
-                first = first.left
             named: list[tuple[str | None, ExprBase]]
             if isinstance(first.projection, dict):
                 named = list(first.projection.items())
@@ -1042,39 +1216,37 @@ class Compiler:
             qualify, self.qualify_columns = self.qualify_columns, False
             saved, self._output_names = self._output_names, outputs
             try:
-                parts.append("ORDER BY " + ", ".join(self.visit(e) for e in node.order_by_))
+                parts.append("ORDER BY " + ", ".join(self.scalar(e) for e in node.order_by_))
             finally:
                 self.qualify_columns = qualify
                 self._output_names = saved
+        self._liftable.pop()
+        del self._ctes[depth:], self._lifted[lifted:]
         if node.limit_ is not None:
             parts.append(f"LIMIT {self.count_value(node.limit_)}")
         if node.offset_ is not None:
             parts.append(f"OFFSET {self.count_value(node.offset_)}")
-        return " ".join(parts)
+        return prefix + " ".join(parts)
 
     def visit_SelectBase(self, node: SelectBase) -> str:
-        if not self._scopes:
-            return self._select_text(node)
-        # A subquery inside a relational query: its own tables shadow the outer aliases.
-        sources = (node.source, *(j.source for j in node.joins))
-        self._scopes.append({s: None for s in sources if isinstance(s, type)})
-        try:
-            return self._select_text(node)
-        finally:
-            self._scopes.pop()
-
-    def _select_text(self, node: SelectBase) -> str:
         # A nested SELECT (e.g. EXISTS in a UNION's ORDER BY) names its own tables again.
         qualify, self.qualify_columns = self.qualify_columns, self._qualify_default
         saved, self._output_names = self._output_names, None
-        depth = len(self._ctes)
+        depth, scopes = len(self._ctes), len(self._scopes)
+        sources = (node.source, *(j.source for j in node.joins))
         try:
-            with self._from_items((node.source, *(j.source for j in node.joins))):
-                return self._select_body(node)
+            # Before the FROM items are recorded: a CTE does not see them (Q4).
+            prefix = "" if id(node) in self._lifted else self._with_ctes(node.ctes)
+            if scopes:
+                # A subquery inside a relational query: its own tables shadow the outer aliases.
+                self._scopes.append({s: None for s in sources if isinstance(s, type)})
+            with self._from_items(sources):
+                return prefix + self._select_body(node)
         finally:
             self.qualify_columns = qualify
             self._output_names = saved
             del self._ctes[depth:]  # its WITH queries are not in scope after it
+            del self._scopes[scopes:]
 
     def _note_write(self) -> None:
         """Mark the statement as a write; a subclass visitor (MERGE) calls this."""
@@ -1086,15 +1258,19 @@ class Compiler:
         if not ctes:
             return ""
         recursive = any(c.recursive for c in ctes)
-        if recursive:  # each one may read any of them
-            self._ctes.extend(c.name for c in ctes)
+        ahead = recursive or self.reads_ahead
+        if ahead:  # each one may read any of them
+            self._ctes.extend(ctes)
         rendered: list[str] = []
         for c in ctes:
             depth = len(self._ctes)
+            refs = self._outer_refs[id(c)] = []
+            self._bodies.append((c, len(self._froms), refs))
             rendered.append(f"{self.quote(c.name)} AS ({self.visit(c.query)})")
+            self._bodies.pop()
             del self._ctes[depth:]  # the WITH of a data-modifying CTE
-            if not recursive:  # in scope for the later ones and the statement
-                self._ctes.append(c.name)
+            if not ahead:  # in scope for the later ones and the statement
+                self._ctes.append(c)
         keyword = "WITH RECURSIVE" if recursive else "WITH"
         return f"{keyword} {', '.join(rendered)} "
 
@@ -1103,12 +1279,10 @@ class Compiler:
             self._locking = True
         # Clauses are emitted strictly left to right so $n numbering follows the text.
         parts: list[str] = []
-        if node.ctes:
-            parts.append(self._with_ctes(node.ctes).rstrip())
         if node.distinct_ and node.distinct_on_:
             raise QueryError("distinct() and distinct_on() cannot be combined")
         if node.distinct_on_:
-            columns = ", ".join(self.visit(e) for e in node.distinct_on_)
+            columns = ", ".join(self.scalar(e) for e in node.distinct_on_)
             parts.append(f"SELECT DISTINCT ON ({columns})")
         elif node.distinct_:
             parts.append("SELECT DISTINCT")
@@ -1127,23 +1301,32 @@ class Compiler:
                 clause += f" REPEATABLE ({self.bind(sample.seed)})"
             from_ += " " + clause
         parts.append(from_)
+        sources = [node.source]
         for join in node.joins:
-            on = "" if join.on is None else f" ON {self.visit(join.on)}"
+            # LATERAL sees the items before it, ON the joined one too.
+            source = self.from_source(join.source, sources if join.lateral else ())
+            sources.append(join.source)
+            on = ""
+            if join.on is not None and self.reads_ahead:
+                on = f" ON {self.visit(join.on)}"
+            elif join.on is not None:
+                with self._visible(sources):
+                    on = f" ON {self.visit(join.on)}"
             lateral = " LATERAL" if join.lateral else ""
             if join.on is None and join.kind != "CROSS":  # LATERAL without a condition
                 on = " ON true"
-            parts.append(f"{join.kind} JOIN{lateral} {self.from_source(join.source)}{on}")
+            parts.append(f"{join.kind} JOIN{lateral} {source}{on}")
         if node.where_ is not None:
             parts.append(f"WHERE {self.visit(node.where_)}")
         if node.group_by_:
-            parts.append("GROUP BY " + ", ".join(self.visit(e) for e in node.group_by_))
+            parts.append("GROUP BY " + ", ".join(self.scalar(e) for e in node.group_by_))
         if node.having_ is not None:
             parts.append(f"HAVING {self.visit(node.having_)}")
         if node.windows_:
             windows = (f"{self.quote(n)} AS ({self.window(w)})" for n, w in node.windows_)
             parts.append("WINDOW " + ", ".join(windows))
         if node.order_by_:
-            parts.append("ORDER BY " + ", ".join(self.visit(e) for e in node.order_by_))
+            parts.append("ORDER BY " + ", ".join(self.scalar(e) for e in node.order_by_))
         if node.limit_ is not None:
             parts.append(f"LIMIT {self.count_value(node.limit_)}")
         if node.offset_ is not None:
@@ -1182,9 +1365,11 @@ class Compiler:
             target = ""
         if conflict.action == "nothing":
             return f"ON CONFLICT {target}DO NOTHING"
-        text = f"ON CONFLICT {target}DO UPDATE SET {self.set_list(table, conflict.set_)}"
-        if conflict.where is not None:
-            text += f" WHERE {self.visit(conflict.where)}"
+        with self._from_items((table,)):
+            self._froms[-1][_EXCLUDED] = _EXCLUDED
+            text = f"ON CONFLICT {target}DO UPDATE SET {self.set_list(table, conflict.set_)}"
+            if conflict.where is not None:
+                text += f" WHERE {self.visit(conflict.where)}"
         return text
 
     def set_list(self, table: type[Table], values: Mapping[str, object]) -> str:
@@ -1276,8 +1461,7 @@ class Compiler:
             query = self.upsert_source(query)
         text = f"INSERT INTO {self.source(node.table)} ({names}){overriding} {query}"
         if node.conflict is not None:
-            with self._from_items((node.table,)):
-                text += " " + self.on_conflict_clause(node.table, node.conflict)
+            text += " " + self.on_conflict_clause(node.table, node.conflict)
         return text
 
     def _insert_text(self, node: Insert[Table]) -> str:
@@ -1299,8 +1483,7 @@ class Compiler:
             overriding = f" OVERRIDING {node.overriding} VALUE" if node.overriding else ""
             text = f"{head} ({names}){overriding} VALUES {rows}"
         if node.conflict is not None:
-            with self._from_items((node.table,)):
-                text += " " + self.on_conflict_clause(node.table, node.conflict)
+            text += " " + self.on_conflict_clause(node.table, node.conflict)
         return text
 
     def _insert_value(self, column: ColumnBase, value: object) -> str:
@@ -1349,4 +1532,16 @@ class Compiler:
         return prefix + text
 
     def visit_Returning(self, node: Returning[object]) -> str:
-        return f"{self.visit(node.query)} {self.returning_clause(node)}"
+        from mizzle.core.query.merge import Merge  # import cycle at module level
+        from mizzle.core.query.update import Delete, Update
+
+        text, query = self.visit(node.query), node.query
+        sources: tuple[Source, ...] = (node.table,)
+        if isinstance(query, Update):
+            sources += query.from_sources
+        elif isinstance(query, Delete):
+            sources += query.using_
+        elif isinstance(query, Merge) and query.source_ is not None:
+            sources += (query.source_,)
+        with self._from_items(sources):  # RETURNING reads the statement's FROM items (Q4)
+            return f"{text} {self.returning_clause(node)}"

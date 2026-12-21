@@ -1165,3 +1165,53 @@ async def test_sqlite_prepared_in_list_carries_blobs() -> None:
         assert await query.execute(xs=["00ff", 5]) == [(2,)]
         with pytest.raises(QueryError, match="list"):
             await query.execute(xs=[["blob", "00ff"]])
+
+
+async def test_sqlite_query_slots_scalar_subqueries_and_names(lite: Database) -> None:
+    from typing import Any, cast
+
+    from mizzle import alias, concat, exists, greatest, max_, not_exists
+
+    await lite.insert_many(Authors, [{"name": n} for n in ("Ada", "Bob")])
+    await lite.insert_many(Posts, [{"authorId": 1, "title": "x"}, {"authorId": 1, "title": "y"}])
+    ids = lite.select(Authors.id).from_(Authors)
+    last = cast(Any, lite.select(max_(Posts.id)).from_(Posts).where(eq(Posts.authorId, Authors.id)))
+    # A query in a raw slot has no parentheses of its own.
+    assert await ids.where(sql("EXISTS ({})", last)).order_by(Authors.id) == [(1,), (2,)]
+    assert len(await lite.execute(sql("{} UNION ALL {}", ids, ids))) == 4
+    # A select as an argument of the functions SQLite writes itself.
+    both = lite.select(concat(Authors.name, last), greatest(Authors.id, last))
+    assert await both.from_(Authors).order_by(Authors.id) == [("Ada2", 2), ("Bob", 2)]
+
+    # The WITH of the first query is lifted; one CTE may read a later one.
+    one_ = ids.where(eq(Authors.id, 1)).cte("authors")
+    a = one_.c("id", int)
+    assert await lite.with_(one_).select(a).from_(one_).union_all(lite.select(a).from_(one_)) == [
+        (1,),
+        (1,),
+    ]
+    via = lite.select(a).from_(one_).cte("via")
+    assert await lite.with_(via, one_).select(via.c("id", int)).from_(via) == [(1,)]
+    with pytest.raises(QueryError, match="no WITH query"):
+        await lite.delete(Posts).where(in_(Posts.authorId, lite.select(a).from_(one_)))
+
+    # Names differ by case only: one name for SQLite.
+    other = alias(Posts, "AUTHORS")
+    with pytest.raises(QueryError, match="alias"):
+        await ids.where(
+            not_exists(lite.select(other.id).from_(other).where(eq(other.id, Authors.id)))
+        )
+    # SQLite looks a CTE's outer columns up again wherever the CTE is read.
+    mine = lite.select({"id": Posts.id}).from_(Posts).where(eq(Posts.authorId, Authors.id))
+    cte = mine.cte("mine")
+    found = lite.select(cte.c("id", int)).from_(cte)
+    plain = alias(Posts, "p")
+    for beside in (plain, other):
+        query = ids.where(
+            exists(lite.with_(cte).select(beside.id).from_(beside).where(exists(found)))
+        )
+        if beside is plain:
+            assert await query == [(1,)]
+        else:
+            with pytest.raises(QueryError, match="alias"):
+                await query

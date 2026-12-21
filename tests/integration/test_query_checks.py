@@ -10,6 +10,7 @@ from typing import Any, cast
 import pytest
 
 from mizzle import Database, and_, eq, jsonb_build_object, many, not_, one, or_, placeholder, sql
+from mizzle.core.errors import QueryError
 from mizzle.core.schema.column import ColumnBase
 from mizzle.core.schema.table import Table
 from mizzle.core.schema.types import boolean, integer, text
@@ -774,3 +775,29 @@ async def test_same_named_table_in_another_schema_does_not_capture(
     finally:
         async with driver.acquire() as conn:
             await conn.execute("DROP SCHEMA qc_shop CASCADE; DROP TABLE qc_dup", [])
+
+
+async def test_one_name_for_two_sources(db: Database) -> None:
+    # Q1, Q2, Q4, Q6 on a server: the queries that are accepted return the right rows.
+    from mizzle import exists, gt, in_
+
+    await db.insert_many(Users, [{"email": e} for e in ("a", "b", "c")])
+    await db.insert_many(Posts, [{"author_id": i, "title": f"p{i}"} for i in (1, 1, 3)])
+    moved = db.update(Users).set(bio="x").where(gt(Users.id, 1)).returning(Users.id).cte("users")
+    moved_id = moved.c("id", int)
+    assert sorted(await db.with_(moved).select(moved_id).from_(moved)) == [(2,), (3,)]
+
+    first = db.select({"id": Users.id}).from_(Users).where(eq(Users.id, 1)).cte("users")
+    ids = db.select(first.c("id", int)).from_(first)
+    query = db.with_(first).select(first.c("id", int)).from_(first).union_all(ids)
+    assert await query == [(1,), (1,)]
+    with pytest.raises(QueryError, match="no WITH query"):
+        await db.delete(Posts).where(in_(Posts.author_id, ids))
+    assert await db.with_(first).delete(Posts).where(in_(Posts.author_id, ids)) == 2
+
+    # A CTE that takes a column of the outer query, beside a source of that query's name.
+    mine = db.select({"id": Posts.id}).from_(Posts).where(eq(Posts.author_id, Users.id))
+    cte = mine.cte("mine")
+    beside = db.select({"n": Posts.id}).from_(Posts).subquery("users")
+    inner = db.with_(cte).select(cte.c("id", int)).from_(cte).cross_join(beside)
+    assert await db.select(Users.id).from_(Users).where(exists(inner)) == [(3,)]
