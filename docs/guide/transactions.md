@@ -245,8 +245,9 @@ except UniqueViolation as exc:
     print(exc.constraint)  # txdoc_accounts_owner_key
 ```
 
-Messages never include your values: the server's detail line
-(`Key (owner)=(ann) already exists`) is left out.
+Messages leave your values out: the server's detail line
+(`Key (owner)=(ann) already exists`) is not in them
+([the exception](../production.md): text from a `RAISE` of your own).
 
 | Error | Raised when |
 |---|---|

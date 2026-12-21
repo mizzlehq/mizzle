@@ -20,7 +20,10 @@ await db.retry(transfer)  # re-run a transaction on a serialization conflict
   once more.
 - Database errors map to mizzle errors (`UniqueViolation`, `ForeignKeyViolation`,
   `NotNullViolation`, `QueryTimeout`, `ConnectionError`...). `DatabaseError.sqlstate` holds
-  the PostgreSQL code. Error messages never include your parameter values.
+  the PostgreSQL code. mizzle takes your parameter values out of error messages: bad values
+  are never quoted, and text parameters the server repeats show as `(value hidden)`. This
+  cannot be complete: a `RAISE` in your own function can still show a number, a short text
+  or a changed one. `error.original` holds the driver's full error; do not log it.
 
 ## Connection reset
 
@@ -42,6 +45,8 @@ db = await Database.connect(url, reset_connections="always")
 
 - **Transaction mode:** pass `statement_cache_size=0`. `listen()` cannot receive
   notifications through it: pass `listen(url=...)` with a URL straight to PostgreSQL.
+  `copy_into()` can stall when more clients run it than PgBouncer has server connections
+  (plain asyncpg does the same): keep the pools no larger than PgBouncer's.
 - **Session mode:** works as is.
 
 ## Schemas other roles can write to

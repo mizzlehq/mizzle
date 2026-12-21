@@ -20,7 +20,8 @@ class RelationNotLoaded(MizzleError):
 
 
 class DatabaseError(MizzleError):
-    """The database rejected a statement. Messages never include parameter values."""
+    """The database rejected a statement. mizzle keeps parameter values out of the message
+    (a RAISE in your own function may still show one)."""
 
     def __init__(
         self,

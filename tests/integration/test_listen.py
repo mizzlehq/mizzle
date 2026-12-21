@@ -206,6 +206,33 @@ async def test_a_notification_during_startup_is_kept(
         assert payloads(await take(events, 2)) == ["during", "after"]
 
 
+async def test_a_failed_reconnect_leaves_no_overflow(
+    db: Database, pg_url: str, driver: PostgresDriver, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Notifications that overflowed the queue of a reconnect that then failed raised
+    # ListenerOverflow on the next connection, though Reconnected tells of that gap.
+    from mizzle.dialects.postgres import driver as pg_driver
+
+    behind_pooler = pg_driver._behind_pooler
+    calls: list[int] = []
+
+    async def lost_once(conn: asyncpg.Connection) -> bool:
+        calls.append(1)
+        if len(calls) == 1:
+            for i in range(4):
+                await db.notify("failed", str(i))
+            await asyncio.sleep(0.2)
+            raise OSError("lost")
+        return await behind_pooler(conn)
+
+    async with db.listen("failed", url=with_app(pg_url, APP), max_queue=2) as events:
+        monkeypatch.setattr(pg_driver, "_behind_pooler", lost_once)
+        await kill_listener(driver)
+        assert isinstance((await take(events, 1))[0], Reconnected)
+        await db.notify("failed", "after")
+        assert payloads(await take(events, 1)) == ["after"]
+
+
 async def test_keepalive_checks_keep_the_listener_working(db: Database) -> None:
     async with db.listen("quiet", keepalive=0.05) as events:
         waiting = asyncio.ensure_future(anext(events))

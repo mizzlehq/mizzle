@@ -720,15 +720,15 @@ async def test_a_failed_acquire_keeps_the_pool(
     from mizzle import ConnectionError as DbConnectionError
     from mizzle.dialects.postgres.pool import Pool
 
-    async with await Database.connect(pg_url, schema=[Users, Posts], pool_size=1) as db:
+    async with await Database.connect(pg_url, schema=[Users, Posts], pool_size=2) as db:
         [before] = await db.execute(sql("SELECT pg_backend_pid() AS pid"))
 
         async def too_many(*_args: object, **_kw: object) -> object:
             raise asyncpg.TooManyConnectionsError("sorry, too many clients already")
 
         monkeypatch.setattr(Pool, "take", lambda _self: None)
-        monkeypatch.setattr(Pool, "acquire", too_many)
-        with pytest.raises(DbConnectionError, match="could not acquire"):
+        monkeypatch.setattr(asyncpg, "connect", too_many)
+        with pytest.raises(DbConnectionError, match="too many clients"):
             await db.execute(sql("SELECT 1"))
         monkeypatch.undo()
         [after] = await db.execute(sql("SELECT pg_backend_pid() AS pid"))
