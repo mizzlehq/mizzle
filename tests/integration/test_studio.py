@@ -2544,3 +2544,44 @@ def test_ddl_preview_checks_precision_and_signed_scale(client: TestClient) -> No
         }
         preview = client.post(DDL_PREVIEW, json=op, headers=AUTH)
         assert preview.status_code == status, (sql_type, preview.text)
+
+
+async def test_filters_match_the_value_the_grid_shows(pg_url: str, driver: PostgresDriver) -> None:
+    async with driver.acquire() as conn:
+        await conn.execute(
+            "DROP TABLE IF EXISTS shown; DROP TYPE IF EXISTS shown_pair; "
+            "CREATE TYPE shown_pair AS (a int, b text); "
+            "CREATE TABLE shown (id int PRIMARY KEY, ts timestamp, ch char(5), ai int[], "
+            "bx box[], pt point[], c shown_pair, cs shown_pair[]); "
+            "INSERT INTO shown VALUES (1, '2024-01-02 03:04', 'ab', '{{1,2},{3,NULL}}', "
+            "'{(1,1),(0,0);(2,2),(1,1)}', '{\"(1,2)\",\"(3,4)\"}', '(1,x)', '{\"(1,x)\"}'), "
+            "(2, '2025-01-02', 'b', '{4}', '{(3,3),(0,0)}', '{\"(5,6)\"}', '(2,y)', '{}')",
+            [],
+        )
+    with make_client(pg_url) as client:
+
+        def ids(column: str, op: str, value: str) -> list[int]:
+            answer = client.get(
+                "/api/tables/public/shown/rows",
+                params={"filters": json.dumps([{"column": column, "op": op, "value": value}])},
+                headers=AUTH,
+            )
+            assert answer.status_code == 200, answer.text
+            return [row["id"] for row in answer.json()["rows"]]
+
+        for column, text in [
+            ("ts", "2024-01-02T03:04:00"),
+            ("ts", "2024-01-02 03:04"),  # the type's own text still matches
+            ("ch", "ab   "),
+            ("ai", "[[1,2],[3,null]]"),
+            ("bx", '["(1,1),(0,0)","(2,2),(1,1)"]'),
+            ("c", "(1,x)"),
+        ]:
+            assert ids(column, "ilike", f"%{text}%") == [1], text
+        # As the UI sends them (toDbText); box and point have no array operators of their own.
+        assert ids("ai", "eq", '{{"1","2"},{"3",NULL}}') == [1]
+        assert ids("bx", "eq", '{"(1,1),(0,0)";"(2,2),(1,1)"}') == [1]
+        assert ids("pt", "ne", '{"(1,2)","(3,4)"}') == [2]
+        assert ids("c", "eq", '{"a":1,"b":"x"}') == [1]
+        assert ids("c", "eq", "(1,x)") == [1]
+        assert ids("cs", "eq", '[{"a":1,"b":"x"}]') == [1]

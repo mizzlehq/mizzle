@@ -1,5 +1,5 @@
 // Text the Studio sends for a cell. No browser globals here: `node --test` imports it.
-import type { Column } from "./api"
+import type { Column, FilterOp } from "./api"
 
 const pgQuote = (text: string) => `"${text.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`
 
@@ -9,6 +9,8 @@ const pgQuote = (text: string) => `"${text.replace(/\\/g, "\\\\").replace(/"/g, 
  * 1.0000000000000001 into 1 (B04). Numbers and objects keep the digits the user typed.
  */
 export function jsonArrayToPg(text: string, arrayType = ""): string | null {
+  // box is the one built-in type whose array elements are not separated by a comma.
+  const separator = arrayType === "box[]" ? ";" : ","
   const jsonElements = arrayType === "json[]" || arrayType === "jsonb[]"
   // Normalizing all whole numbers loses numeric scale and floating-point -0 (B33).
   const integerElements = /^(?:smallint|integer|bigint|int[248]?|oid)\[\]$/.test(arrayType)
@@ -45,7 +47,7 @@ export function jsonArrayToPg(text: string, arrayType = ""): string | null {
           if (text[i] === ",") i++
           else if (text[i] === "]") {
             i++
-            return `{${items.join(",")}}`
+            return `{${items.join(separator)}}`
           } else throw new SyntaxError("expected , or ]")
         }
       }
@@ -119,6 +121,14 @@ export function toDbText(column: Column, text: string): string {
     }
   }
   return text
+}
+
+/** A filter's value: the text the grid shows, in the form the server compares. */
+export function filterValue(column: Column, op: FilterOp, text: string, composite = false): string {
+  // S16: escape LIKE wildcards (backslash is the default LIKE escape) so "50%" means 50%.
+  if (op === "ilike") return `%${text.replace(/[\\%_]/g, "\\$&")}%`
+  // The server reads a composite's JSON, and an array's of them, itself.
+  return composite ? text : toDbText(column, text)
 }
 
 /**

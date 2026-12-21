@@ -1,7 +1,7 @@
 // node --test src/lib/pg-text.test.ts (Node 24 runs TypeScript as is)
 import assert from "node:assert/strict"
 import { test } from "node:test"
-import { enteredText, jsonArrayToPg, newRow, toDbText } from "./pg-text.ts"
+import { enteredText, filterValue, jsonArrayToPg, newRow, toDbText } from "./pg-text.ts"
 
 const column = (type: string) => ({ name: "c", type, not_null: false, default: null })
 
@@ -85,4 +85,25 @@ test("malformed array numbers and non-array JSON are left alone", () => {
     assert.equal(toDbText(column("integer[]"), text), text)
   }
   assert.equal(jsonArrayToPg("  [0, -0, 0.5, 0e-3]  "), '{"0","-0","0.5","0e-3"}')
+})
+
+test("box[] elements are separated by a semicolon", () => {
+  assert.equal(
+    toDbText(column("box[]"), '["(1,1),(0,0)","(2,2),(1,1)"]'),
+    '{"(1,1),(0,0)";"(2,2),(1,1)"}'
+  )
+  assert.equal(
+    toDbText({ ...column("d[]"), base_type: "box[]" }, '[["(1,1),(0,0)"],[null]]'),
+    '{{"(1,1),(0,0)"};{NULL}}'
+  )
+  assert.equal(toDbText(column("point[]"), '["(1,2)","(3,4)"]'), '{"(1,2)","(3,4)"}')
+})
+
+test("a filter takes the text the grid shows", () => {
+  assert.equal(filterValue(column("integer[]"), "eq", "[1,2]"), '{"1","2"}')
+  assert.equal(filterValue(column("text"), "eq", "[1,2]"), "[1,2]")
+  assert.equal(filterValue(column("integer[]"), "ilike", "[1,2]"), "%[1,2]%")
+  assert.equal(filterValue(column("text"), "ilike", "50%_\\"), "%50\\%\\_\\\\%")
+  // An array of composites goes as its JSON: the server reads it.
+  assert.equal(filterValue(column("pair[]"), "eq", '[{"a":1}]', true), '[{"a":1}]')
 })
