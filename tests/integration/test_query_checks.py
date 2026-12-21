@@ -722,3 +722,55 @@ async def test_array_filters_check_other_sized_collections(vals: Database) -> No
         with pytest.raises(QueryError, match="truncated"):
             await query.prepare().execute(p=operand)
     assert await _ids(vals, contains(Vals.nums, range(1, 3))) == [1]
+
+
+class PubDup(Table, name="qc_dup"):
+    id = integer().primary_key()
+    name = text()
+
+
+class ShopDup(Table, name="qc_dup", schema="qc_shop"):
+    id = integer().primary_key()
+    name = text()
+
+
+async def test_same_named_table_in_another_schema_does_not_capture(
+    driver: PostgresDriver, pg_url: str
+) -> None:
+    # Q1: public.qc_dup's columns were written "qc_dup"."name"; inside a subquery over
+    # "qc_shop"."qc_dup" that bound to the inner table, so EXISTS matched every row and a
+    # DELETE removed rows it should not have.
+    from mizzle import QueryError, alias, exists
+
+    async with driver.acquire() as conn:
+        await conn.execute(
+            "DROP SCHEMA IF EXISTS qc_shop CASCADE; CREATE SCHEMA qc_shop; "
+            "DROP TABLE IF EXISTS qc_dup; CREATE TABLE qc_dup (id int PRIMARY KEY, name text); "
+            "CREATE TABLE qc_shop.qc_dup (id int PRIMARY KEY, name text); "
+            "INSERT INTO qc_dup VALUES (1, 'public-one'); "
+            "INSERT INTO qc_shop.qc_dup VALUES (1, 'ann')",
+            [],
+        )
+    try:
+        async with await Database.connect(pg_url, schema=[PubDup, ShopDup], pool_size=1) as db:
+            sub = db.select(ShopDup.id).from_(ShopDup).where(eq(ShopDup.name, PubDup.name))
+            with pytest.raises(QueryError, match="alias"):
+                await db.select(PubDup.name).from_(PubDup).where(exists(sub))
+            with pytest.raises(QueryError, match="alias"):
+                await db.delete(PubDup).where(exists(sub))
+            with pytest.raises(QueryError, match="alias"):
+                await db.update(PubDup).set({"name": "x"}).where(exists(sub))
+            # Aliasing either table makes the reference unambiguous.
+            s = alias(ShopDup, "s")
+            ok = db.select(s.id).from_(s).where(eq(s.name, PubDup.name))
+            assert await db.select(PubDup.name).from_(PubDup).where(exists(ok)) == []
+            assert await db.delete(PubDup).where(exists(ok)) == 0
+            p = alias(PubDup, "p")
+            ok = db.select(ShopDup.id).from_(ShopDup).where(eq(ShopDup.name, p.name))
+            assert await db.delete(p).where(exists(ok)) == 0
+            # Relational queries alias their tables already.
+            assert await db.query(PubDup).find_many(where=exists(sub)) == []
+            assert await db.select(PubDup.name).from_(PubDup) == [("public-one",)]
+    finally:
+        async with driver.acquire() as conn:
+            await conn.execute("DROP SCHEMA qc_shop CASCADE; DROP TABLE qc_dup", [])

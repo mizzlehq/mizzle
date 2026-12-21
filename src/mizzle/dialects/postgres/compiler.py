@@ -249,11 +249,14 @@ class PostgresCompiler(Compiler):
         if not node.when_:
             raise QueryError(f"merge({node.table.__name__}) needs at least one when_* clause")
         prefix = self._with_ctes(node.ctes)
-        text = (
-            f"MERGE INTO {self.source(node.table)} USING {self.source(node.source_)}"  # (Q7)
-            f" ON {self.visit(node.on_)}"
-        )
-        return prefix + text + "".join(f" {self._merge_when(node.table, w)}" for w in node.when_)
+        with self._from_items((node.table, node.source_)):
+            text = (
+                f"MERGE INTO {self.source(node.table)} USING {self.source(node.source_)}"  # (Q7)
+                f" ON {self.visit(node.on_)}"
+            )
+            return (
+                prefix + text + "".join(f" {self._merge_when(node.table, w)}" for w in node.when_)
+            )
 
     def _merge_when(self, table: type[Table], clause: MergeWhen) -> str:
         if clause.matched:
@@ -350,6 +353,7 @@ class PostgresCompiler(Compiler):
     def _child(self, link: Link, plan: LoadPlan, parent: str) -> str:
         alias = self.new_alias()
         self._scopes.append({plan.table: alias})
+        self._froms.append({alias: plan.table})
         try:
             a = self.quote(alias)
             values = [self.json_value(f"{a}.{self.column_name(c)}", c) for _, c in plan.columns]
@@ -386,6 +390,7 @@ class PostgresCompiler(Compiler):
             )
         finally:
             self._scopes.pop()
+            self._froms.pop()
 
     def visit_RelationalStatement(self, node: RelationalStatement) -> str:
         plan = node.plan
@@ -396,6 +401,7 @@ class PostgresCompiler(Compiler):
         # both mean the root row.
         real = real_table(plan.table)
         self._scopes.append({plan.table: alias, real: alias})
+        self._froms.append({alias: plan.table})
         try:
             columns = [self.visit(c) for _, c in plan.columns]
             columns += [self._child(link, child, alias) for _, link, child in plan.children]
@@ -406,3 +412,4 @@ class PostgresCompiler(Compiler):
             return prefix + text + self._clauses(plan)[1]
         finally:
             self._scopes.pop()
+            self._froms.pop()

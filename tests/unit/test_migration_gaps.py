@@ -74,6 +74,22 @@ def test_table_moves_use_the_rename_resolver() -> None:
     ]
 
 
+def test_move_out_of_default_schema_hint_names_the_schema() -> None:
+    # M2: the hint said --rename a=two.a, which matched nothing; only public.a=two.a does.
+    @final
+    class A(Table, name="a"):
+        id = integer()
+
+    @final
+    class B(Table, name="a", schema="two"):
+        id = integer()
+
+    old, new = build_snapshot([A], dialect), build_snapshot([B], dialect)
+    with pytest.raises(MigrationError, match=r"--rename public\.a=two\.a "):
+        diff(old, new, StrictRenames())
+    assert diff(old, new, StrictRenames({"public.a": "two.a"}))
+
+
 def test_plain_column_made_generated_is_dropped_and_added() -> None:
     def calc(generated: bool) -> type[Table]:
         @final

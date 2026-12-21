@@ -11,7 +11,8 @@ import json
 import math
 import re
 import uuid
-from collections.abc import Callable, Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Generator, Iterable, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from decimal import Decimal
 from typing import TYPE_CHECKING, cast
@@ -19,7 +20,7 @@ from typing import TYPE_CHECKING, cast
 from mizzle.core.errors import QueryError
 from mizzle.core.naming import Casing
 from mizzle.core.schema.column import MISSING, ColumnBase
-from mizzle.core.sql.alias import TableAlias
+from mizzle.core.sql.alias import TableAlias, real_table
 from mizzle.core.sql.functions import (
     CaseBase,
     array_collection,
@@ -390,7 +391,10 @@ class Compiler:
     # marker, binding the wrong values (C19).
     _bound: dict[tuple[int, str | None], tuple[Param, str]]
     _context: str | None  # the SQL type a raw operand is compared with (see operand_of)
-    _scopes: list[dict[type[Table], str]]  # table -> alias, for aliased (relational) queries
+    # table -> alias, for aliased (relational) queries; None: its own name
+    _scopes: list[dict[type[Table], str | None]]
+    # Per statement being compiled, innermost last: its FROM items by the name they expose.
+    _froms: list[dict[str, object]]
     _alias_count: int
 
     def __init__(
@@ -416,6 +420,7 @@ class Compiler:
         self._bound = {}
         self._context = None
         self._scopes = []
+        self._froms = []
         self._alias_count = 0
         # column -> its output name, while a UNION's ORDER BY renders (C42): by id() for a
         # table column, by (id(cte), name) for a CTE or subquery column (F26).
@@ -599,11 +604,51 @@ class Compiler:
                     "UNION/INTERSECT/EXCEPT, so its ORDER BY cannot refer to it"
                 )
             return self.quote(name)
+        qualifier: str | None = None
         for scope in reversed(self._scopes):
             if node.table in scope:
-                return f"{self.quote(scope[node.table])}.{self.column_name(node)}"
-        # With its schema: "items"."id" was ambiguous next to another schema's items.
-        return f"{self.table_name(node.table)}.{self.column_name(node)}"
+                qualifier = scope[node.table]
+                break
+        info = node.table.__table__
+        if qualifier is None and info.schema is not None:
+            # With its schema: "items"."id" was ambiguous next to another schema's items.
+            return f"{self.table_name(node.table)}.{self.column_name(node)}"
+        name = info.name if qualifier is None else qualifier
+        self._check_capture(name, node)
+        return f"{self.quote(name)}.{self.column_name(node)}"
+
+    def _check_capture(self, name: str, column: ColumnBase) -> None:
+        """Refuse ``"name"."col"`` where the nearest FROM item exposing ``name`` is not the
+        column's table: a subquery over ``"shop"."authors"`` exposes ``authors`` too, so an
+        outer ``"authors"."name"`` bound to the inner table and matched every row (Q1)."""
+        table = column.table
+        for level in reversed(self._froms):
+            owner = level.get(name)
+            if owner is None:
+                continue
+            if owner is table or (isinstance(owner, type) and real_table(owner) is table):
+                return
+            what = (
+                self.table_name(real_table(owner))
+                if isinstance(owner, type)
+                else f"the CTE or subquery {self.quote(name)}"
+            )
+            raise QueryError(
+                f"{column.qualified_name} is written {self.quote(name)}.{self.column_name(column)}"
+                f", but where it is used {self.quote(name)} means {what}. Give one of the two "
+                "tables another name with alias()"
+            )
+
+    @contextmanager
+    def _from_items(self, sources: Iterable[Source]) -> Generator[None]:
+        """Record the names a statement's FROM items expose while its clauses compile."""
+        self._froms.append(
+            {s.__table__.name if isinstance(s, type) else (s.alias or s.name): s for s in sources}
+        )
+        try:
+            yield
+        finally:
+            self._froms.pop()
 
     def visit_Param(self, node: Param) -> str:
         # The same node twice (an expression both selected and grouped by) binds once, so
@@ -936,7 +981,7 @@ class Compiler:
             return self._select_text(node)
         # A subquery inside a relational query: its own tables shadow the outer aliases.
         sources = (node.source, *(j.source for j in node.joins))
-        self._scopes.append({s: s.__table__.name for s in sources if isinstance(s, type)})
+        self._scopes.append({s: None for s in sources if isinstance(s, type)})
         try:
             return self._select_text(node)
         finally:
@@ -947,7 +992,8 @@ class Compiler:
         qualify, self.qualify_columns = self.qualify_columns, self._qualify_default
         saved, self._output_names = self._output_names, None
         try:
-            return self._select_body(node)
+            with self._from_items((node.source, *(j.source for j in node.joins))):
+                return self._select_body(node)
         finally:
             self.qualify_columns = qualify
             self._output_names = saved
@@ -1143,7 +1189,8 @@ class Compiler:
             query = self.upsert_source(query)
         text = f"INSERT INTO {self.source(node.table)} ({names}){overriding} {query}"
         if node.conflict is not None:
-            text += " " + self.on_conflict_clause(node.table, node.conflict)
+            with self._from_items((node.table,)):
+                text += " " + self.on_conflict_clause(node.table, node.conflict)
         return text
 
     def _insert_text(self, node: Insert[Table]) -> str:
@@ -1165,7 +1212,8 @@ class Compiler:
             overriding = f" OVERRIDING {node.overriding} VALUE" if node.overriding else ""
             text = f"{head} ({names}){overriding} VALUES {rows}"
         if node.conflict is not None:
-            text += " " + self.on_conflict_clause(node.table, node.conflict)
+            with self._from_items((node.table,)):
+                text += " " + self.on_conflict_clause(node.table, node.conflict)
         return text
 
     def _insert_value(self, column: ColumnBase, value: object) -> str:
@@ -1193,22 +1241,24 @@ class Compiler:
             raise QueryError(f"update({node.table.__name__}) needs .set(...)")
         self._require_filter(node, "update")
         prefix = self._with_ctes(node.ctes)
-        text = f"UPDATE {self.source(node.table)} SET {self.set_list(node.table, node.values_)}"
-        if node.from_sources:
-            text += " FROM " + ", ".join(self.source(t) for t in node.from_sources)
-        if node.where_ is not None:
-            text += f" WHERE {self.visit(node.where_)}"
+        with self._from_items((node.table, *node.from_sources)):
+            text = f"UPDATE {self.source(node.table)} SET {self.set_list(node.table, node.values_)}"
+            if node.from_sources:
+                text += " FROM " + ", ".join(self.source(t) for t in node.from_sources)
+            if node.where_ is not None:
+                text += f" WHERE {self.visit(node.where_)}"
         return prefix + text
 
     def visit_Delete(self, node: Delete[Table]) -> str:
         self._writes = True
         self._require_filter(node, "delete")
         prefix = self._with_ctes(node.ctes)
-        text = f"DELETE FROM {self.source(node.table)}"
-        if node.using_:
-            text += " USING " + ", ".join(self.source(t) for t in node.using_)
-        if node.where_ is not None:
-            text += f" WHERE {self.visit(node.where_)}"
+        with self._from_items((node.table, *node.using_)):
+            text = f"DELETE FROM {self.source(node.table)}"
+            if node.using_:
+                text += " USING " + ", ".join(self.source(t) for t in node.using_)
+            if node.where_ is not None:
+                text += f" WHERE {self.visit(node.where_)}"
         return prefix + text
 
     def visit_Returning(self, node: Returning[object]) -> str:
