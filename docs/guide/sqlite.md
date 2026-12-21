@@ -238,8 +238,9 @@ no type or a `BLOB` type, and in an `ANY` column of a `STRICT` table, a filter v
 as `5` or `1.5` matches number cells by value and text cells as text. The grid shows an
 infinite `REAL` as `inf` or `-inf`. Typing that text over a `REAL` cell stores the number,
 as it does in an empty cell of a column declared `REAL`, `FLOAT`, `DOUBLE`, `NUMERIC` or
-`DECIMAL`; anywhere else it stays text. A filter for `inf` matches both. An integer
-column refuses a number outside 64 bits that SQLite would round. A text cell that is not
+`DECIMAL`; anywhere else it stays text. A filter for `inf` matches both. An integer,
+`NUMERIC` or `DECIMAL` column refuses a number outside 64 bits that SQLite would round; a
+fraction is still stored as a float. A text cell that is not
 valid in the database's encoding shows its bytes as hexadecimal: saving it unchanged
 keeps them, and plain text replaces them. The SQL console cannot show such a cell. The "contains"
 filter ignores case only for ASCII letters, as SQLite's `LIKE` does, so `é` does not
@@ -269,7 +270,8 @@ example because it uses a function, a collation or a module that only your appli
 loads, is left alone, so check it yourself when you drop or rename a column it uses. The
 same goes for a view or trigger that writes a string in double quotes, `"text"`, and also
 names the column in double quotes: SQLite reads an unknown `"name"` as the string
-`'name'`. Write strings in single quotes.
+`'name'`. Write strings in single quotes. `mizzle reset` runs the whole history again, so it
+also stops at a view that one migration breaks and a later one repairs.
 
 Pull and rebuild also stop for definitions Mizzle cannot reproduce,
 including constraint-level `ON CONFLICT` policies, `PRIMARY KEY DESC`, and sort or

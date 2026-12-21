@@ -631,13 +631,18 @@ def test_sqlite_grid_filters_by_very_long_numbers(tmp_path: Path) -> None:
 def test_sqlite_grid_refuses_integers_sqlite_would_round(tmp_path: Path) -> None:
     c, path = grid(
         tmp_path,
-        "CREATE TABLE items(id INTEGER PRIMARY KEY, n BIGINT, r REAL, t TEXT);"
+        "CREATE TABLE items(id INTEGER PRIMARY KEY, n BIGINT, r REAL, t TEXT,"
+        "d DECIMAL(30, 2), u NUMERIC);"
         "INSERT INTO items(id, n) VALUES (1, 1), (2, 1.2345678901234567e19);",
     )
     big = "99999999999999999999"
     with c:
         for text in (big, "-" + big, f" {big} ", "9223372036854775809", "1e999"):
-            assert save(c, 1, n=text) == 400, text
+            for column in ("n", "d", "u"):
+                assert save(c, 1, **{column: text}) == 400, (column, text)
+        assert save(c, 1, d="12345678901234567890.55") == 400
+        for text in ("1.5", "1e300", "-7", ""):
+            assert save(c, 1, d=text) == 200, text
         refused = c.post(ROWS, json={"values": {"n": big}})
         assert refused.status_code == 400
         assert "out of range" in refused.json()["error"]

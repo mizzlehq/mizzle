@@ -594,6 +594,10 @@ _REAL_TYPE = re.compile(
 )
 
 
+# Declared types whose whole numbers must not be rounded (_check_integer).
+_EXACT_TYPE = re.compile(r"INT|^(?:NUMERIC|DEC|NUMBER)", re.IGNORECASE)
+
+
 def _storage(cell: object, base: str) -> str:
     """The storage class that text typed over a SQLite ``cell`` is read as. An empty cell, or
     one of a new row, goes by its declared type."""
@@ -628,7 +632,7 @@ def _check_integer(value: str) -> None:
     if not _NUMBER.fullmatch(value) or not isinstance(number, float) or abs(number) < 2**63:
         return
     if math.isinf(number) or Decimal(value) not in (Decimal(number), Decimal(repr(number))):
-        raise StudioError("integer out of range: SQLite integers have 64 bits")
+        raise StudioError("number out of range: SQLite integers have 64 bits")
 
 
 def _param(
@@ -659,7 +663,7 @@ def _param(
             value = value.lower() == "true"
         if storage == "real" and isinstance(value, str) and _INFINITY.fullmatch(value):
             value = float(value)  # the grid shows an infinite REAL as "inf"; affinity keeps text
-        if storage is not None and "INT" in base and isinstance(value, str):
+        if storage is not None and _EXACT_TYPE.search(base) and isinstance(value, str):
             _check_integer(value)
         params.append(value)
         return f"?{len(params)}"
