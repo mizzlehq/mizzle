@@ -3,14 +3,16 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
+from collections.abc import AsyncGenerator, Callable, Iterator, Mapping, Sequence
 from contextlib import asynccontextmanager
 from itertools import pairwise
 from typing import cast
 
 from mizzle.core.errors import ForeignKeyViolation, MigrationError, MigrationTampered
+from mizzle.core.snapshot import Snapshot, empty_snapshot
 from mizzle.core.steps import Statement
 from mizzle.dialects.base import Connection, Dialect, Driver
+from mizzle.kit.diff import diff
 from mizzle.kit.journal import BASELINE, Migration, MigrationsDir
 
 log = logging.getLogger("mizzle")
@@ -210,14 +212,30 @@ def pending_migrations(
 _BASELINE_KINDS = ("tables", "views", "enums")
 
 
+async def comparable(
+    conn: Connection, dialect: Dialect, snapshot: Snapshot
+) -> tuple[Snapshot, bool]:
+    """``snapshot`` as the database prints it, and whether it could be: without temporary
+    tables only the types are, and expressions cannot be compared (M6)."""
+    if dialect.name == "postgresql":
+        from mizzle.dialects.postgres.introspect import can_normalize, normalize_snapshot
+
+        if not await can_normalize(conn):
+            return await normalize_snapshot(conn, snapshot, temp=False), False
+    return await dialect.normalize_snapshot(conn, snapshot), True
+
+
 async def baseline_present(conn: Connection, dialect: Dialect, migration: Migration) -> bool:
     """Whether ``migration`` is a pulled baseline whose objects the database already has, so
     migrate only records it (K7). One whose objects are all missing runs; one with only some
-    of them is refused, naming what is missing (K4-1)."""
+    of them is refused, naming what is missing (K4-1). A squashed one also stands for the
+    migrations after the baseline: the database must have exactly its schema (M8)."""
     if not migration.sql().startswith(BASELINE):
         return False
     snapshot = migration.snapshot(dialect.name)
-    live = await dialect.introspect(conn, [dialect.default_schema, *snapshot["schemas"]])
+    live = await dialect.introspect(
+        conn, [dialect.default_schema, *snapshot["schemas"]], list(snapshot.get("roles", {}))
+    )
     want = cast(Mapping[str, Mapping[str, object]], snapshot)
     have = cast(Mapping[str, Mapping[str, object]], live)
     found = False
@@ -235,6 +253,22 @@ async def baseline_present(conn: Connection, dialect: Dialect, migration: Migrat
             else:
                 missing.append(f"{kind[:-1]} {name}")
     if not missing:
+        if migration.supersedes and dialect.name != "sqlite":  # SQLite's are compared above
+            for kind in _BASELINE_KINDS:  # what else the database has is not the baseline's
+                group = cast(dict[str, object], live.get(kind, {}))
+                for name in [n for n in group if n not in want.get(kind, {})]:
+                    del group[name]
+            printed, normalized = await comparable(conn, dialect, snapshot)
+            if steps := diff(
+                live, printed, compare_expressions=not normalized, normalized=normalized
+            ):
+                differs = "\n".join(f"  - {s.describe()}" for s in steps[:10])
+                raise MigrationError(
+                    f"{migration.name} replaced a pulled baseline and the migrations after it, "
+                    f"but the database is not at that schema; it still needs:\n{differs}\nCheck "
+                    "out the commit before the squash and run `mizzle migrate` there first, or "
+                    "run it on an empty database"
+                )
         return True
     if not found:
         return False
@@ -244,6 +278,114 @@ async def baseline_present(conn: Connection, dialect: Dialect, migration: Migrat
     raise MigrationError(
         f"{migration.name} is a pulled baseline, but the database has only part of it "
         f"(missing {shown}); create the missing objects, or run it on an empty database"
+    )
+
+
+def _pulled_changes(
+    before: object, after: object, live: object, path: str = ""
+) -> Iterator[tuple[str, str]]:
+    """Each part of the schema that differs between two snapshots, and whether the database
+    has it as it was ("old"), as it became ("new") or neither ("other")."""
+    if before == after:
+        return
+    if before is None or after is None:  # made or dropped: only whether it is there counts
+        yield path, "new" if (live is None) == (after is None) else "old"
+    elif isinstance(before, dict) and isinstance(after, dict) and isinstance(live, dict):
+        a = cast(dict[str, object], before)
+        b, c = cast(dict[str, object], after), cast(dict[str, object], live)
+        for name in {**a, **b}:
+            yield from _pulled_changes(
+                a.get(name), b.get(name), c.get(name), f"{path} {name}".strip()
+            )
+    else:
+        yield path, "new" if live == after else "old" if live == before else "other"
+
+
+async def only_recorded(
+    conn: Connection,
+    dialect: Dialect,
+    migrations: list[Migration],
+    pending: list[Migration],
+    migration: Migration,
+    building: bool,
+) -> bool:
+    """Whether migrate records ``migration`` without running it: a pulled baseline, or a
+    ``pull --update`` record, whose changes the database already has.
+
+    ``building``: this run started from no history and has found nothing in place, so it
+    makes the database, and runs the record too (M3). Any other database belongs to the app
+    that owns the schema: its changes are never made here. One that has none of them yet is
+    refused, or the schema would be left without them silently."""
+    if not migration.pulled():
+        return await baseline_present(conn, dialect, migration)
+    # Judged with the records right after it: a column one adds and the next drops is not
+    # missing from a database that is past both.
+    last = migration
+    for m in pending[pending.index(migration) + 1 :]:
+        if not m.pulled():
+            break
+        last = m
+    position = migrations.index(migration)
+    before = (
+        migrations[position - 1].snapshot(dialect.name)
+        if position
+        else empty_snapshot(dialect.name)
+    )
+    after = last.snapshot(dialect.name)
+    schemas = dict.fromkeys([dialect.default_schema, *before["schemas"], *after["schemas"]])
+    roles = {**before.get("roles", {}), **after.get("roles", {})}
+    live = await dialect.introspect(conn, list(schemas), list(roles))
+    before, _ = await comparable(conn, dialect, before)
+    after, _ = await comparable(conn, dialect, after)
+    changes = [
+        (f"{kind[:-1]} {path}", state)
+        for kind in (*_BASELINE_KINDS, "roles")
+        for path, state in _pulled_changes(
+            before.get(kind, {}), after.get(kind, {}), live.get(kind, {})
+        )
+    ]
+    old = [path for path, state in changes if state == "old"]
+    new = any(state == "new" for _, state in changes)
+    if building and not (new or migration.commented_out()):
+        return False
+    if old and (building or len(old) == len(changes)):
+        shown = ", ".join(old[:10]) + (f" and {len(old) - 10} more" if len(old) > 10 else "")
+        raise MigrationError(
+            f"{migration.name} records changes another app made, but the database does not "
+            f"have them ({shown}). Apply them with the app that owns the schema, then run "
+            "`mizzle migrate` again. If mizzle built this database, run the SQL in "
+            f"{migration.name}/migration.sql by hand first, or use `mizzle reset`"
+        )
+    if old:
+        log.warning(
+            "mizzle: %s is only recorded, but the database does not have all of its changes: %s",
+            migration.name,
+            ", ".join(old[:10]),
+        )
+    return True
+
+
+async def refuse_commented_out(
+    conn: Connection, dialect: Dialect, pending: list[Migration], applied: Mapping[str, str]
+) -> None:
+    """Stop before the first migration when an empty database would get an older mizzle's
+    ``pull --update`` record: it is commented out, so the schema would lack it (M3)."""
+    record = next((m for m in pending if m.commented_out()), None)
+    if applied or record is None:
+        return
+    snapshot = record.snapshot(dialect.name)
+    live = await dialect.introspect(conn, [dialect.default_schema, *snapshot["schemas"]])
+    want = cast(Mapping[str, Mapping[str, object]], snapshot)
+    have = cast(Mapping[str, Mapping[str, object]], live)
+    if not any(k in have.get(kind, {}) for kind in _BASELINE_KINDS for k in want.get(kind, {})):
+        raise MigrationError(commented_out_message([record]))
+
+
+def commented_out_message(records: list[Migration]) -> str:
+    return (
+        f"{', '.join(m.name for m in records)}: every statement is commented out (an older "
+        "mizzle's `pull --update` record), so the history cannot build the schema. Run "
+        "`mizzle squash` to replace it with one migration that does. Nothing was changed"
     )
 
 
@@ -279,6 +421,8 @@ async def run_migrations(
                     for old in migration.supersedes:
                         await conn.execute(*dialect.forget_migration(schema, old))
                     await conn.execute(*record)
+        await refuse_commented_out(conn, dialect, pending, applied)
+        building = not applied
         done: list[str] = []
         previous = {b.name: a for a, b in pairwise(migrations)}
         for migration in pending:
@@ -286,8 +430,9 @@ async def run_migrations(
                 on_apply(migration)
             record = dialect.record_migration(schema, migration.name, migration.hash())
             statements = migration.statements(dialect.name)
-            if await baseline_present(conn, dialect, migration):
+            if await only_recorded(conn, dialect, migrations, pending, migration, building):
                 statements = []  # pulled from this database: only recorded (K7)
+                building = False
             elif dialect.name == "sqlite" and not migration.custom and migration.name in previous:
                 from mizzle.dialects.sqlite.migrations import check_table_drops
 

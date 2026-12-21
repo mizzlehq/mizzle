@@ -56,6 +56,13 @@ mizzle push             # asks first; --force to skip the question
 are written. Use it on a scratch database while you shape the schema, then `generate` the
 real migration. Without a terminal, `push` refuses to run unless you pass `--force`.
 
+PostgreSQL stores expressions reformatted, so `push` (like `doctor` and `pull --update`)
+lets the server print yours in temporary tables that it rolls back, and compares the two.
+The SQL it runs has them as you wrote them. A role without the `TEMP` privilege, or a
+read-only connection, gets a warning instead: a check, default, policy, view, index
+expression or generated column whose text alone changed is then not noticed (a new or
+removed one is), and a change that has to make a view again fails.
+
 ## Renames
 
 A column that disappears while another one appears can be a rename or a drop plus a
@@ -346,7 +353,8 @@ await db.refresh(DailyPosts, concurrently=True)  # needs a unique index
 ```
 
 When a view changes, mizzle drops and creates it again, and keeps its privileges, owner
-and comment.
+and comment. A `SELECT *` view is made again when its table gains or renames a column:
+PostgreSQL expands the `*` only once.
 
 ### Row-level security and policies
 
@@ -474,7 +482,9 @@ type for (a domain, a range, `citext`...) is written as `custom("type")`. Each
 foreign key becomes a `one()` relation and its reverse a `many()` (or `one()` when the key
 is unique). Roles come out as names; wrap them in `role(...)` if migrations should manage
 them. View queries and policy conditions come back as `sql(...)`, the way PostgreSQL
-prints them. Review the file before you commit it.
+prints them. A collation outside `pg_catalog` and `public` comes back with its schema, quoted:
+`text().collate('"shop"."german"')` (`en_US.utf8`, without quotes, is one name with a dot).
+Review the file before you commit it.
 
 `schema_filter = ["public", "auth"]` in `mizzle.toml` sets which schemas `pull` and `push`
 read, on top of the schemas the latest snapshot already manages. A foreign key to a table in a schema they do not read (`public.profiles` to
@@ -494,9 +504,17 @@ mizzle pull --update --name add_tags # name the record
 `--update`:
 
 - rewrites your schema module from the database (it is generated: do not edit it by hand),
-- writes a new migration folder as a record of what changed. Every statement in it is
-  commented out, because the database already has the changes, so `migrate` runs nothing,
+- writes a new migration folder as a record of what changed. On the owner's database
+  `migrate` only records it, because the changes are already there. On an empty database (a
+  test database, or `mizzle reset`) it runs, so the history builds the whole schema,
 - prints `Up to date with the database.` and writes nothing when nothing changed.
 
 The first `pull --update` in a new project writes the schema module and a baseline. A
 follower does not run `generate` or `migrate`: the owner's migrations are the ones applied.
+Where `migrate` does run and the database has none of a record's changes, it stops and names
+them: the owner has to apply them first. Where only some are missing, it warns and records.
+
+Older versions of mizzle wrote these records with every statement commented out. They still
+work on the owner's database, but cannot build an empty one: `migrate` and `reset` refuse
+before they change anything. Run `mizzle squash` once to replace them with one migration that
+can.
