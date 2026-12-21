@@ -229,3 +229,119 @@ def selects_star(text: str) -> bool:
         ):
             return True
     return False
+
+
+# Where a name is a relation: right after one of these, in a FROM list.
+_BEFORE_RELATION = frozenset(("from", "join", ",", "(", "only", "lateral", "table"))
+_AFTER_FROM = frozenset(
+    "where group having window order limit offset fetch for union intersect except".split()  # noqa: SIM905
+)
+
+
+def relations(text: str) -> set[tuple[str | None, str]]:
+    """``(schema, name)`` of the tables and views a query reads: names in a ``FROM`` list,
+    not columns, aliases, functions or the query's own ``WITH`` names."""
+
+    def name(token: str) -> str:
+        return token[1:-1].replace('""', '"') if token.startswith('"') else token
+
+    tokens = ["", *expression_tokens(text), "", "", ""]
+    found: set[tuple[str | None, str]] = set()
+    ctes: set[str] = set()
+    modes = [""]  # per open bracket: "select", "from", "on" (a join's condition) or ""
+    for i in range(1, len(tokens) - 3):
+        prev, token, after = tokens[i - 1], tokens[i], tokens[i + 1]
+        if prev in ("with", "recursive", ","):  # name AS (, name (a, b) AS (
+            end = i + 1
+            if after == "(" and ")" in tokens[end:]:
+                end = tokens.index(")", end) + 1
+            if tokens[end : end + 1] == ["as"] and tokens[end + 1] in ("(", "not", "materialized"):
+                ctes.add(name(token))
+        mode = modes[-1]
+        if token == "(":
+            modes.append("from" if mode == "from" and prev in _BEFORE_RELATION else "")
+        elif token == ")":
+            modes = modes[:-1] or [""]
+        elif token == "select":
+            modes[-1] = "select"
+        elif (token == "from" and mode == "select" and prev != "distinct") or token == "table":
+            modes[-1] = "from"
+        elif mode in ("from", "on"):
+            if token in _AFTER_FROM:
+                modes[-1] = ""
+            elif token in ("on", "using"):
+                modes[-1] = "on"
+            elif token in ("join", ","):
+                modes[-1] = "from"
+            elif mode == "from" and prev in _BEFORE_RELATION:
+                if after == ".":
+                    found.add((name(token), name(tokens[i + 2])))
+                elif after != "(":
+                    found.add((None, name(token)))
+    return {(schema, n) for schema, n in found if schema is not None or n not in ctes}
+
+
+# An array type as format_type() prints it, up to its [].
+_NAME = r'(?:"(?:[^"]|"")+"|[\w$]+)'
+_ARRAY_TYPE = re.compile(
+    rf"::((?:{_NAME}\.)?{_NAME}(?: varying| precision)?(?:\(\d+(?:,-?\d+)?\))?"
+    r"(?: with(?:out)? time zone)?)\[\]"
+)
+
+
+def _array_elements(text: str, i: int) -> tuple[list[str], int] | None:
+    """The elements of the ``ARRAY[`` that opened just before ``i``, and the index past
+    its ``]``."""
+    elements, start, depth = list[str](), i, 0
+    while i < len(text):
+        if (end := _skip(text, i)) is not None:
+            i = end
+            continue
+        ch = text[i]
+        if ch in ",]" and depth == 0:
+            elements.append(text[start:i].strip())
+            start = i + 1
+            if ch == "]":
+                return elements, i + 1
+        depth += (ch in "([") - (ch in ")]")
+        i += 1
+    return None
+
+
+def spread_array_casts(text: str) -> str:
+    """``(ARRAY[a, b])::text[]`` as ``ARRAY[(a)::text, (b)::text]``.
+
+    PostgreSQL prints ``c IN ('a', 'b')`` on a varchar the first way, but reads that text as
+    the second, and prints it so from then on: a pulled check, or one restored from a dump,
+    never matched the text it came from. This is what its parser does with a cast on an
+    ``ARRAY[]``, so both forms compare equal."""
+    out: list[str] = []
+    start = i = 0
+    while i < len(text):
+        if (end := _skip(text, i)) is not None:
+            i = end
+            continue
+        # Not f(ARRAY[...])::text[]: there the cast is on what the function returns.
+        array = (
+            _array_elements(text, i + 7)
+            if text.startswith("(ARRAY[", i) and (i == 0 or not re.match(r'[\w$"]', text[i - 1]))
+            else None
+        )
+        if array is not None and text.startswith(")", array[1]):
+            cast = _ARRAY_TYPE.match(text, array[1] + 1)
+            if cast is not None:
+                out += [text[start:i], _cast_elements(array[0], cast[1])]
+                start = i = cast.end()
+                continue
+        i += 1
+    return "".join([*out, text[start:]])
+
+
+def _cast_elements(elements: list[str], sql_type: str) -> str:
+    def one(element: str) -> str:
+        inner = _array_elements(element, 6) if element.startswith("ARRAY[") else None
+        if inner is not None and inner[1] == len(element):  # a dimension: cast its elements
+            return _cast_elements(inner[0], sql_type)
+        return f"({spread_array_casts(element)})::{sql_type}"
+
+    return f"ARRAY[{', '.join(map(one, elements))}]"

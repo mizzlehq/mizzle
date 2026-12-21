@@ -8,7 +8,7 @@ import heapq
 import re
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Literal, Protocol
+from typing import Literal, Protocol, cast
 
 from mizzle.core.errors import MigrationError
 from mizzle.core.snapshot import (
@@ -72,8 +72,8 @@ from mizzle.core.steps import (
     Step,
     ValidateConstraint,
 )
-from mizzle.dialects.postgres.ddl import MAX_IDENTIFIER, enum_type
-from mizzle.kit.sqltext import expression_tokens, selects_star
+from mizzle.dialects.postgres.ddl import MAX_IDENTIFIER, SERIAL_TYPES, enum_type
+from mizzle.kit.sqltext import expression_tokens, relations, selects_star
 
 type RenameKind = Literal["table", "column", "value"]
 
@@ -534,6 +534,16 @@ def _diff_named[T: Mapping[str, object]](
         on_add(new[name])
 
 
+def _nullable_serial(plain: ColumnSnap, serial: ColumnSnap) -> bool:
+    """Whether ``plain`` is a serial column made nullable, as introspection reads it: an
+    integer with its nextval() default. It is no change of type from ``serial``."""
+    return (
+        plain["type"] == SERIAL_TYPES.get(serial["type"])
+        and not plain["not_null"]
+        and (plain["default"] or "").startswith("nextval(")
+    )
+
+
 _INTEGER_SIZE = {"smallint": 2, "integer": 4, "bigint": 8}
 
 # A type's size or precision: ``(40)``, ``(10, 2)``.
@@ -613,7 +623,7 @@ def _diff_table(
         plan.comments += [
             SetColumnComment(schema, name, c, comment)
             for c in rebuilt
-            if (comment := new["columns"][c].get("comment")) is not None
+            if (comment := new["columns"][c].get("comment"))
             and comment == old["columns"][c].get("comment")
         ]
         kept = _without_columns(old, rebuilt)
@@ -642,6 +652,9 @@ def _diff_table(
             late = cname in rebuilt or "generated" in column
             (plan.add_rebuilt if late else plan.add_columns).append(AddColumn(schema, name, column))
             continue
+        if _nullable_serial(before, column) or _nullable_serial(column, before):
+            before = copy.copy(before)
+            before["type"], before["default"] = column["type"], column["default"]
         old_default = before["default"]
         old_identity, new_identity = before.get("identity"), column.get("identity")
         if old_identity is not None and new_identity is None:  # before DROP NOT NULL
@@ -822,10 +835,30 @@ def _diff_table(
         old["indexes"],
         new["indexes"],
         lambda a, b: _same_index(a, b, expressions),
-        lambda n: plan.drop_indexes.append(DropIndex(schema, n)),
+        _index_drop(schema, old["indexes"], new["indexes"], plan),
         lambda i: plan.create_indexes.append(CreateIndex(schema, name, i)),
         lambda a, b: plan.renames.append(RenameIndex(schema, a, b)),
     )
+
+
+def _index_drop(
+    schema: str, old: Mapping[str, IndexSnap], new: Mapping[str, IndexSnap], plan: _Plan
+) -> Callable[[str], None]:
+    def drop(name: str) -> None:
+        if _invalid(old[name]) != "building":
+            plan.drop_indexes.append(DropIndex(schema, name))
+        elif name in new:  # else it is left alone: introspect has warned about it
+            raise MigrationError(
+                f"index {name} is being built by another session, with another definition than "
+                "the schema's; run this again when that has finished"
+            )
+
+    return drop
+
+
+def _invalid(index: IndexSnap) -> object:
+    """ "failed" or "building" for an index introspect found INVALID, else None."""
+    return cast(Mapping[str, object], index).get("invalid")
 
 
 def diff(
@@ -1224,12 +1257,12 @@ def _diff_comments(before: TableSnap, after: TableSnap, plan: _Plan) -> None:
     """``COMMENT ON`` for the table and every column whose comment changed (a new column has
     no old comment, so its comment is set too). Comments on dropped objects go with them."""
     schema, name = after["schema"], after["name"]
-    if before.get("comment") != after.get("comment"):
+    if (before.get("comment") or None) != (after.get("comment") or None):  # '' removes one
         plan.comments.append(SetTableComment(schema, name, after.get("comment")))
     for cname, column in after["columns"].items():
         old = before["columns"].get(cname)
         old_comment = old.get("comment") if old is not None else None
-        if old_comment != column.get("comment"):
+        if (old_comment or None) != (column.get("comment") or None):
             plan.comments.append(SetColumnComment(schema, name, cname, column.get("comment")))
 
 
@@ -1375,8 +1408,14 @@ def _diff_views(
 
 
 def _view_order(views: Mapping[str, ViewSnap], keys: Iterable[str]) -> list[str]:
-    """``keys`` of views, those another one uses first (K4-9). Stable; a cycle (or a false
-    match) keeps the given order."""
+    """``keys`` of views, those another one uses first (K4-9). Stable; a cycle keeps the
+    given order. Any mention of a view's name counts as a use, unless that makes a cycle (a
+    column can have a view's name): then only the relations the queries read do."""
+
+    def reads(k: str, other: str) -> bool:
+        schema, name = views[other]["schema"], views[other]["name"]
+        return bool({(None, name), (schema, name)} & relations(views[k]["definition"]))
+
     pending, done = list(keys), list[str]()
     while pending:
         names = {k: views[k]["name"] for k in pending}
@@ -1385,13 +1424,19 @@ def _view_order(views: Mapping[str, ViewSnap], keys: Iterable[str]) -> list[str]
             for k in pending
             if not _mentions(views[k]["definition"], [n for o, n in names.items() if o != k])
         ]
-        ready = ready or pending[:1]
+        ready = (
+            ready
+            or [k for k in pending if not any(reads(k, o) for o in pending if o != k)]
+            or pending[:1]
+        )
         done += ready
         pending = [k for k in pending if k not in ready]
     return done
 
 
 def _same_index(a: IndexSnap, b: IndexSnap, expressions: bool) -> bool:
+    if _invalid(a) == "failed":  # there, but not doing its work: made again
+        return False
     if any(a.get(k) != b.get(k) for k in ("unique", "method", "options", "nulls_not_distinct")):
         return False
     text = ("columns", "opclasses", "expression", "where")
@@ -1413,7 +1458,7 @@ def _diff_view_indexes(old: ViewSnap, new: ViewSnap, plan: _Plan, expressions: b
         old.get("indexes", {}),
         new.get("indexes", {}),
         lambda a, b: _same_index(a, b, expressions),
-        lambda n: plan.drop_indexes.append(DropIndex(schema, n)),
+        _index_drop(schema, old.get("indexes", {}), new.get("indexes", {}), plan),
         lambda i: plan.create_indexes.append(CreateIndex(schema, name, i)),
         lambda a, b: plan.renames.append(RenameIndex(schema, a, b)),
     )

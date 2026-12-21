@@ -63,6 +63,10 @@ read-only connection, gets a warning instead: a check, default, policy, view, in
 expression or generated column whose text alone changed is then not noticed (a new or
 removed one is), and a change that has to make a view again fails.
 
+In an index or generated column, name columns alone (`lower(email)`) or with the table
+(`lower(users.email)`). With the schema too (`lower(public.users.email)`) the expression
+cannot be compared, and `push` makes the index again on every run.
+
 ## Renames
 
 A column that disappears while another one appears can be a rename or a drop plus a
@@ -167,6 +171,17 @@ history record commits with the last transactional chunk (or right after a final
 no-transaction one), so a failure leaves at most the no-transaction chunks applied, never
 a committed chunk with the migration unrecorded.
 
+PostgreSQL keeps the index of a `CREATE INDEX CONCURRENTLY` that failed (duplicate rows, a
+timeout), marked `INVALID`: queries do not use it, and a unique one does not keep
+duplicates out. With `IF NOT EXISTS`, the next run would skip it, so `migrate` stops with an
+error instead of recording a migration that names an `INVALID` index and its table. Drop the
+index, remove what made it fail, and run `migrate` again. `doctor` and `pull` name such an
+index, and `push` makes it again (not while another session is building it).
+
+A setting a migration changes for its session (`SET ROLE`, `SET search_path`,
+`SET session_replication_role`) is undone when that migration ends, before its history
+record is written.
+
 `check` does not warn about edits to custom migrations. `mizzle drop` deletes the latest
 migration if it has not been applied yet. A custom migration keeps the schema snapshot as it
 was: schema changes still go into the next generated migration, so a custom migration can
@@ -201,7 +216,14 @@ BEGIN NEW.updated_at = now(); RETURN NEW; END
 $$;
 ```
 
-Generate it before the migration whose tables need it (an index using `gin_trgm_ops`), and
+`pull` also warns about parts of a table or view that mizzle cannot declare, and leaves them
+out: `INCLUDE`, `WITHOUT OVERLAPS` and `PERIOD` on a key, `NOT NULL ... NOT VALID`,
+comments on a view and its columns, storage options of a materialized view, and options of
+a `serial` column's sequence. A `serial` column whose `NOT NULL` was dropped is read as an
+integer with a `nextval()` default. A database built from that schema needs its sequence
+first, from a custom migration.
+
+Generate the custom migration before the one whose tables need it (an index using `gin_trgm_ops`), and
 put triggers and grants in one after the tables they are on. A column of another type (a
 domain, a composite, `citext`) is `custom("type")`; see
 [Schema](schema.md#columns-of-other-types).

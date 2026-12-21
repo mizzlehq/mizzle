@@ -1227,3 +1227,37 @@ def test_a_comment_in_an_index_key_ends_before_the_next_key() -> None:
     # The same text as before: another would be a change in every existing project.
     assert indexes["plain"].get("expression") == "replace(s, '--', ''), \"id\""
     assert indexes["noted"].get("expression") == 'lower(s) -- fold\n text_pattern_ops, "id"'
+
+
+@pytest.mark.parametrize(
+    ("text", "spread"),
+    [
+        ("((ARRAY['a'::x, 'b,]'::x])::text[])", "(ARRAY[('a'::x)::text, ('b,]'::x)::text])"),
+        ("(ARRAY[ARRAY[a, b], c])::numeric(5,1)[]", None),
+        ("(ARRAY[f(a, b)])::text", "(ARRAY[f(a, b)])::text"),
+        ("f(ARRAY[a])::text[]", "f(ARRAY[a])::text[]"),
+        ("'(ARRAY[a])::text[]'", "'(ARRAY[a])::text[]'"),
+        ('"f x"(ARRAY[a])::text[]', '"f x"(ARRAY[a])::text[]'),
+    ],
+)
+def test_a_cast_of_an_array_is_one_of_its_elements(text: str, spread: str | None) -> None:
+    from mizzle.kit.sqltext import spread_array_casts
+
+    want = spread or "ARRAY[ARRAY[(a)::numeric(5,1), (b)::numeric(5,1)], (c)::numeric(5,1)]"
+    assert spread_array_casts(text) == want
+    assert spread_array_casts(want) == want
+
+
+@pytest.mark.parametrize(
+    ("query", "names"),
+    [
+        ("select v from t a, lateral (select 1 from s.w) b", {(None, "t"), ("s", "w")}),
+        ('with c as (select 1 from q) select c.x from c join "V w" on true', {"q", "V w"}),
+        ("select extract(year from d), a is distinct from b from t", {"t"}),
+        ("select 1 from f(x) union all table z", {"z"}),
+    ],
+)
+def test_relations_are_what_a_query_reads(query: str, names: set[object]) -> None:
+    from mizzle.kit.sqltext import relations
+
+    assert relations(query) == {(None, n) if isinstance(n, str) else n for n in names}
