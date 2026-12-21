@@ -471,7 +471,7 @@ class SQLiteCompiler(Compiler):
             return f"(substr({text}, 1, length({prefix})) = {prefix})"
         if node.name == "concat":
             # Also works before SQLite 3.44, including NULL arguments.
-            parts = [f"coalesce(CAST({self.visit(a)} AS TEXT), '')" for a in node.args]
+            parts = [f"coalesce(CAST({self.scalar(a)} AS TEXT), '')" for a in node.args]
             return "(" + " || ".join(parts) + ")"
         if value_kind(next(iter(node.args), node)) == "json":
             if node.name in ("nullif", "greatest", "least") and self.inline_literals:
@@ -493,15 +493,15 @@ class SQLiteCompiler(Compiler):
             # Scalar min/max propagate NULL. Their aggregate forms skip it.
             fn = "max" if node.name == "greatest" else "min"
             if len(node.args) == 1:
-                return self.visit(node.args[0])
+                return self.scalar(node.args[0])
             if self.inline_literals:
                 # CHECK and generated expressions prohibit subqueries. Replace
                 # missing arguments with another input, preserving all-NULL.
-                args = [self.visit(a) for a in node.args]
+                args = [self.scalar(a) for a in node.args]
                 fallback = f"coalesce({', '.join(args)})"
                 filled = ", ".join(f"ifnull({arg}, {fallback})" for arg in args)
                 return f"{fn}({filled})"
-            rows = " UNION ALL ".join(f"SELECT {self.visit(a)} AS v" for a in node.args)
+            rows = " UNION ALL ".join(f"SELECT {self.scalar(a)} AS v" for a in node.args)
             return f"(SELECT {fn}(v) FROM ({rows}))"
         names = {
             "btrim": "trim",
@@ -786,7 +786,7 @@ class SQLiteCompiler(Compiler):
     def _tail(self, plan: LoadPlan) -> str:
         text = ""
         if plan.order_by:
-            text += " ORDER BY " + ", ".join(self.visit(_sort_key(o)) for o in plan.order_by)
+            text += " ORDER BY " + ", ".join(self.scalar(_sort_key(o)) for o in plan.order_by)
         if plan.limit is not None:
             text += f" LIMIT {self.bind(plan.limit)}"
         elif plan.offset is not None:

@@ -185,6 +185,12 @@ def _geometry_text(value: object) -> str | None:
 
 
 class PostgresCompiler(Compiler):
+    reads_ahead: bool = False
+
+    @override
+    def name_key(self, name: str) -> str:
+        return name
+
     @override
     def param_marker(self, index: int, /) -> str:
         return f"${index}"
@@ -343,7 +349,7 @@ class PostgresCompiler(Compiler):
         return ref
 
     def _clauses(self, plan: LoadPlan) -> tuple[str, str]:
-        order = ", ".join(self.visit(o) for o in plan.order_by)
+        order = ", ".join(self.scalar(o) for o in plan.order_by)
         tail = f" ORDER BY {order}" if order else ""
         if plan.limit is not None:
             tail += f" LIMIT {self.bind(plan.limit)}"
@@ -379,7 +385,7 @@ class PostgresCompiler(Compiler):
                 return f"(SELECT {row} FROM {source} WHERE {where} LIMIT 1)"
             if plan.limit is None and plan.offset is None:
                 # No LIMIT: aggregate directly, ~15% faster than numbering rows first.
-                order = ", ".join(self.visit(o) for o in plan.order_by)
+                order = ", ".join(self.scalar(o) for o in plan.order_by)
                 agg = f"json_agg({row} ORDER BY {order})" if order else f"json_agg({row})"
                 return f"(SELECT coalesce({agg}, '[]'::json) FROM {source} WHERE {where})"
             order, tail = self._clauses(plan)

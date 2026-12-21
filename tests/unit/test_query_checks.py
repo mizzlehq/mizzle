@@ -500,3 +500,214 @@ def test_a_select_used_as_a_value_is_a_parenthesized_subquery(qb: QueryBuilder) 
     assert sql_.startswith('UPDATE "users" SET "bio" = (SELECT max("posts"."title") FROM')
     sql_, _ = qb.select(Users.id).from_(Users).where(eq(Users.bio, cast(Any, latest))).to_sql()
     assert '"users"."bio" = (SELECT max(' in sql_
+
+
+def test_two_subqueries_or_ctes_of_one_name_do_not_capture_each_other(qb: QueryBuilder) -> None:
+    # Q1: any CTE or subquery of the name was accepted, so WHERE "s"."x" = "s"."x" compared
+    # the inner one with itself: EXISTS matched every row, a delete removed the wrong ones.
+    from mizzle import alias, exists, gt, lt
+
+    users = qb.select({"x": Users.id}).from_(Users)
+    outer = users.subquery("s")
+    inner = qb.select({"x": Posts.author_id}).from_(Posts).subquery("s")
+    x, y = outer.c("x", int), inner.c("x", int)
+    match = exists(qb.select(y).from_(inner).where(eq(y, x)))
+    cte = users.cte("s")
+    z = cte.c("x", int)
+    twin = users.subquery("s")  # the same query, but another FROM item
+    for query in (
+        qb.select(x).from_(outer).where(match),
+        qb.delete(Posts).using(outer).where(match),
+        qb.with_(cte).select(z).from_(cte).where(exists(qb.select(y).from_(inner).where(eq(y, z)))),
+        qb.select(x)
+        .from_(outer)
+        .where(exists(qb.select(twin.c("x", int)).from_(twin).where(gt(twin.c("x", int), x)))),
+    ):
+        with pytest.raises(QueryError, match="another CTE or subquery"):
+            query.to_sql()
+
+    # One source under several objects is fine: a recursive self-reference, alias(cte) made
+    # twice, a CTE built twice by a function.
+    tree = qb.recursive("tree", qb.select({"n": Users.id}).from_(Users)).step(
+        lambda t: qb.select({"n": t.c("n", int) + 1}).from_(t).where(lt(t.c("n", int), 9))
+    )
+    deeper = qb.select(alias(tree, "b").c("n", int)).from_(alias(tree, "b"))
+    n = alias(tree, "a").c("n", int)
+    deeper = deeper.where(gt(alias(tree, "b").c("n", int), n))
+    qb.with_(tree).select(n).from_(alias(tree, "a")).where(exists(deeper)).to_sql()
+
+    def active() -> Any:
+        return qb.select({"n": Users.id}).from_(Users).where(gt(Users.id, 1)).cte("active")
+
+    sql_, _ = qb.with_(active()).select(active().c("n", int)).from_(active()).to_sql()
+    assert sql_.endswith('SELECT "active"."n" FROM "active"')
+
+    # Columns of a subquery that is not read itself, over a filtered copy of it.
+    copy = users.where(gt(Users.id, 1)).subquery("s")
+    assert qb.select(x).from_(copy).to_sql()[0].startswith('SELECT "s"."x" FROM (')
+    nested = qb.select(x).from_(copy).where(eq(x, 1))
+    with pytest.raises(QueryError, match="another CTE or subquery"):
+        qb.select(x).from_(outer).where(exists(nested)).to_sql()
+
+
+def test_a_cte_is_read_only_where_its_with_is_in_scope(qb: QueryBuilder) -> None:
+    # Q2: read elsewhere, the CTE "users" silently was the table "users".
+    from mizzle import in_, sql
+
+    only = qb.select({"id": Users.id}).from_(Users).where(eq(Users.id, 1)).cte("users")
+    ids = qb.select(only.c("id", int)).from_(only)
+    later = ids.cte("later")
+    for query in (
+        ids,
+        qb.delete(Posts).where(in_(Posts.author_id, ids)),
+        qb.query(Posts).find_many(where=in_(Posts.author_id, ids)),
+        qb.with_(later, only).select(later.c("id", int)).from_(later),
+        ids.union(qb.with_(only).select(only.c("id", int)).from_(only)),
+        # The nested WITH ends with its subquery.
+        qb.select(Posts.id)
+        .from_(Posts)
+        .where(in_(Posts.id, qb.with_(only).select(only.c("id", int)).from_(only)))
+        .where(in_(Posts.author_id, ids)),
+    ):
+        with pytest.raises(QueryError, match="no WITH query of that name is in scope"):
+            query.to_sql()
+    other = qb.select({"id": Posts.id}).from_(Posts).cte("users")
+    with pytest.raises(QueryError, match="another WITH query"):
+        qb.with_(other).select(only.c("id", int)).from_(only).to_sql()
+    for query in (
+        qb.with_(only, later).select(later.c("id", int)).from_(later),
+        qb.with_(only).delete(Posts).where(in_(Posts.author_id, ids)),
+        qb.with_(only).delete(Posts).where(eq(Posts.id, 1)).returning(in_(Posts.author_id, ids)),
+        qb.with_(only).insert(Posts).from_select([Posts.author_id], ids),
+        qb.with_(only).query(Posts).find_many(where=in_(Posts.author_id, ids)),
+        qb.with_(only).select(Posts.id).from_(Posts).where(in_(Posts.author_id, ids.union(ids))),
+    ):
+        query.to_sql()
+    raw = sql("WITH users AS ({}) {}", only.query, ids)  # the text holds the WITH
+    assert qb.runner.compile(raw).sql.endswith(') SELECT "users"."id" FROM "users"')
+
+
+def test_an_alias_named_like_its_table_does_not_match_itself(qb: QueryBuilder) -> None:
+    # Q3: WHERE "users"."bio" = "users"."email" compared the inner row with itself.
+    from mizzle import alias, exists
+
+    me = alias(Users, "users")
+    for outer, inner in ((Users, me), (me, Users)):
+        found = qb.select(inner.id).from_(inner).where(eq(inner.bio, outer.email))
+        with pytest.raises(QueryError, match="alias"):
+            qb.select(outer.id).from_(outer).where(exists(found)).to_sql()
+    qb.select(me.id).from_(me).where(eq(Users.id, 1)).to_sql()  # one table: nothing to mix up
+
+
+def test_a_cte_or_from_subquery_does_not_see_the_from_items_next_to_it(qb: QueryBuilder) -> None:
+    # Q4: they were checked against these items, and RETURNING after its own statement's
+    # items were forgotten, so valid queries were refused.
+    from mizzle import exists
+
+    moved = qb.update(Users).set(bio="x").where(eq(Users.id, 1)).returning(Users.id)
+    for name in ("moved", "users"):
+        cte = moved.cte(name)
+        source = qb.with_(cte).select(cte.c("id", int)).from_(cte)
+        if name == "moved":  # beside another schema's "users"
+            source = source.join(ShopUsers, eq(ShopUsers.id, cte.c("id", int)))
+        source.to_sql()
+    mine = qb.select({"id": Posts.id}).from_(Posts).where(eq(Posts.author_id, Users.id))
+    cte, sub = mine.cte("mine"), mine.subquery("mine")
+    beside = eq(ShopUsers.id, 1)
+    for inner in (
+        qb.with_(cte).select(cte.c("id", int)).from_(cte).join(ShopUsers, beside),
+        qb.select(sub.c("id", int)).from_(ShopUsers).join(sub, beside),
+        # ON is before the join that brings in the other "users".
+        qb.select(Posts.id)
+        .from_(Posts)
+        .join(Kinds, eq(Kinds.id, Users.id))
+        .join(ShopUsers, beside),
+    ):
+        qb.select(Users.id).from_(Users).where(exists(inner)).to_sql()
+        with pytest.raises(QueryError, match="qc_shop"):  # here it would be captured
+            bad = inner.where(eq(Users.id, 1))
+            qb.select(Users.id).from_(Users).where(exists(bad)).to_sql()
+    # RETURNING reads the statement's items, so a subquery in it is checked too.
+    shop = qb.select(ShopUsers.id).from_(ShopUsers).where(eq(ShopUsers.email, Users.email))
+    with pytest.raises(QueryError, match="qc_shop"):
+        qb.delete(Users).where(eq(Users.id, 1)).returning(exists(shop)).to_sql()
+
+
+def test_a_query_in_a_raw_slot_gets_no_parentheses(qb: QueryBuilder) -> None:
+    # Q5: EXISTS ((SELECT ...)) and (SELECT ...) UNION ALL (SELECT ...) broke on SQLite,
+    # (SELECT ...) AND true on PostgreSQL.
+    from mizzle import sql
+
+    ids = qb.select(Users.id).from_(Users)
+    text_ = 'SELECT "users"."id" FROM "users"'
+    raw = sql("{} UNION ALL {}", ids, ids)
+    assert qb.runner.compile(raw).sql == f"{text_} UNION ALL {text_}"
+    where = ids.where(sql("EXISTS ({})", ids)).to_sql()[0]
+    assert where == f"{text_} WHERE EXISTS ({text_})"
+    where = ids.where(eq(Users.id, sql("{}", ids))).to_sql()[0]  # an operand: grouped
+    assert where == f'{text_} WHERE "users"."id" = ({text_})'
+
+
+def test_a_with_on_the_first_query_of_a_union_covers_the_others(qb: QueryBuilder) -> None:
+    # Q6: the second query could not read the CTE, or read a table of its name.
+    few = qb.select({"id": Users.id}).from_(Users).where(eq(Users.id, 7)).cte("users")
+    ids = qb.select(few.c("id", int)).from_(few)
+    first = qb.with_(few).select(few.c("id", int)).from_(few).where(eq(few.c("id", int), 8))
+    body, read = '"users" AS (SELECT "users"."id" AS "id" FROM "users" WHERE', 'FROM "users"'
+    sql_, params = first.union(ids.where(eq(few.c("id", int), 9))).to_sql()
+    assert sql_ == (
+        f'WITH {body} "users"."id" = $1) (SELECT "users"."id" {read} WHERE "users"."id" = $2) '
+        f'UNION (SELECT "users"."id" {read} WHERE "users"."id" = $3)'
+    )
+    assert params == (7, 8, 9)
+    posts = qb.select(Posts.id).from_(Posts)
+    sql_, _ = first.union(posts).union_all(ids).order_by(few.c("id", int) + 1).limit(1).to_sql()
+    assert sql_.startswith("WITH ") and sql_.count("WITH") == 1
+    # Not needed: the WITH stays where it was, and the table can be read beside it.
+    sql_, _ = first.union(qb.select(Users.id).from_(Users)).to_sql()
+    assert sql_.startswith('(WITH "users" AS')
+    with pytest.raises(QueryError, match="rename the CTE"):
+        first.union(ids.union(qb.select(Users.id).from_(Users))).to_sql()
+
+
+def test_a_select_is_parenthesized_wherever_an_expression_goes(qb: QueryBuilder) -> None:
+    # Q7: CAST(SELECT ...), THEN SELECT ..., ORDER BY SELECT ... were syntax errors.
+    from mizzle import case_, count, desc, max_, nullable, percentile_disc, sum_
+    from mizzle import cast as cast_
+
+    top = cast(Any, qb.select(max_(Posts.id)).from_(Posts))
+    q = '(SELECT max("posts"."id") FROM "posts")'
+    ids = qb.select(Users.id).from_(Users)
+    for query, expected in (
+        (qb.select(cast_(top, text())).from_(Users), f"CAST({q} AS text)"),
+        (
+            qb.select(case_().when(eq(Users.id, 1), top).else_(top)).from_(Users),
+            f"THEN {q} ELSE {q} END",
+        ),
+        (qb.select(nullable(top)).from_(Users), f"SELECT {q} FROM"),
+        (ids.order_by(top), f"ORDER BY {q}"),
+        (ids.order_by(desc(top)), f"ORDER BY {q} DESC"),
+        (qb.select(count()).from_(Users).group_by(top), f"GROUP BY {q}"),
+        (qb.select(sum_(Users.id).over(order_by=[top])).from_(Users), f"OVER (ORDER BY {q})"),
+        (qb.select(percentile_disc(0.5, top)).from_(Users), f"(ORDER BY {q} ASC)"),
+        (qb.query(Users).find_many(order_by=[top]), f"ORDER BY {q}"),
+    ):
+        assert expected in query.to_sql()[0]
+
+
+def test_an_alias_named_excluded_does_not_capture_excluded(qb: QueryBuilder) -> None:
+    # Q8: excluded."id" in a subquery over it was the alias's row.
+    from mizzle import alias, excluded, max_
+
+    def upsert(name: str, own: bool) -> Any:
+        old = alias(Users, name)
+        latest = qb.select(max_(old.bio)).from_(old)
+        if own:
+            latest = latest.where(eq(old.id, excluded(Users.id)))
+        insert = qb.insert(Users).values(email="a")
+        return insert.on_conflict_do_update(target=Users.email, set_={"bio": latest})
+
+    with pytest.raises(QueryError, match=r"excluded\(Users\.id\)"):
+        upsert("excluded", True).to_sql()
+    upsert("excluded", False).to_sql()
+    upsert("old", True).to_sql()

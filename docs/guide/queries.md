@@ -367,6 +367,9 @@ Give a CTE a name no table of the default schema has. In its scope PostgreSQL re
 `FROM posts` as the CTE `posts`, not the table, so mizzle refuses a statement that reads
 such a table there with a `QueryError` instead of returning the CTE's rows.
 
+A CTE can be read only where its `WITH` is in scope: pass it to `with_()` of the same
+statement, before the CTEs that read it. Reading it elsewhere is a `QueryError`.
+
 ### Recursive CTEs
 
 `db.recursive(name, seed)` builds the self-reference for you, so the name is written once.
@@ -445,6 +448,9 @@ Both queries must have the same row type. The result takes `order_by`, `limit` a
 `order_by` refers to the columns the first query selects; a column it does not select
 is a `QueryError`.
 
+`db.with_(cte)` on the first query covers the other queries too when one of them reads the
+CTE. A CTE given to a later query is in scope in that query only.
+
 ## Aliases
 
 Use a table twice in one query (a self-join) with `alias()`:
@@ -468,7 +474,10 @@ on one side and a non-null one on the other (`manager_id` is `int | None`, `mana
 Two tables with the same name in different schemas (`auth.users` and `public.users`) need
 an alias when one is used inside a subquery over the other: PostgreSQL would read the
 outer `"users"."id"` as the inner table's column. mizzle refuses such a query with a
-`QueryError` instead of returning the wrong rows.
+`QueryError` instead of returning the wrong rows. The same goes for any two sources with
+one name (a table, an alias, a CTE, a subquery): a subquery that reads one of them cannot
+use the columns of the other, outer one. An alias named `excluded` hides `excluded()` in
+an upsert in the same way.
 
 ## Insert
 
@@ -609,7 +618,8 @@ ranked2 = await db.select(Users.id, sql("{} * 2", Users.id)).from_(Users)
 
 - Each `{}` is a bind parameter (never pasted into the SQL text). A column or expression
   in a slot is compiled in place; a condition or operator expression is put in
-  parentheses, so `sql("NOT {}", or_(a, b))` negates the whole `OR`.
+  parentheses, so `sql("NOT {}", or_(a, b))` negates the whole `OR`. A query is put in
+  without them: write `sql("EXISTS ({})", query)` or `sql("{} UNION ALL {}", q1, q2)`.
 - Without arguments, the text is used as written, so braces in regexes or JSON need no
   escaping.
 - On Python 3.14 you can write a t-string: `sql(t"... WHERE id = {user_id}")`.
