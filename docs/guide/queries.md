@@ -363,6 +363,10 @@ top_posts = await (
 )
 ```
 
+Give a CTE a name no table of the default schema has. In its scope PostgreSQL reads
+`FROM posts` as the CTE `posts`, not the table, so mizzle refuses a statement that reads
+such a table there with a `QueryError` instead of returning the CTE's rows.
+
 ### Recursive CTEs
 
 `db.recursive(name, seed)` builds the self-reference for you, so the name is written once.

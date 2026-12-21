@@ -250,8 +250,9 @@ class PostgresCompiler(Compiler):
             raise QueryError(f"merge({node.table.__name__}) needs at least one when_* clause")
         prefix = self._with_ctes(node.ctes)
         with self._from_items((node.table, node.source_)):
+            source = self.from_source(node.source_)
             text = (
-                f"MERGE INTO {self.source(node.table)} USING {self.source(node.source_)}"  # (Q7)
+                f"MERGE INTO {self.source(node.table)} USING {source}"  # (Q7)
                 f" ON {self.visit(node.on_)}"
             )
             return (
@@ -371,6 +372,7 @@ class PostgresCompiler(Compiler):
             ]
             if plan.where is not None:
                 conditions.append(f"({self.visit(plan.where)})")
+            self._check_cte_name(plan.table)
             source = f"{self.table_name(plan.table)} AS {a}"
             where = " AND ".join(conditions)
             if not link.many:
@@ -405,6 +407,7 @@ class PostgresCompiler(Compiler):
         try:
             columns = [self.visit(c) for _, c in plan.columns]
             columns += [self._child(link, child, alias) for _, link, child in plan.children]
+            self._check_cte_name(real)
             text = f"SELECT {', '.join(columns)} FROM {self.table_name(real)} AS "
             text += self.quote(alias)
             if plan.where is not None:
