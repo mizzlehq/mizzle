@@ -2,34 +2,43 @@
 
 from __future__ import annotations
 
+import datetime
 import json
+import math
 import re
 from collections.abc import Sequence
 from dataclasses import replace
-from typing import TYPE_CHECKING, cast, final, override
+from decimal import Decimal
+from typing import TYPE_CHECKING, TypeGuard, cast, final, override
 
 from mizzle.core.compiler import Compiler
 from mizzle.core.errors import QueryError
+from mizzle.core.query.base import STAMPS, evolve, value_kind
 from mizzle.core.query.returning import Returning
-from mizzle.core.schema.column import MISSING, NOW, ColumnBase
+from mizzle.core.schema.column import MISSING, NOW, Column, ColumnBase
 from mizzle.core.sql.alias import TableAlias, real_table
-from mizzle.core.sql.functions import column_of
+from mizzle.core.sql.functions import column_of, sql_type_of
 from mizzle.core.sql.nodes import (
     AnyAll,
+    Between,
     BinaryOp,
     Cast,
     CteColumn,
     Cube,
+    Fragment,
     Func,
     GroupingSets,
     InList,
     Nullable,
+    Operation,
+    OrderBy,
     Over,
     Param,
     Placeholder,
     PostfixOp,
     Raw,
     Rollup,
+    Window,
 )
 from mizzle.dialects.sqlite.types import custom
 
@@ -73,7 +82,118 @@ def _list_scalar(value: object) -> str:
         return encode_json(["blob", value.hex()])
     if isinstance(value, list | tuple | dict):
         raise QueryError("SQLite cannot compare a column with a list or dict value")
+    if isinstance(value, float) and math.isinf(value):
+        return json.dumps(value)  # Infinity, which json.loads reads back
     return encode_json(value)
+
+
+def _scalar(value: object) -> object:
+    """A value with no column to encode it, as SQLite stores one of its type."""
+    match value:
+        case bool():
+            return value
+        case int():
+            if not -(2**63) <= value < 2**63:
+                raise QueryError("SQLite integers must fit in signed 64 bits")
+            return value
+        case Decimal():
+            if value.is_nan():
+                raise QueryError("SQLite cannot hold NaN")
+            if value.is_finite() and value == value.to_integral_value():
+                return _scalar(int(value))
+            number = float(value)
+            if value.is_finite() and number.is_integer():
+                raise QueryError("SQLite cannot hold this Decimal exactly: it has too many digits")
+            return number
+        case float() if math.isnan(value):  # sqlite3 binds it as NULL
+            raise QueryError("SQLite cannot hold NaN")
+        case datetime.datetime():
+            if value.utcoffset() is not None:
+                value = value.astimezone(datetime.UTC)
+            return value.replace(tzinfo=None).isoformat(" ")
+        case datetime.date():
+            return value.isoformat()
+        case datetime.timedelta():
+            return _scalar(value // datetime.timedelta(microseconds=1))
+        case _:
+            return value
+
+
+def _beyond(value: object) -> TypeGuard[int | Decimal]:
+    """Whether ``value`` is a number too big for SQLite's integers."""
+    if isinstance(value, Decimal) and not value.is_nan():
+        return value >= 2**63 or value < -(2**63)
+    return isinstance(value, int) and not -(2**63) <= value < 2**63
+
+
+def _operand_scalar(value: object) -> object:
+    """``_scalar`` of a value only compared, where a REAL can stand for a bigger integer."""
+    if _beyond(value):
+        try:
+            number = float(value)
+        except OverflowError:
+            return math.inf if value > 0 else -math.inf
+        # Rounded to -2**63, it would equal an integer that SQLite can store.
+        below = number == -(2.0**63) and value < -(2**63)
+        return math.nextafter(number, -math.inf) if below else number
+    return _scalar(value)
+
+
+# Encode a placeholder that no column encodes.
+_SCALAR = Column[object]("", None, encoder=_scalar)
+_OPERAND = Column[object]("", None, encoder=_operand_scalar)
+_JSON = Column[object]("json text", None, encoder=encode_json)
+_COMPARISONS = ("=", "<>", "<", "<=", ">", ">=", "IS DISTINCT FROM", "IS NOT DISTINCT FROM")
+
+
+def _literal(node: Node) -> Param | None:
+    """The Python value that ``node`` binds without a column."""
+    param = node.expr if isinstance(node, Cast) and node.column is None else node
+    return param if isinstance(param, Param) and param.column is None else None
+
+
+def _operand(node: Node) -> Node:
+    """``node`` with a number that SQLite's integers cannot hold as a REAL."""
+    if isinstance(node, Placeholder) and node.column is None:
+        return replace(node, column=_OPERAND)
+    param = node if isinstance(node, Param) and value_kind(node) == "int" else _literal(node)
+    if param is not None and _beyond(param.value):
+        return Param(_operand_scalar(param.value))
+    return node
+
+
+def _json_key(node: Node) -> Node:
+    """``node`` as a key that compares as PostgreSQL's jsonb does."""
+    # ponytail: calls Python for each row, and no index serves it. get_field_text() with a
+    # text index is the way around.
+    if (param := _literal(node)) is not None:
+        node = Param(param.value, _JSON)
+    elif isinstance(node, Placeholder) and node.column is None:
+        node = replace(node, column=_JSON)
+    elif (kind := value_kind(node)) not in ("json", "int", "float", "numeric", None):
+        raise QueryError(f"SQLite cannot compare JSON with a {kind} expression, cast one of them")
+    return Func("__mizzle_json_key", (node,))
+
+
+def _sort_key(node: Node) -> Node:
+    if isinstance(node, OrderBy):
+        return replace(node, expr=_sort_key(node.expr))
+    return _json_key(node) if value_kind(node) == "json" else node
+
+
+def _comparable(*nodes: Node) -> tuple[Node, ...]:
+    """The operands of one comparison, changed only where SQLite would compare them otherwise
+    than PostgreSQL: a plain comparison keeps its SQL, so an index can serve it."""
+    kinds = [value_kind(node) for node in nodes]
+    if "json" in kinds:
+        return tuple(_json_key(node) for node in nodes)
+    if "date" in kinds and ("timestamp" in kinds or "timestamptz" in kinds):
+        # Both are text: a date is the start of its day.
+        return tuple(
+            Fragment(("(", node, " || ' 00:00:00')")) if kind == "date" else node
+            for node, kind in zip(nodes, kinds, strict=True)
+        )
+    return tuple(_operand(node) for node in nodes)
 
 
 def like_glob(pattern: str) -> str:
@@ -95,6 +215,8 @@ def like_glob(pattern: str) -> str:
 
 
 def _json_lookup(node: Node) -> bool:
+    while isinstance(node, Nullable):
+        node = node.expr
     return isinstance(node, PostfixOp) and cast("PostfixOp[object]", node).op in ("->", "#>")
 
 
@@ -121,6 +243,24 @@ def _json_order(json_text: str) -> str:
         "WHEN 'array' THEN 4 WHEN 'object' THEN 5 END"
     )
     return f"({rank}, {_json_number(json_text)})"
+
+
+def _schema_json(left: Node, op: str, right: Node) -> None:
+    """Refuse what a schema expression, which cannot call __mizzle_json_key, gets wrong."""
+    if isinstance(left, Raw) or isinstance(right, Raw):
+        return
+    equality = op in ("=", "<>")
+    if isinstance(left, ColumnBase) and equality:
+        return  # the stored text of a whole document
+    if _json_lookup(left) and isinstance(right, Param):
+        if _json_text(right):
+            if equality:
+                return
+        elif op in _COMPARISONS[:6] and not _beyond(right.value):
+            return
+    raise QueryError(
+        "a SQLite schema expression can compare JSON only by equality, or a field with a number"
+    )
 
 
 # PostgreSQL operators that SQLite cannot run, by the function that builds them.
@@ -156,6 +296,16 @@ class SQLiteCompiler(Compiler):
         if isinstance(value, bytes):
             return f"X'{value.hex()}'"
         return super().literal(value)
+
+    @override
+    def bind(self, value: object, placeholder: Placeholder | None = None) -> str:
+        return super().bind(value if self.inline_literals else _scalar(value), placeholder)
+
+    @override
+    def visit_Placeholder(self, node: Placeholder) -> str:
+        return super().visit_Placeholder(
+            node if node.column is not None else replace(node, column=_SCALAR)
+        )
 
     @override
     def table_name(self, table: type[Table]) -> str:
@@ -256,6 +406,26 @@ class SQLiteCompiler(Compiler):
 
     @override
     def visit_Cast(self, node: Cast) -> str:
+        if node.column is None and node.type == "jsonb" and (param := _literal(node)) is not None:
+            return self.visit(Param(param.value, _JSON))
+        source, target = value_kind(node.expr), value_kind(node)
+        if node.column is not None and source != target:
+            # A cast the user wrote. SQLite's CAST reads any value as some number.
+            inner = self.operand(node.expr)
+            if target == "bool" and source == "int":
+                return f"({inner} <> 0)"
+            if target == "date" and source in STAMPS:
+                return f"date({inner})"
+            if (
+                target in ("bool", *STAMPS)
+                or (target == "int" and source != "bool")
+                or (target == "float" and source not in ("int", "numeric"))
+                or (target == "text" and source == "bool")
+            ):
+                if not self.inline_literals:
+                    return f"__mizzle_cast({inner}, '{target}', '{source or ''}')"
+                if target in ("bool", *STAMPS):
+                    raise QueryError(f"a SQLite schema expression cannot cast this to {node.type}")
         # Bare DATE and TIMESTAMP have numeric affinity: SQLite takes just the year.
         if node.type in ("date", "timestamp", "timestamptz", "json text"):
             node = replace(node, type="TEXT")
@@ -278,14 +448,21 @@ class SQLiteCompiler(Compiler):
         if node.name == "mod":
             # mod() converts to REAL: integers above 2**53 lose precision. The %
             # operator keeps integers, but truncates REAL operands.
-            column = column_of(node.args[0])
             value, divisor = (self.operand_of(a) for a in node.args)
-            if column and column.accepts and all(issubclass(t, int) for t in column.accepts):
+            if all(value_kind(a) == "int" for a in node.args):
                 return f"({value} % {divisor})"
             return (
                 f"CASE WHEN typeof({value}) = 'integer' AND typeof({divisor}) = 'integer' "
                 f"THEN {value} % {divisor} ELSE mod({value}, {divisor}) END"
             )
+        if node.name == "round" and node.args and not self.inline_literals:
+            value, *places = map(self.operand, node.args)
+            kind = value_kind(node.args[0]) or ""
+            return f"__mizzle_round({value}, {places[0] if places else 'NULL'}, '{kind}')"
+        if node.name == "round" and any(self.visit(a).startswith("-") for a in node.args[1:]):
+            raise QueryError("a SQLite schema expression cannot round to negative digits")
+        if node.name == "substr":
+            node = self._from_first(node)
         if node.name == "random" and not node.args:
             # SQLite returns a 64-bit integer. Keep 53 bits for a float in [0, 1).
             return "((random() & 9007199254740991) / 9007199254740992.0)"
@@ -296,6 +473,22 @@ class SQLiteCompiler(Compiler):
             # Also works before SQLite 3.44, including NULL arguments.
             parts = [f"coalesce(CAST({self.visit(a)} AS TEXT), '')" for a in node.args]
             return "(" + " || ".join(parts) + ")"
+        if value_kind(next(iter(node.args), node)) == "json":
+            if node.name in ("nullif", "greatest", "least") and self.inline_literals:
+                raise QueryError(f"a SQLite schema expression cannot call {node.name}() on JSON")
+            if node.name == "nullif":
+                key, other = map(self.visit, _comparable(*node.args))
+                value = next(map(self.visit, node.args))
+                return f"CASE WHEN {key} = {other} THEN NULL ELSE {value} END"
+            if node.name in ("greatest", "least"):
+                rows = " UNION ALL ".join(
+                    f"SELECT {self.visit(a)} AS v, {self.visit(_json_key(a))} AS k"
+                    for a in node.args
+                )
+                order = "DESC" if node.name == "greatest" else "ASC"
+                return f"(SELECT v FROM ({rows}) WHERE k IS NOT NULL ORDER BY k {order} LIMIT 1)"
+            if node.name == "count" and node.distinct:
+                node = replace(node, args=tuple(map(_json_key, node.args)))
         if node.name in ("greatest", "least"):
             # Scalar min/max propagate NULL. Their aggregate forms skip it.
             fn = "max" if node.name == "greatest" else "min"
@@ -321,6 +514,41 @@ class SQLiteCompiler(Compiler):
             node = replace(node, name=names[node.name])
         return super().visit_Func(node)
 
+    def _from_first(self, node: Func) -> Func:
+        """``substr()`` that counts from before the first character, as PostgreSQL does."""
+        start, *length = [int(self.visit(a)) for a in node.args[1:]]
+        if length and length[0] < 0:
+            raise QueryError("substring() length must not be negative")
+        if start >= 1:
+            return node
+        numbers = [1, *(max(0, start + n - 1) for n in length)]
+        return replace(node, args=(node.args[0], *(Fragment((str(n),)) for n in numbers)))
+
+    @override
+    def visit_Operation(self, node: Operation) -> str:
+        left, right = value_kind(node.left), value_kind(node.right)
+        dates = [kind in STAMPS for kind in (left, right)]
+        if node.op == "||" or not (any(dates) or "interval" in (left, right)):
+            return super().visit_Operation(node)
+        # Dates are text and an interval is a number of microseconds.
+        if left == right == "interval" and node.op in ("+", "-"):
+            return super().visit_Operation(node)
+        if not self.inline_literals:
+            lhs = self.operand_of(node.left, node.right)
+            rhs = self.operand_of(node.right, node.left)
+            if all(dates) and node.op == "-":
+                diff = f"__mizzle_date_diff({lhs}, {rhs})"
+                return f"({diff} / 86400000000)" if left == right == "date" else diff
+            if dates[0] and right == "interval" and node.op in ("+", "-"):
+                return f"__mizzle_date_add({lhs}, {'-' if node.op == '-' else ''}{rhs})"
+            if left == "interval" and dates[1] and node.op == "+":
+                return f"__mizzle_date_add({rhs}, {lhs})"
+        raise QueryError(
+            f"SQLite cannot compute {left or 'an unknown type'} {node.op} "
+            f"{right or 'an unknown type'} here: use a date or timestamp with a timedelta, or "
+            "subtract two dates or timestamps"
+        )
+
     @override
     def value(self, column: ColumnBase, value: object) -> str:
         # SQLite affinity alone permits text in numeric and boolean columns.
@@ -333,15 +561,78 @@ class SQLiteCompiler(Compiler):
         if isinstance(node.values, tuple) and not node.values:
             # SQLite resolves TRUE and FALSE as column names when present.
             return "1" if node.negate else "0"
+        values = node.values
+        if not self.inline_literals:
+            if isinstance(values, tuple):
+                item, *listed = _comparable(node.item, *values)
+                return super().visit_InList(replace(node, item=item, values=tuple(listed)))
+            if "json" in (value_kind(node.item), value_kind(values)):
+                op = "NOT IN" if node.negate else "IN"
+                source = f'WITH "__mizzle_list"(v) AS ({self.visit(values)})'
+                return (
+                    f"{self.visit(_json_key(node.item))} {op} "
+                    f'({source} SELECT __mizzle_json_key(v) FROM "__mizzle_list")'
+                )
+        else:
+            for other in values if isinstance(values, tuple) else (values,):
+                if "json" in (value_kind(node.item), value_kind(other)):
+                    _schema_json(node.item, "=", other)
         if _json_lookup(node.item) and isinstance(node.values, tuple):
             # -> returns minified JSON, so minify the encoded values too.
             values = tuple(Func("json", (v,)) for v in node.values)
             if not all(_json_text(v) for v in node.values):
-                item = _json_number(self.operand_of(node.item))
+                number = _json_number(self.operand_of(node.item))
                 inner = ", ".join(_json_number(self.visit(v)) for v in values)
-                return f"{item} {'NOT IN' if node.negate else 'IN'} ({inner})"
+                return f"{number} {'NOT IN' if node.negate else 'IN'} ({inner})"
             node = replace(node, values=values)
         return super().visit_InList(node)
+
+    def _in_placeholder(self, node: BinaryOp, value: Placeholder) -> str:
+        kind = value_kind(node.left)
+        column = column_of(node.left) or (_JSON if kind == "json" else _OPERAND)
+        if column.accepts == (bytes,):
+            raise QueryError("SQLite list placeholders need a non-blob column")
+        array = column.array_column()
+        # Older json_each versions round some binary64 values. Carry each
+        # scalar as JSON text for Python to parse, preserving mixed types
+        # in custom columns as well as the exact value of REALs.
+        exact = kind == "float" or column is _OPERAND or isinstance(column, custom)
+
+        def encode(items: object) -> str:
+            if not isinstance(items, list | tuple):
+                raise QueryError("expected a list or tuple for in_()")
+            entries = cast(Sequence[object], items)
+            for entry in entries:
+                column.validate(entry)
+                if column is _OPERAND and kind in STAMPS and sql_type_of(entry) != kind:
+                    raise QueryError(f"in_() on a {kind} expression needs {kind} values")
+            if kind == "json":
+                return encode_json([encode_json(v) for v in entries])
+            if exact:
+                return encode_json(
+                    [_list_scalar(_operand_scalar(column.encode(v))) for v in entries]
+                )
+            return encode_json([column.encode(v) for v in entries])
+
+        array.encoder = encode
+        op = "IN" if node.op == "=" else "NOT IN"
+        arg = self.visit(replace(value, column=array))
+        item, left = "value", self.operand_of(node.left)
+        if kind == "json":
+            item, left = "__mizzle_json_key(value)", self.visit(_json_key(node.left))
+        elif exact:
+            item = "__mizzle_list_scalar(value)"
+        return f"{left} {op} (SELECT {item} FROM json_each({arg}))"
+
+    @override
+    def visit_Between(self, node: Between) -> str:
+        if not self.inline_literals:
+            item, low, high = _comparable(node.item, node.low, node.high)
+            return super().visit_Between(replace(node, item=item, low=low, high=high))
+        if "json" in map(value_kind, (node.item, node.low, node.high)):
+            above = self.visit(BinaryOp(node.item, ">=", node.low))
+            return f"({above} AND {self.visit(BinaryOp(node.item, '<=', node.high))})"
+        return super().visit_Between(node)
 
     @override
     def visit_BinaryOp(self, node: BinaryOp) -> str:
@@ -349,31 +640,7 @@ class SQLiteCompiler(Compiler):
             value = cast("AnyAll[object]", node.right).value
             if isinstance(value, Placeholder) and value.in_list:
                 # Bind a list as a single JSON parameter. json_each also handles [].
-                column = column_of(node.left)
-                if column is None or column.accepts == (bytes,):
-                    raise QueryError("SQLite list placeholders need a non-blob column")
-                array = column.array_column()
-                # Older json_each versions round some binary64 values. Carry each
-                # scalar as JSON text for Python to parse, preserving mixed types
-                # in custom columns as well as the exact value of REALs.
-                exact = column.sql_type == "real" or isinstance(column, custom)
-
-                def encode(items: object) -> str:
-                    if not isinstance(items, list | tuple):
-                        raise QueryError("expected a list or tuple for in_()")
-                    entries = cast(Sequence[object], items)
-                    for entry in entries:
-                        column.validate(entry)
-                    values = [column.encode(v) for v in entries]
-                    if exact:
-                        return encode_json([_list_scalar(v) for v in values])
-                    return encode_json(values)
-
-                array.encoder = encode
-                op = "IN" if node.op == "=" else "NOT IN"
-                arg = self.visit(replace(value, column=array))
-                item = "__mizzle_list_scalar(value)" if exact else "value"
-                return f"{self.operand_of(node.left)} {op} (SELECT {item} FROM json_each({arg}))"
+                return self._in_placeholder(node, value)
             raise QueryError("SQLite does not support ANY or ALL comparisons")
         if isinstance(node.left, AnyAll):
             raise QueryError("SQLite does not support ANY or ALL")
@@ -398,7 +665,12 @@ class SQLiteCompiler(Compiler):
                 rhs = f"__mizzle_like_pattern({self.operand_of(node.right, node.left)})"
             op = node.op.replace("ILIKE", "LIKE")
             return f"lower({lhs}) {op} lower({rhs}) ESCAPE '\\'"
-        if _json_lookup(node.left) and isinstance(node.right, Param | Placeholder):
+        if node.op in _COMPARISONS and not self.inline_literals:
+            left, right = _comparable(node.left, node.right)
+            return super().visit_BinaryOp(replace(node, left=left, right=right))
+        if "json" in (value_kind(node.left), value_kind(node.right)):
+            _schema_json(node.left, node.op, node.right)
+        if _json_lookup(node.left) and isinstance(node.right, Param):
             # -> returns minified JSON, so minify the encoded value too.
             right = Func("json", (node.right,))
             if node.op in ("=", "<>", "<", "<=", ">", ">=") and not _json_text(node.right):
@@ -477,7 +749,14 @@ class SQLiteCompiler(Compiler):
         return f"SELECT * FROM ({self.visit(query)})"
 
     @override
+    def window(self, spec: Window) -> str:
+        partition = tuple(map(_sort_key, spec.partition_by))
+        order = tuple(map(_sort_key, spec.order_by))
+        return super().window(replace(spec, partition_by=partition, order_by=order))
+
+    @override
     def visit_CompoundBase(self, node: CompoundBase) -> str:
+        node = evolve(node, order_by_=tuple(map(_sort_key, node.order_by_)))
         if node.op in ("EXCEPT ALL", "INTERSECT ALL"):
             raise QueryError(f"SQLite does not support {node.op}")
         if node.offset_ is not None and node.limit_ is None:
@@ -497,12 +776,17 @@ class SQLiteCompiler(Compiler):
             )
         if node.offset_ is not None and node.limit_ is None:
             node = replace(node, limit_=-1)
+        node = evolve(
+            node,
+            group_by_=tuple(map(_sort_key, node.group_by_)),
+            order_by_=tuple(map(_sort_key, node.order_by_)),
+        )
         return super()._select_body(node)
 
     def _tail(self, plan: LoadPlan) -> str:
         text = ""
         if plan.order_by:
-            text += " ORDER BY " + ", ".join(self.visit(o) for o in plan.order_by)
+            text += " ORDER BY " + ", ".join(self.visit(_sort_key(o)) for o in plan.order_by)
         if plan.limit is not None:
             text += f" LIMIT {self.bind(plan.limit)}"
         elif plan.offset is not None:
