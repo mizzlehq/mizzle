@@ -288,7 +288,7 @@ async def test_sqlite_batch_atomicity(lite: Database) -> None:
 
 
 async def test_sqlite_schema_and_constraints() -> None:
-    from mizzle import Constraint, check, gt, index
+    from mizzle import check, gt, index
     from mizzle.core.errors import CheckViolation
 
     class Inventory(Table, name='order "items"'):
@@ -377,7 +377,7 @@ async def test_sqlite_real_and_json(lite: Database) -> None:
 
 
 async def test_sqlite_duplicate_index_names() -> None:
-    from mizzle import Constraint, index
+    from mizzle import index
     from mizzle.core.errors import SchemaError
 
     class First(Table, name="first"):
@@ -492,7 +492,7 @@ async def test_sqlite_returning_keeps_table_qualifiers(lite: Database) -> None:
 
 
 async def test_sqlite_boolean_check_ignores_true_column() -> None:
-    from mizzle import Constraint, check
+    from mizzle import check
     from mizzle.core.errors import CheckViolation
 
     class Flags(Table, name="flags"):
@@ -554,7 +554,7 @@ async def test_sqlite_busy_timeout_persists_under_query_deadline() -> None:
 
 
 async def test_sqlite_table_level_integer_key_is_generated() -> None:
-    from mizzle import Constraint, primary_key
+    from mizzle import primary_key
 
     class Data(Table, name="data"):
         number = integer().not_null()
@@ -1662,7 +1662,7 @@ def test_sqlite_plain_comparisons_keep_their_sql() -> None:
 
 
 async def test_sqlite_query_slots_scalar_subqueries_and_names(lite: Database) -> None:
-    from typing import Any, cast
+    from typing import cast
 
     from mizzle import alias, concat, exists, greatest, max_, not_exists
 
