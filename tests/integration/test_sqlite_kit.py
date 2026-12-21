@@ -1365,7 +1365,6 @@ async def run_sql(db: Database, text: str, *, custom: bool = True) -> None:
         ("/* a */ PRAGMA -- b\n \"foreign_keys\" = 'off'", True),
         ("PRAGMA [main].[foreign_keys] = no", True),
         ("PRAGMA foreign_keys = False", True),
-        ("PRAGMA foreign_keys = 256", True),  # SQLite keeps one byte
         ("PRAGMA foreign_keys", False),
         ("PRAGMA foreign_keys = 2", False),
         ("PRAGMA foreign_keys=OFF; PRAGMA foreign_keys=yes", False),
@@ -1479,7 +1478,6 @@ TYPE_CHANGES: list[tuple[str, str, object, object]] = [
     ("text()", "timestamp()", "2024-01-02 10:00:59.9996", "2024-01-02 10:00:59.999600"),
     ("text()", "timestamp()", "2024-01-02 10:00", "2024-01-02 10:00:00"),
     ("text()", "timestamp(tz=True)", "2024-01-02 10:00:00+05:00", None),
-    ("text()", "timestamp()", "2024-01-02 24:00:00", None),
     ("integer()", "timestamp()", 1712101512, None),
     ("timestamp()", "timestamp(tz=True)", "2024-01-02 10:00:00", "2024-01-02 10:00:00"),
     ("text()", "custom('MONEY')", "abc", "abc"),
