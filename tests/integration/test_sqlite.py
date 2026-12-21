@@ -1090,3 +1090,78 @@ def test_sqlite_rejects_postgresql_only_operators() -> None:
     for name, query in cases.items():
         with pytest.raises(QueryError, match=f"SQLite does not support {name}"):
             query.to_sql()
+
+
+async def test_sqlite_json_numbers_compare_by_value() -> None:
+    from mizzle import get_field, gt, gte, in_, lt, ne, not_
+
+    docs: list[object] = [{"n": 1.0}, {"n": 10}, {"n": 9}, {"n": "x"}, {"n": True}, {}]
+    docs += [{"n": None}, {"n": [1]}]
+    async with await Database.connect("sqlite:///:memory:", schema=[Docs]) as db:
+        await create_all(db)
+        await db.insert_many(Docs, [{"id": i, "data": d} for i, d in enumerate(docs, 1)])
+
+        async def ids(condition: object) -> list[int]:
+            query = db.select(Docs.id).from_(Docs).where(condition).order_by(Docs.id)  # pyright: ignore[reportArgumentType]
+            return [i for (i,) in await query]
+
+        n = get_field(Docs.data, "n")
+        # PostgreSQL's jsonb order: null < string < number < boolean < array < object.
+        assert await ids(eq(n, 1)) == [1]
+        assert await ids(gt(n, 9)) == [2, 5, 8]
+        assert await ids(lt(n, 10)) == [1, 3, 4, 7]
+        assert await ids(ne(n, 1)) == [2, 3, 4, 5, 7, 8]
+        assert await ids(in_(n, [1, 10])) == [1, 2]
+        assert await ids(not_(in_(n, [1, "x"]))) == [2, 3, 5, 7, 8]
+        assert await ids(eq(n, "x")) == [4]
+        prepared = db.select(Docs.id).from_(Docs).where(gte(n, placeholder("v"))).prepare()
+        assert [i for (i,) in await prepared.execute(v=10)] == [2, 5, 8]
+        assert sorted(i for (i,) in await prepared.execute(v="x")) == [1, 2, 3, 4, 5, 8]
+
+
+async def test_sqlite_mod_keeps_fractions_and_large_integers() -> None:
+    from mizzle import mod
+    from mizzle.sqlite import untyped
+
+    class Nums(Table, name="nums"):
+        id = integer().primary_key()
+        r = real()
+        u = untyped()
+
+    async with await Database.connect("sqlite:///:memory:", schema=[Nums]) as db:
+        await create_all(db)
+        await db.insert_many(Nums, [{"id": 1, "r": 7.5, "u": 7.5}, {"id": 2, "u": 2**62 + 1}])
+        query = db.select(mod(Nums.r, 2), mod(Nums.u, 10)).from_(Nums).order_by(Nums.id)  # pyright: ignore[reportArgumentType]
+        assert await query == [(1.5, 7.5), (None, (2**62 + 1) % 10)]
+
+
+async def test_sqlite_ilike_rejects_trailing_escape(lite: Database) -> None:
+    from mizzle import ilike, not_ilike
+
+    await lite.insert(Authors).values(name="a\\")
+    for fn in (ilike, not_ilike):
+        with pytest.raises(QueryError, match="escape"):
+            await lite.select(Authors.id).from_(Authors).where(fn(Authors.name, "a\\"))
+    prepared = (
+        lite.select(Authors.name).from_(Authors).where(ilike(Authors.name, placeholder("p")))
+    ).prepare()
+    assert await prepared.execute(p="A\\\\") == [("a\\",)]
+    with pytest.raises(DatabaseError):
+        await prepared.execute(p="a\\")
+
+
+async def test_sqlite_prepared_in_list_carries_blobs() -> None:
+    from mizzle.sqlite import untyped
+
+    class Cells(Table, name="cells"):
+        id = integer().primary_key()
+        u = untyped()
+
+    async with await Database.connect("sqlite:///:memory:", schema=[Cells]) as db:
+        await create_all(db)
+        await db.insert_many(Cells, [{"id": 1, "u": b"\x00\xff"}, {"id": 2, "u": "00ff"}])
+        query = db.select(Cells.id).from_(Cells).where(in_(Cells.u, placeholder("xs"))).prepare()
+        assert await query.execute(xs=[b"\x00\xff", b""]) == [(1,)]
+        assert await query.execute(xs=["00ff", 5]) == [(2,)]
+        with pytest.raises(QueryError, match="list"):
+            await query.execute(xs=[["blob", "00ff"]])

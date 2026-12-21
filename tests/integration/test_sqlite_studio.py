@@ -467,3 +467,53 @@ def test_sqlite_studio_rebuild_keeps_views(tmp_path: Path) -> None:
             (1,),
         ]
     db.close()
+
+
+def test_sqlite_grid_filters_numbers_in_untyped_and_blob_columns(tmp_path: Path) -> None:
+    path = tmp_path / "data.db"
+    with sqlite3.connect(path) as db:
+        db.executescript(
+            "CREATE TABLE items(id INTEGER PRIMARY KEY, u, d BLOB);"
+            "INSERT INTO items VALUES (1, 5, 5), (2, 10, 10), (3, 1.5, 1.5), (4, '5', '5');"
+        )
+    db.close()
+    with client(path) as c:
+
+        def ids(column: str, op: str, value: str) -> list[int]:
+            filters = json.dumps([{"column": column, "op": op, "value": value}])
+            rows = c.get(ROWS, params={"filters": filters, "order": "id"}).json()["rows"]
+            return [row["id"] for row in rows]
+
+        for column in ("u", "d"):
+            assert ids(column, "eq", "5") == [1, 4]
+            assert ids(column, "gt", "6") == [2]  # a text cell compares as text
+            assert ids(column, "lt", "6") == [1, 3, 4]
+            assert ids(column, "eq", "1.5") == [3]
+            assert ids(column, "ne", "5") == [2, 3]
+            assert ids(column, "eq", "x") == []
+
+
+def test_sqlite_grid_saves_infinite_reals(tmp_path: Path) -> None:
+    path = tmp_path / "data.db"
+    with sqlite3.connect(path) as db:
+        db.executescript(
+            "CREATE TABLE items(id INTEGER PRIMARY KEY, r REAL, n NUMERIC, t TEXT);"
+            "INSERT INTO items VALUES (1, 9e999, 9e999, 'inf'), (2, -9e999, -9e999, '-inf');"
+        )
+    db.close()
+    with client(path) as c:
+        for row in c.get(ROWS, params={"order": "id"}).json()["rows"]:
+            values = {k: row[k] for k in ("r", "n", "t")}
+            assert (
+                c.patch(ROWS, json={"key": {"id": row["id"]}, "values": values}).status_code == 200
+            )
+        assert (
+            c.patch(ROWS, json={"key": {"id": 1}, "values": {"r": "-Infinity"}}).status_code == 200
+        )
+    with sqlite3.connect(path) as db:
+        stored = db.execute("SELECT typeof(r), r, typeof(n), typeof(t) FROM items ORDER BY id")
+        assert stored.fetchall() == [
+            ("real", float("-inf"), "real", "text"),
+            ("real", float("-inf"), "real", "text"),
+        ]
+    db.close()

@@ -551,6 +551,24 @@ def _blob_affinity(base: str) -> bool:
     return "BLOB" in t and not any(s in t for s in ("INT", "CHAR", "CLOB", "TEXT"))
 
 
+def _numeric_affinity(base: str) -> bool:
+    """SQLite's INTEGER, REAL or NUMERIC affinity: these convert text that reads as a number."""
+    t = base.upper()
+    return "INT" in t or not (t == "" or any(s in t for s in ("CHAR", "CLOB", "TEXT", "BLOB")))
+
+
+_NUMBER = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?")
+
+
+def _number(value: object) -> int | float | None:
+    """A filter's text as the number it reads as, if any."""
+    if not isinstance(value, str) or not _NUMBER.fullmatch(value):
+        return None
+    if value.lstrip("+-").isdigit() and -(2**63) <= (n := int(value)) < 2**63:
+        return n
+    return float(value)
+
+
 def _param(
     params: list[object],
     type_name: str,
@@ -577,6 +595,12 @@ def _param(
             and value.lower() in ("true", "false")
         ):
             value = value.lower() == "true"
+        if (
+            _numeric_affinity(base)
+            and isinstance(value, str)
+            and value.lower().lstrip("+-") in ("inf", "infinity")
+        ):
+            value = float(value)  # the grid shows an infinite REAL as "inf"; affinity keeps text
         params.append(value)
         return f"?{len(params)}"
     if not _JSON_TYPE.fullmatch(base) and isinstance(value, dict | list):
@@ -637,7 +661,9 @@ def _where(
                 operator = {"eq": "=", "ne": "<>", "lt": "<", "lte": "<=", "gt": ">", "gte": ">="}[
                     op
                 ]
-                parts.append(_sqlite_compare(params, ref, operator, f.get("value"), b))
+                parts.append(
+                    _sqlite_compare(params, ref, operator, f.get("value"), b, from_filter=True)
+                )
                 continue
             value = _param(params, _compared_type(column, b), f.get("value"), b)
             parts.append(_compare(op, ref, value, ops.get(column["name"])))
@@ -668,12 +694,28 @@ def _where(
     return f" WHERE {' AND '.join(parts)}" if parts else ""
 
 
-def _sqlite_compare(params: list[object], ref: str, operator: str, value: object, base: str) -> str:
+def _sqlite_compare(
+    params: list[object],
+    ref: str,
+    operator: str,
+    value: object,
+    base: str,
+    from_filter: bool = False,
+) -> str:
     """``ref <operator> value``. A ``\\x`` hex value is compared as its bytes with a blob cell
-    and as text with any other: the grid shows a blob as hex, and text may look the same."""
+    and as text with any other: the grid shows a blob as hex, and text may look the same.
+    ``from_filter``: ``value`` is a filter's text, so it also matches a number cell by the number
+    it reads as. A column without numeric or text affinity does not convert it."""
     text = _param(params, base, value, base, True)
     if (blob := _hex(value)) is None:
-        return f"{ref} {operator} {text}"
+        number = _number(value) if from_filter and (base == "" or _blob_affinity(base)) else None
+        if number is None:
+            return f"{ref} {operator} {text}"
+        params.append(number)
+        return (
+            f"CASE WHEN typeof({ref}) IN ('integer', 'real') THEN {ref} {operator} ?{len(params)}"
+            f" ELSE {ref} {operator} {text} END"
+        )
     params.append(blob)
     return (
         f"CASE WHEN typeof({ref}) = 'blob' THEN {ref} {operator} ?{len(params)}"
