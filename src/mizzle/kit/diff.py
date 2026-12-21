@@ -813,20 +813,10 @@ def _diff_table(
         if (new_fk := new["foreign_keys"].get(cname)) is not None and same_fk(fk, new_fk):
             validated(cname, fk, new_fk)
 
-    def same_index(a: IndexSnap, b: IndexSnap) -> bool:
-        if a["columns"] != b["columns"] or a["unique"] != b["unique"]:
-            return False
-        for extra in ("method", "opclasses", "options", "nulls_not_distinct"):
-            if a.get(extra) != b.get(extra):
-                return False
-        if not expressions:  # the database reformats expressions; compare shapes
-            return ("expression" in a) == ("expression" in b)
-        return a["where"] == b["where"] and a.get("expression") == b.get("expression")
-
     _diff_named(
         old["indexes"],
         new["indexes"],
-        same_index,
+        lambda a, b: _same_index(a, b, expressions),
         lambda n: plan.drop_indexes.append(DropIndex(schema, n)),
         lambda i: plan.create_indexes.append(CreateIndex(schema, name, i)),
         lambda a, b: plan.renames.append(RenameIndex(schema, a, b)),
@@ -921,7 +911,7 @@ def diff(
     _order_logged(new, plan)
     _diff_roles(old, new, plan, drop_unlisted=compare_expressions)
     touched = _changed_tables(plan)
-    touched |= _diff_views(old, new, plan, touched)
+    touched |= _diff_views(old, new, plan, touched, compare_expressions or normalized)
     renamed_to = {
         key(s.schema, s.new) if isinstance(s, RenameTable) else key(s.new_schema, s.name)
         for s in plan.renames
@@ -1269,7 +1259,9 @@ def _view_key(v: ViewSnap) -> tuple[str, bool, bool, bool, str | None]:
     )
 
 
-def _diff_views(old: Snapshot, new: Snapshot, plan: _Plan, touched: set[str]) -> set[str]:
+def _diff_views(
+    old: Snapshot, new: Snapshot, plan: _Plan, touched: set[str], expressions: bool
+) -> set[str]:
     """Views are dropped and created again, never altered: CREATE OR REPLACE VIEW cannot
     remove or retype columns. Their privileges, owner and comment are kept across that.
     Returns the names of views that are dropped."""
@@ -1311,7 +1303,7 @@ def _diff_views(old: Snapshot, new: Snapshot, plan: _Plan, touched: set[str]) ->
     for k, v in after.items():
         prev = before.get(k)
         if prev is not None and k not in redo:
-            _diff_view_indexes(prev, v, plan)
+            _diff_view_indexes(prev, v, plan, expressions)
     return {before[k]["name"] for k in redo}
 
 
@@ -1332,16 +1324,24 @@ def _view_order(views: Mapping[str, ViewSnap], keys: Iterable[str]) -> list[str]
     return done
 
 
-def _diff_view_indexes(old: ViewSnap, new: ViewSnap, plan: _Plan) -> None:
+def _same_index(a: IndexSnap, b: IndexSnap, expressions: bool) -> bool:
+    if a["columns"] != b["columns"] or a["unique"] != b["unique"]:
+        return False
+    for extra in ("method", "opclasses", "options", "nulls_not_distinct"):
+        if a.get(extra) != b.get(extra):
+            return False
+    if not expressions:  # the database reformats expressions; compare shapes
+        return ("expression" in a) == ("expression" in b)
+    return a["where"] == b["where"] and a.get("expression") == b.get("expression")
+
+
+def _diff_view_indexes(old: ViewSnap, new: ViewSnap, plan: _Plan, expressions: bool) -> None:
     schema, name = new["schema"], new["name"]
-
-    def same(a: IndexSnap, b: IndexSnap) -> bool:
-        return _without_name(a) == _without_name(b)
-
+    # As a table's indexes (M2): the database reformats predicates and expressions.
     _diff_named(
         old.get("indexes", {}),
         new.get("indexes", {}),
-        same,
+        lambda a, b: _same_index(a, b, expressions),
         lambda n: plan.drop_indexes.append(DropIndex(schema, n)),
         lambda i: plan.create_indexes.append(CreateIndex(schema, name, i)),
         lambda a, b: plan.renames.append(RenameIndex(schema, a, b)),
