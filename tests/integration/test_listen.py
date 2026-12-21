@@ -186,6 +186,26 @@ async def test_closing_during_a_reconnect_leaves_no_connection(
             await asyncio.sleep(0.05)
 
 
+async def test_a_notification_during_startup_is_kept(
+    db: Database, pg_url: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # R3: one sent after LISTEN ran but before listen() finished starting (the pooler check
+    # still in flight) came from a connection the listener did not know yet: dropped.
+    from mizzle.dialects.postgres import driver as pg_driver
+
+    behind_pooler = pg_driver._behind_pooler
+
+    async def notified_first(conn: asyncpg.Connection) -> bool:
+        await db.notify("startup", "during")
+        await asyncio.sleep(0.2)  # the notification arrives before this round trip ends
+        return await behind_pooler(conn)
+
+    monkeypatch.setattr(pg_driver, "_behind_pooler", notified_first)
+    async with db.listen("startup") as events:
+        await db.notify("startup", "after")
+        assert payloads(await take(events, 2)) == ["during", "after"]
+
+
 async def test_keepalive_checks_keep_the_listener_working(db: Database) -> None:
     async with db.listen("quiet", keepalive=0.05) as events:
         waiting = asyncio.ensure_future(anext(events))

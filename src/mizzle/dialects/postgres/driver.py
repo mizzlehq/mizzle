@@ -929,6 +929,8 @@ class _Listener[T]:
         self._queue: collections.deque[tuple[str, str, int]] = collections.deque()
         self._wake = asyncio.Event()
         self._conn: asyncpg.Connection | None = None
+        # The connection _listen() is setting up: what it is sent after LISTEN is kept.
+        self._starting: asyncpg.Connection | None = None
         self._lost = False
         self._overflow = False
         self._closed = False
@@ -937,7 +939,7 @@ class _Listener[T]:
         self._conn = await self._listen()
 
     async def _listen(self) -> asyncpg.Connection:
-        conn = await self._open_connection()
+        conn = self._starting = await self._open_connection()
         try:
             for channel in self._channels:  # asyncpg quotes the channel name
                 await conn.add_listener(channel, self._on_notify)
@@ -953,6 +955,8 @@ class _Listener[T]:
         except BaseException:
             conn.terminate()
             raise
+        finally:
+            self._starting = None
         return conn
 
     async def _check_delivery(self, conn: asyncpg.Connection) -> None:
@@ -985,7 +989,7 @@ class _Listener[T]:
             await conn.remove_listener(channel, on_probe)
 
     def _on_notify(self, conn: object, pid: int, channel: str, payload: object, /) -> None:
-        if conn is not self._conn:
+        if conn is not self._conn and conn is not self._starting:
             return  # a connection given up on: its LISTENs are gone
         if self._overflow or len(self._queue) >= self._max_queue:
             # Nothing after a gap is kept: queued again, it hid the gap (G02).

@@ -3,7 +3,7 @@
 import datetime
 import enum
 import itertools
-from typing import Any, Protocol, TypedDict
+from typing import Any, Protocol, TypedDict, cast
 
 import pytest
 
@@ -23,7 +23,7 @@ from mizzle.core.schema.types import (
 from mizzle.core.sql.operators import eq
 from mizzle.dialects.postgres.driver import _needs_newer_server
 from mizzle.dialects.postgres.types import array, pg_enum, point, serial
-from tests.models import Users
+from tests.models import Posts, Users
 
 
 class Level(enum.IntEnum):
@@ -406,3 +406,97 @@ def test_not_in_refuses_a_single_buffer_or_mapping(value: Any) -> None:
 
     with pytest.raises(QueryError, match="sequence of values"):
         not_in(Users.id, value)
+
+
+class ShopUsers(Table, name="users", schema="qc_shop"):
+    id = integer().primary_key()
+    email = text()
+
+
+def test_cte_named_like_a_table_is_refused_where_it_would_replace_it(qb: QueryBuilder) -> None:
+    # Q1: PostgreSQL reads FROM "users" as the WITH query "users", so a select returned the
+    # CTE's rows and a delete with NOT IN (SELECT ... FROM users) removed rows it must not.
+    from mizzle import alias, in_, not_in
+
+    only = qb.select(Users).from_(Users).where(eq(Users.id, 1)).cte("users")  # reads the table
+    on = eq(Posts.author_id, Users.id)
+    refused = [
+        qb.with_(only).select(Users.email).from_(Users),
+        qb.with_(only)
+        .delete(Posts)
+        .where(not_in(Posts.author_id, qb.select(Users.id).from_(Users))),
+        qb.with_(only).select(Posts.id).from_(Posts).join(Users, on),
+        qb.with_(only).update(Posts).set(title="x").from_(Users).where(on),
+        qb.with_(only).delete(Posts).using(Users).where(on),
+        qb.with_(only).merge(Posts).using(Users).on(on).when_matched_then_delete(),
+        qb.with_(only).select(alias(Users, "u").email).from_(alias(Users, "u")),
+        qb.with_(only).query(Users).find_many(),
+        qb.with_(only).query(Posts).find_many(with_={"author": True}),
+        qb.with_(only)
+        .query(Posts)
+        .find_many(where=in_(Posts.author_id, qb.select(Users.id).from_(Users))),
+        # A nested WITH covers its own subquery only.
+        qb.select(Posts.id)
+        .from_(Posts)
+        .where(in_(Posts.author_id, qb.with_(only).select(Users.id).from_(Users))),
+        # A later CTE of the same WITH sees it.
+        qb.with_(only, qb.select(Users.id).from_(Users).cte("later")).select(Posts.id).from_(Posts),
+    ]
+    for query in refused:
+        with pytest.raises(QueryError, match="rename the CTE"):
+            query.to_sql()
+    # The CTE by its own name, the table a write changes, and a sibling subquery are fine.
+    assert 'FROM "users"' in qb.with_(only).select(only.c("email", str)).from_(only).to_sql()[0]
+    qb.with_(only).delete(Users).where(eq(Users.id, 2)).to_sql()
+    qb.with_(only).update(Users).set(bio="x").where(eq(Users.id, 2)).to_sql()
+    nested = qb.with_(only).select(only.c("id", int)).from_(only)
+    sql_, _ = qb.select(Users.id).from_(Users).where(in_(Users.id, nested)).to_sql()
+    assert sql_.endswith('FROM "users")')
+
+
+def test_subquery_column_is_not_captured_by_a_same_named_table(qb: QueryBuilder) -> None:
+    # Q2: a column of the subquery "users" was written "users"."email" inside a subquery over
+    # "qc_shop"."users", which PostgreSQL bound to the inner table.
+    from mizzle import exists
+
+    sub = qb.select({"id": Users.id, "email": Users.email}).from_(Users).subquery("users")
+    email = sub.c("email", str)
+    inner = qb.select(ShopUsers.id).from_(ShopUsers).where(eq(ShopUsers.email, email))
+    with pytest.raises(QueryError, match="alias"):
+        qb.select(email).from_(sub).where(exists(inner)).to_sql()
+    cte = qb.select({"email": Users.email}).from_(Users).cte("users")
+    inner = qb.select(ShopUsers.id).from_(ShopUsers).where(eq(ShopUsers.email, cte.c("email", str)))
+    with pytest.raises(QueryError, match="alias"):
+        qb.with_(cte).select(cte.c("email", str)).from_(cte).where(exists(inner)).to_sql()
+    # Inside its own FROM, and in a subquery over another name, it is fine.
+    other = qb.select(Posts.id).from_(Posts).where(eq(Posts.title, email))
+    qb.select(email).from_(sub).where(exists(other)).to_sql()
+
+
+def test_relational_aliases_avoid_user_names(qb: QueryBuilder) -> None:
+    # Q3: relational queries named their FROM items t1, t2, ...; a user alias "t1" in a
+    # where-subquery was refused with a message about tables the user never named.
+    from mizzle import alias, exists
+
+    t1 = alias(Posts, "t1")
+    has_posts = qb.select(t1.id).from_(t1).where(eq(t1.author_id, Users.id))
+    sql_, _ = qb.query(Users).find_many(where=exists(has_posts), with_={"posts": True}).to_sql()
+    assert 'FROM "posts" AS "t1" WHERE "t1"."author_id" = "t2"."id"' in sql_
+    assert '"users" AS "t2"' in sql_
+    assert '"posts" AS "t3"' in sql_
+    # An alias of the queried table itself was silently read as the outer row.
+    me = alias(Users, "t1")
+    same = qb.select(me.id).from_(me).where(eq(me.id, Users.id))
+    sql_, _ = qb.query(Users).find_many(where=exists(same)).to_sql()
+    assert '"t1"."id" = "t2"."id"' in sql_
+
+
+def test_a_select_used_as_a_value_is_a_parenthesized_subquery(qb: QueryBuilder) -> None:
+    # R4: UPDATE ... SET bio = SELECT ... and WHERE bio = SELECT ... were syntax errors.
+    from mizzle import max_
+
+    latest = qb.select(max_(Posts.title)).from_(Posts).where(eq(Posts.author_id, Users.id))
+    sql_, _ = qb.update(Users).set(bio=latest).where(eq(Users.id, 1)).to_sql()
+    assert sql_.startswith('UPDATE "users" SET "bio" = (SELECT max("posts"."title") FROM')
+    sql_, _ = qb.select(Users.id).from_(Users).where(eq(Users.bio, cast(Any, latest))).to_sql()
+    assert '"users"."bio" = (SELECT max(' in sql_
