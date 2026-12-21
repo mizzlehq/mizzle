@@ -159,7 +159,9 @@ def _expression_converter(node: Node) -> Converter | None:
             return _decimal
         if node.name == "avg" and node.args:
             column = column_of(node.args[0])
-            if column is not None and {int, Decimal} & set(column.accepts or ()):
+            accepts: set[type] = set(column.accepts or ()) if column is not None else set()
+            # avg of an integer or numeric column is numeric; of a float column, a float.
+            if accepts & {int, Decimal} and float not in accepts:
                 return _decimal
     if isinstance(node, Fragment) and node.parts == ("CURRENT_TIMESTAMP",):
         return _utc

@@ -150,3 +150,24 @@ def test_numeric_scale_needs_precision() -> None:
 
     with pytest.raises(SchemaError, match="precision"):
         numeric(scale=2)
+
+
+def test_avg_of_a_float_column_stays_a_float() -> None:
+    from decimal import Decimal
+
+    from mizzle import Table, avg
+    from mizzle.core.query.base import _expression_converter
+    from mizzle.pg import double_precision, numeric, real
+
+    class Nums(Table, name="nums"):
+        id = integer().primary_key()
+        r = real()
+        d = double_precision()
+        n = numeric()
+
+    # PostgreSQL returns float for avg(real/double); only int and numeric become Decimal.
+    assert _expression_converter(avg(Nums.r)) is None
+    assert _expression_converter(avg(Nums.d)) is None
+    for column in (Nums.id, Nums.n):
+        convert = _expression_converter(avg(column))
+        assert convert is not None and convert(1.5) == Decimal("1.5")
