@@ -1196,7 +1196,8 @@ async def _connect(
             timeout=timeout,  # asyncpg's default waits 60 s on a hung server (R7)
             command_timeout=command_timeout,
             statement_cache_size=statement_cache_size,
-            server_settings=None if server_settings is None else dict(server_settings),
+            # asyncpg refuses a number here: {"statement_timeout": 5000}
+            server_settings={k: str(v) for k, v in (server_settings or {}).items()},
             connection_class=connection_class,
         )
     except (asyncpg.ClientConfigurationError, ValueError) as exc:

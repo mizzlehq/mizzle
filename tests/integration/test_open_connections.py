@@ -6,7 +6,7 @@ import enum
 from collections.abc import AsyncGenerator
 from decimal import Decimal
 from fractions import Fraction
-from typing import NamedTuple, final
+from typing import Any, NamedTuple, final
 
 import pytest
 from asyncpg import Range
@@ -380,3 +380,9 @@ async def test_the_first_error_is_the_one_raised(db: Database) -> None:
     async with db.driver.acquire() as conn:
         with pytest.raises(DatabaseError, match="function oc_nosuch"):
             await conn.execute("SELECT 1; SELECT oc_nosuch(1)", [])
+
+
+async def test_server_settings_may_be_numbers(pg_url: str) -> None:
+    settings: Any = {"statement_timeout": 5000}
+    async with await Database.connect(pg_url, server_settings=settings) as db:
+        assert await db.execute(sql("SHOW statement_timeout")) == [{"statement_timeout": "5s"}]
