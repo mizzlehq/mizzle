@@ -1,14 +1,17 @@
 """How COPY, executemany() and connecting end when something stops them half way."""
 
 import asyncio
+import gc
 import shutil
 import socket
 import ssl
 import subprocess
 from collections.abc import AsyncGenerator, Awaitable, Callable, Iterator
+from contextlib import suppress
+from contextvars import ContextVar
 from io import BytesIO
 from pathlib import Path
-from typing import cast
+from typing import cast, override
 from urllib.parse import urlsplit
 
 import asyncpg
@@ -18,6 +21,8 @@ from mizzle import (
     CheckViolation,
     ConnectionError,
     Database,
+    DatabaseError,
+    QueryError,
     QueryTimeout,
     Table,
     sql,
@@ -151,6 +156,115 @@ async def test_the_output_may_take_its_time_to_clean_up(db: Database) -> None:
     assert await pid(db) == before
 
 
+seen: ContextVar[int] = ContextVar("seen", default=0)
+
+
+async def test_the_output_runs_in_the_callers_task(db: Database, pg_url: str) -> None:
+    # In a task of its own, the caller's savepoint was refused and the ContextVar was lost.
+    async def output(chunk: bytes) -> None:
+        seen.set(seen.get() + 1)
+        await sp.insert(Rows).values(id=seen.get(), body=chunk.decode())
+
+    async with (
+        await Database.connect(pg_url) as source,
+        db.transaction() as tx,
+        tx.transaction() as sp,
+    ):
+        await source.copy_to(sql("SELECT 'a'"), output)
+    assert seen.get() == 1
+    assert [(row.id, row.body) for row in await db.select().from_(Rows)] == [(1, "a\n")]
+
+
+@pytest.mark.parametrize("nested", [False, True])
+async def test_the_output_cannot_use_the_transaction_of_the_copy(
+    db: Database, nested: bool
+) -> None:
+    async def output(_: bytes) -> None:
+        await tx.execute(sql("SELECT 1"))  # waited for the COPY, which waited for it
+
+    async with asyncio.timeout(10), db.transaction() as tx:
+        with pytest.raises(QueryError, match="its output cannot run statements"):
+            if nested:
+                async with tx.transaction() as sp:
+                    await sp.copy_to(sql("SELECT 1"), output)
+            else:
+                await tx.copy_to(sql("SELECT 1"), output)
+        assert await tx.execute(sql("SELECT 1 AS one")) == [{"one": 1}]
+
+
+async def test_an_output_that_catches_the_cancel_does_not_undo_it(db: Database) -> None:
+    async def output(_: bytes) -> None:
+        try:
+            await asyncio.sleep(10)
+        except asyncio.CancelledError:
+            caught.append(1)
+
+    async def limited(_: bytes) -> None:
+        with suppress(TimeoutError):
+            async with asyncio.timeout(0):
+                await asyncio.sleep(10)
+
+    caught: list[int] = []
+    before = await pid(db)
+    with pytest.raises(QueryTimeout):
+        await db.with_timeout(0.1).copy_to(MANY, output)
+    with pytest.raises(TimeoutError):
+        async with asyncio.timeout(0.1):
+            await db.copy_to(MANY, output)
+    assert caught == [1, 1]
+    assert await db.copy_to(sql("SELECT 1"), limited) == 1  # its own timeout is no cancel
+    assert await pid(db) == before
+
+
+async def test_a_copy_to_that_fails_as_it_is_cancelled_is_not_logged(
+    db: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # asyncio logged the server's error, which quotes the value.
+    copy = asyncpg.Connection.copy_from_query
+
+    async def fails(conn: asyncpg.Connection, query: str, **options: object) -> str:
+        try:
+            return await cast(Callable[..., Awaitable[str]], copy)(conn, query, **options)
+        finally:
+            tasks[0].cancel()
+
+    monkeypatch.setattr(asyncpg.Connection, "copy_from_query", fails)
+    logged: list[object] = []
+    asyncio.get_running_loop().set_exception_handler(lambda _, context: logged.append(context))
+    tasks = [asyncio.create_task(db.copy_to(sql("SELECT {}::text::int", "s3cret"), give_way))]
+    await asyncio.wait(tasks)
+    assert tasks.pop().cancelled()
+    gc.collect()  # asyncio logs an error nobody read once its task is gone
+    assert logged == []
+
+
+async def test_an_error_of_close_hides_no_other(
+    db: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class Full(BytesIO):
+        @override
+        def close(self) -> None:
+            if not self.closed:
+                super().close()
+                raise OSError("disk full")
+
+    def opened(*_: object) -> BytesIO:
+        return Full()
+
+    monkeypatch.setattr(driver_module, "open", opened, raising=False)
+    with pytest.raises(OSError, match="disk full"):
+        await db.copy_to(sql("SELECT 1"), "x")
+    with pytest.raises(DatabaseError, match="DivisionByZero"):
+        await db.copy_to(sql("SELECT 1/0"), "x")
+    with pytest.raises(QueryTimeout):
+        await db.with_timeout(0.2).copy_to(sql("SELECT pg_sleep(8)"), "x")
+    task = asyncio.create_task(db.copy_to(sql("SELECT pg_sleep(8)"), "x"))
+    await asyncio.sleep(0.2)
+    task.cancel()
+    await asyncio.wait([task])
+    assert task.cancelled()
+
+
 @pytest.mark.usefixtures("short_limits")
 @pytest.mark.parametrize("nested", [False, True])
 async def test_a_copy_to_on_a_frozen_server_ends(link: Proxy, nested: bool) -> None:
@@ -195,6 +309,16 @@ async def test_a_stopped_send_keeps_the_outer_transaction(
                 await SENDS[name](sp.with_timeout(0.5) if how == "timeout" else sp)
         assert await pid(tx) == before
     assert [row.id for row in await db.select().from_(Rows)] == [1]
+
+
+async def test_copy_into_reads_its_rows_in_the_callers_context(db: Database) -> None:
+    def rows() -> Iterator[dict[str, object]]:
+        for i in range(6, 9):
+            seen.set(i)
+            yield {"id": i, "body": "x"}
+
+    await db.copy_into(Rows, rows())
+    assert seen.get() == 8
 
 
 async def test_rows_that_fail_after_the_server_refused_one(db: Database) -> None:
@@ -279,11 +403,22 @@ def with_hosts(url: str, first: str) -> str:
 async def test_a_host_that_does_not_answer_leaves_time_for_the_next(
     pg_url: str, attrs: str
 ) -> None:
-    with socket.create_server(("127.0.0.1", 0)) as silent:  # accepts, never answers
-        port = cast(int, silent.getsockname()[1])
-        url = f"{with_hosts(pg_url, f'127.0.0.1:{port}')}?target_session_attrs={attrs}"
-        async with await Database.connect(url, connect_timeout=1) as db:
+    tries: list[asyncio.StreamWriter] = []
+
+    async def silent(_: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        tries.append(writer)  # never answers
+
+    server = await asyncio.start_server(silent, "127.0.0.1", 0)
+    port = cast(int, server.sockets[0].getsockname()[1])
+    url = f"{with_hosts(pg_url, f'127.0.0.1:{port}')}?target_session_attrs={attrs}"
+    try:
+        async with await Database.connect(url, connect_timeout=3) as db:
             assert await db.execute(sql("SELECT 1 AS one")) == [{"one": 1}]
+    finally:
+        server.close()
+        for writer in tries:
+            writer.close()
+    assert len(tries) == 1  # "prefer-standby" tried it again, and waited twice
 
 
 async def test_no_host_fits(pg_url: str) -> None:
@@ -294,6 +429,21 @@ async def test_no_host_fits(pg_url: str) -> None:
     with pytest.raises(ConnectionError, match="nobody_") as refused:  # the same everywhere
         await Database.connect(url)
     assert not refused.value.retryable
+
+
+@pytest.mark.parametrize("hosts", [1, 2])
+async def test_no_host_has_the_wanted_attributes(pg_url: str, hosts: int) -> None:
+    # During a failover: asyncpg's own error came through, and nothing tried again.
+    host = urlsplit(pg_url).netloc.rpartition("@")[2]
+    url = f"{with_hosts(pg_url, host) if hosts == 2 else pg_url}?target_session_attrs=standby"
+    with pytest.raises(ConnectionError, match="could not connect") as raised:
+        await Database.connect(url)
+    assert raised.value.retryable
+    async with await Database.connect(pg_url, replicas=[url], pool_min_size=0) as db:
+        assert await db.fetch(db.compile(sql("SELECT 1 AS one")), read_only=True)
+        with pytest.raises(ConnectionError, match="could not connect"):
+            async with db.listen("c", url=url):
+                pass
 
 
 @pytest.mark.parametrize("where", ["connect", "listen"])

@@ -95,6 +95,10 @@ _OTHER_TASK = (
     "task that opened it may use the transaction. Await the savepoint first, or give "
     "each task its own transaction"
 )
+_IN_OUTPUT = (
+    "copy_to() is still running on this transaction, so its output cannot run statements "
+    "there: they would wait for each other. Use another transaction, or run them after it"
+)
 _ISOLATION_LEVELS: tuple[IsolationLevel, ...] = (
     "read committed",
     "repeatable read",
@@ -123,11 +127,12 @@ class _Frame:
 class _Tx:
     """The state a transaction's sessions (its views) share."""
 
-    __slots__ = ("closed", "frames")
+    __slots__ = ("closed", "copying", "frames")
 
     def __init__(self) -> None:
         self.frames = [_Frame(None)]  # the transaction, then its open savepoints
         self.closed: str | None = None  # why statements are refused
+        self.copying: asyncio.Task[object] | None = None  # the task in copy_to()
 
 
 def _count_ok(value: object, minimum: int) -> bool:
@@ -533,15 +538,20 @@ class Session(QueryBuilder):
         with self._logged(compiled):
             try:
                 async with self._connection(read_only) as conn:
-                    return await conn.copy_out(
-                        compiled.sql,
-                        compiled.params,
-                        output,
-                        format,
-                        header,
-                        self._timeout,
-                        session_safe=compiled.session_safe,
-                    )
+                    if self._conn is not None:
+                        self._tx.copying = asyncio.current_task()
+                    try:
+                        return await conn.copy_out(
+                            compiled.sql,
+                            compiled.params,
+                            output,
+                            format,
+                            header,
+                            self._timeout,
+                            session_safe=compiled.session_safe,
+                        )
+                    finally:
+                        self._tx.copying = None
             except DbConnectionError as lost:
                 await self._after_lost_connection(compiled, False, lost)
                 raise
@@ -989,6 +999,8 @@ class Session(QueryBuilder):
         tx = self._tx
         if tx.closed is not None:
             raise QueryError(tx.closed)
+        if tx.copying is not None and tx.copying is asyncio.current_task():
+            raise QueryError(_IN_OUTPUT)
         owner = tx.frames[-1].owner
         if owner is not None and owner is not asyncio.current_task():
             raise QueryError(_OTHER_TASK)
