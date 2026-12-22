@@ -16,11 +16,19 @@ from typing import TYPE_CHECKING, TypeGuard, cast, final, override
 
 from mizzle.core.compiler import CompiledQuery, Compiler, plain_column
 from mizzle.core.errors import QueryError
-from mizzle.core.query.base import STAMPS, evolve, table_columns, value_kind
+from mizzle.core.query.base import (
+    NUMBERS,
+    STAMPS,
+    common_kind,
+    evolve,
+    output_rows,
+    output_types,
+    value_kind,
+)
 from mizzle.core.query.returning import Returning
 from mizzle.core.schema.column import MISSING, NOW, Column, ColumnBase
 from mizzle.core.sql.alias import TableAlias, real_table
-from mizzle.core.sql.functions import column_of, sql_type_of
+from mizzle.core.sql.functions import CaseBase, column_of, sql_type_of, type_args
 from mizzle.core.sql.nodes import (
     AnyAll,
     Between,
@@ -28,6 +36,7 @@ from mizzle.core.sql.nodes import (
     Cast,
     CteColumn,
     Cube,
+    ExprBase,
     Fragment,
     Func,
     GroupingSets,
@@ -146,6 +155,7 @@ def _operand_scalar(value: object) -> object:
 _SCALAR = Column[object]("", None, encoder=_scalar)
 _OPERAND = Column[object]("", None, encoder=_operand_scalar)
 _JSON = Column[object]("json text", None, encoder=encode_json)
+_TIMESTAMP = Column[object]("timestamp", (datetime.datetime,))
 _COMPARISONS = ("=", "<>", "<", "<=", ">", ">=", "IS DISTINCT FROM", "IS NOT DISTINCT FROM")
 
 
@@ -184,19 +194,56 @@ def _sort_key(node: Node) -> Node:
     return _json_key(node) if value_kind(node) == "json" else node
 
 
+def _as_kind(node: Node, kind: str | None) -> Node:
+    """A date where the common type is a timestamp: the start of its day. Both are text."""
+    if kind in ("timestamp", "timestamptz") and value_kind(node) == "date":
+        return Cast(node, "timestamp", _TIMESTAMP)
+    return node
+
+
+def _aligned(nodes: Sequence[Node]) -> tuple[Node, ...]:
+    """``nodes`` as values of their common type."""
+    kind = common_kind(nodes)
+    return tuple(_as_kind(node, kind) for node in nodes)
+
+
+def _is_real(node: Node) -> bool:
+    """Whether SQLite surely stores ``node`` as a REAL, so that / keeps the fraction."""
+    match node:
+        case Nullable():
+            return _is_real(node.expr)
+        case ColumnBase():
+            return value_kind(node) == "float"
+        case Param(value=Decimal() as value, column=None):
+            return value.is_finite() and value != value.to_integral_value()
+        case Param(value=value, column=column):
+            stored = value if column is None else column.encode(value)
+            return isinstance(stored, float) and value_kind(node) == "float"
+        case Cast():  # to numeric, SQLite makes 2.0 an integer
+            fraction = isinstance(node.expr, Param) and isinstance(node.expr.value, Decimal)
+            return value_kind(node) == "float" or (fraction and _is_real(node.expr))
+        case Operation(op="/"):
+            return value_kind(node) in ("float", "numeric")
+        case Operation(op="+" | "-" | "*"):
+            return _is_real(node.left) or _is_real(node.right)
+        case Func(name="avg" | "sqrt" | "exp" | "ln" | "log" | "power", opaque=False):
+            return True
+        case Func(name="abs" | "sum" | "ceil" | "floor", opaque=False) | Func(keeps_type=True):
+            return all(map(_is_real, type_args(node)))
+        case CaseBase():
+            values = [*(value for _, value in node.whens), node.default]
+            return all(value is None or _is_real(value) for value in values)
+        case _:
+            return False
+
+
 def _comparable(*nodes: Node) -> tuple[Node, ...]:
     """The operands of one comparison, changed only where SQLite would compare them otherwise
     than PostgreSQL: a plain comparison keeps its SQL, so an index can serve it."""
     kinds = [value_kind(node) for node in nodes]
     if "json" in kinds:
         return tuple(_json_key(node) for node in nodes)
-    if "date" in kinds and ("timestamp" in kinds or "timestamptz" in kinds):
-        # Both are text: a date is the start of its day.
-        return tuple(
-            Fragment(("(", node, " || ' 00:00:00')")) if kind == "date" else node
-            for node, kind in zip(nodes, kinds, strict=True)
-        )
-    return tuple(_operand(node) for node in nodes)
+    return tuple(_operand(node) for node in _aligned(nodes))
 
 
 def like_glob(pattern: str) -> str:
@@ -274,9 +321,6 @@ def _cast(sql: str, target: str, source: str) -> str:
     return f"__mizzle_cast({sql}, '{target}', '{source}')"
 
 
-_NUMBERS = {"int", "float", "numeric"}
-
-
 def _assigned(column: ColumnBase, sql: str, kinds: set[str | None]) -> str:
     """``sql``, an expression of ``kinds`` (several for a UNION), as ``column`` stores it.
     SQLite would store any other type unconverted, and the row could not be read."""
@@ -285,7 +329,7 @@ def _assigned(column: ColumnBase, sql: str, kinds: set[str | None]) -> str:
     if (
         target is None
         or not others
-        or (target == "float" and others <= _NUMBERS)
+        or (target == "float" and others <= set(NUMBERS))
         or (target == "text" and not others & {"bool", "interval"})
         or {target, *known} <= {"timestamp", "timestamptz"}
     ):
@@ -293,8 +337,8 @@ def _assigned(column: ColumnBase, sql: str, kinds: set[str | None]) -> str:
     if target in STAMPS:
         allowed = others <= {*STAMPS, "text"}
     else:
-        allowed = target != "json" and others <= {*_NUMBERS, "bool", "text", "json"}
-    if len(kinds) > 1 and not (known <= _NUMBERS or known <= set(STAMPS)):
+        allowed = target != "json" and others <= {*NUMBERS, "bool", "text", "json"}
+    if len(kinds) > 1 and not (known <= set(NUMBERS) or known <= set(STAMPS)):
         allowed = False  # one conversion cannot fit every query of the UNION
     if not allowed:
         raise QueryError(
@@ -302,18 +346,6 @@ def _assigned(column: ColumnBase, sql: str, kinds: set[str | None]) -> str:
             f"{column.qualified_name}, which is {column.sql_type}: cast the expression"
         )
     return _cast(sql, target, min(k or "" for k in others))
-
-
-def _output_kinds(query: SelectBase | CompoundBase) -> list[list[str | None]]:
-    """The kind of each output column, for every SELECT of a UNION."""
-    from mizzle.core.query.select import CompoundBase  # import cycle at module level
-
-    if isinstance(query, CompoundBase):
-        return _output_kinds(query.left) + _output_kinds(query.right)
-    nodes: list[Node] = []
-    for slot in query.slots():
-        nodes.extend([c for _, c in table_columns(slot)] if isinstance(slot, type) else [slot])
-    return [[value_kind(node) for node in nodes]]
 
 
 # PostgreSQL operators that SQLite cannot run, by the function that builds them.
@@ -343,6 +375,11 @@ def _max_params() -> int:
 @final
 class SQLiteCompiler(Compiler):
     nests_unions: bool = False
+    # The kinds of the output columns: of the UNION being compiled, and for the next one,
+    # when it is part of another query that sets them.
+    _kinds: Sequence[str | None] = ()
+    _outer_kinds: Sequence[str | None] | None = None
+    _windowed: Func | None = None  # the function whose OVER clause is being compiled
 
     @override
     def compile(self, node: Node) -> CompiledQuery:
@@ -492,6 +529,8 @@ class SQLiteCompiler(Compiler):
         if node.column is not None and source != target:
             # A cast the user wrote. SQLite's CAST reads any value as some number.
             inner = self.operand(node.expr)
+            if source == "date" and target in STAMPS:
+                return f"({inner} || ' 00:00:00')"
             if (target == "bool" and source == "int") or (target == "date" and source in STAMPS):
                 return _cast(inner, target, source)
             if (
@@ -551,13 +590,18 @@ class SQLiteCompiler(Compiler):
             # Also works before SQLite 3.44, including NULL arguments.
             parts = [f"coalesce(CAST({self.scalar(a)} AS TEXT), '')" for a in node.args]
             return "(" + " || ".join(parts) + ")"
-        if value_kind(next(iter(node.args), node)) == "json":
+        json_args = value_kind(next(iter(node.args), node)) == "json"
+        if node.name == "nullif" and not (json_args and self.inline_literals):
+            compared = _comparable(*node.args)
+            if any(a is not b for a, b in zip(compared, node.args, strict=True)):
+                key, other = map(self.scalar, compared)
+                value = self.scalar(node.args[0])
+                return f"CASE WHEN {key} = {other} THEN NULL ELSE {value} END"
+        elif node.keeps_type and len(node.args) > 1:
+            node = replace(node, args=_aligned(node.args))
+        if json_args:
             if node.name in ("nullif", "greatest", "least") and self.inline_literals:
                 raise QueryError(f"a SQLite schema expression cannot call {node.name}() on JSON")
-            if node.name == "nullif":
-                key, other = map(self.visit, _comparable(*node.args))
-                value = next(map(self.visit, node.args))
-                return f"CASE WHEN {key} = {other} THEN NULL ELSE {value} END"
             if node.name in ("greatest", "least"):
                 rows = " UNION ALL ".join(
                     f"SELECT {self.visit(a)} AS v, {self.visit(_json_key(a))} AS k"
@@ -590,7 +634,29 @@ class SQLiteCompiler(Compiler):
         }
         if node.name in names:
             node = replace(node, name=names[node.name])
+        if node.name == "avg" and value_kind(node) == "interval" and node is not self._windowed:
+            return f"__mizzle_cast({super().visit_Func(node)}, 'int', 'float')"
         return super().visit_Func(node)
+
+    @override
+    def visit_Over(self, node: Over) -> str:
+        if node.func.name != "avg" or value_kind(node.func) != "interval":
+            return super().visit_Over(node)
+        saved, self._windowed = self._windowed, node.func  # rounded after OVER, not before
+        try:
+            return f"__mizzle_cast({super().visit_Over(node)}, 'int', 'float')"
+        finally:
+            self._windowed = saved
+
+    @override
+    def visit_CaseBase(self, node: CaseBase) -> str:
+        values = [value for _, value in node.whens]
+        if node.default is not None:
+            values.append(node.default)
+        aligned = _aligned(values)
+        whens = tuple((c, v) for (c, _), v in zip(node.whens, aligned, strict=False))
+        default = None if node.default is None else aligned[-1]
+        return super().visit_CaseBase(replace(node, whens=whens, default=default))
 
     def _from_first(self, node: Func) -> Func:
         """``substr()`` that counts from before the first character, as PostgreSQL does."""
@@ -606,6 +672,12 @@ class SQLiteCompiler(Compiler):
     def visit_Operation(self, node: Operation) -> str:
         left, right = value_kind(node.left), value_kind(node.right)
         dates = [kind in STAMPS for kind in (left, right)]
+        if (
+            node.op == "/"
+            and value_kind(node) in ("float", "numeric")
+            and not (_is_real(node.left) or _is_real(node.right))
+        ):  # one of them can be stored as an integer, and 3 / 2 is 1
+            node = replace(node, left=Cast(node.left, "real"))
         if node.op == "||" or not (any(dates) or "interval" in (left, right)):
             return super().visit_Operation(node)
         # Dates are text and an interval is a number of microseconds.
@@ -639,7 +711,7 @@ class SQLiteCompiler(Compiler):
     @override
     def _insert_select_text(self, node: Insert[Table], source: SelectBase | CompoundBase) -> str:
         columns = node.source_columns
-        kinds = zip(*_output_kinds(source), strict=True)
+        kinds = zip(*([value_kind(n) for n in row] for row in output_rows(source)), strict=True)
         names = [f"c{i}" for i in range(len(columns))]
         values = [_assigned(c, n, set(k)) for c, n, k in zip(columns, names, kinds, strict=True)]
         if values != names:
@@ -670,6 +742,15 @@ class SQLiteCompiler(Compiler):
                     f"{self.visit(_json_key(node.item))} {op} "
                     f'({source} SELECT __mizzle_json_key(v) FROM "__mizzle_list")'
                 )
+            kind = common_kind((node.item, values))
+            item, aligned = _as_kind(node.item, kind), _as_kind(values, kind)
+            if item is not node.item or aligned is not values:
+                left = self.operand_of(item)
+                if output_rows(values):
+                    inner = self._typed_query(cast("SelectBase | CompoundBase", values), [kind])
+                else:  # one value
+                    inner = self.visit(aligned)
+                return f"{left} {'NOT IN' if node.negate else 'IN'} ({inner})"
         else:
             for other in values if isinstance(values, tuple) else (values,):
                 if "json" in (value_kind(node.item), value_kind(other)):
@@ -848,9 +929,32 @@ class SQLiteCompiler(Compiler):
         # A recursive CTE can only read itself in a bare select. ORDER BY finds a column of
         # a bare select by its expression, so an ordered one is a subquery.
         if isinstance(query, SelectBase) and not ordered and self._plain_arm(query):
-            return self.visit(query)
+            return self._typed_query(query, self._kinds)
         with self._subquery():
-            return f"SELECT * FROM ({self.visit(query)})"
+            return f"SELECT * FROM ({self._typed_query(query, self._kinds)})"
+
+    def _typed_query(self, query: SelectBase | CompoundBase, kinds: Sequence[str | None]) -> str:
+        """``query`` with output columns of ``kinds``, the common ones of several queries."""
+        from mizzle.core.query.select import CompoundBase  # import cycle at module level
+
+        if isinstance(query, CompoundBase):
+            self._outer_kinds = kinds
+            return self.visit(query)
+        [row] = output_rows(query)
+        typed = [_as_kind(node, kind) for node, kind in zip(row, kinds, strict=False)]
+        if len(typed) != len(row) or all(a is b for a, b in zip(typed, row, strict=True)):
+            return self.visit(query)
+        slots = cast("Sequence[ExprBase]", typed)
+        projection = query.projection
+        return self.visit(
+            evolve(
+                query,
+                projection=dict(zip(projection, slots, strict=True))
+                if isinstance(projection, dict)
+                else tuple(slots),
+                ctes=() if id(query) in self._lifted else query.ctes,
+            )
+        )
 
     @contextmanager
     def _subquery(self) -> Generator[None]:
@@ -884,6 +988,16 @@ class SQLiteCompiler(Compiler):
 
     @override
     def visit_CompoundBase(self, node: CompoundBase) -> str:
+        kinds, self._outer_kinds = self._outer_kinds, None
+        if kinds is None:
+            kinds = [value_kind(t) for t in output_types(node)]
+        saved, self._kinds = self._kinds, kinds
+        try:
+            return self._compound(node)
+        finally:
+            self._kinds = saved
+
+    def _compound(self, node: CompoundBase) -> str:
         from mizzle.core.query.select import CompoundBase  # import cycle at module level
 
         node = evolve(node, order_by_=tuple(map(_sort_key, node.order_by_)))

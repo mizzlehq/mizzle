@@ -156,7 +156,11 @@ def operand_column(node: ExprBase) -> ColumnBase | None:
     """``column_of``, and for a date that no column gives (``current_date()``, a subquery's
     computed column) a date column: the driver would drop the time of a datetime next to it."""
     column = column_of(node)
-    return _DATE if column is None and _is_date(node) else column
+    if column is not None or not _is_date(node):
+        return column
+    from mizzle.core.query.base import value_kind  # import cycle at module level
+
+    return _DATE if value_kind(node) in ("date", None) else None
 
 
 def _is_date(node: object) -> bool:
@@ -178,6 +182,16 @@ def _is_date(node: object) -> bool:
 def column_of(node: object) -> ColumnBase | None:
     """The column whose type ``node`` has, if known. It encodes values used next to
     ``node`` and decodes ``node``'s value when selected (e.g. back into an enum)."""
+    if not isinstance(node, CaseBase | Func):
+        return _column_of(node)
+    # Kept on the node: nested expressions ask for it at every level.
+    cache: dict[str, object] = node.__dict__
+    if "_column" not in cache:
+        cache["_column"] = _column_of(node)
+    return _cast("ColumnBase | None", cache["_column"])
+
+
+def _column_of(node: object) -> ColumnBase | None:
     match node:
         case ColumnBase():
             return node
@@ -188,21 +202,16 @@ def column_of(node: object) -> ColumnBase | None:
         case Cast():
             return node.column
         case Aggregate(keeps_type=True, returns_array=True):
-            column = _first_column(node.args)
+            column = _common_column(node.args)
             return None if column is None else column.array_column()
-        case Aggregate(keeps_type=True):
-            grouped: list[object] = [
-                item.expr if isinstance(item, OrderBy) else item for item in node.within_group_
-            ]
-            return _first_column((*node.args, *grouped))
         case Func(name="unnest", keeps_type=True):  # one element of the array (C31)
-            column = _first_column(node.args)
+            column = _common_column(node.args)
             return None if column is None else column.item
         case Func(name="date_trunc", keeps_type=True):  # of a date it is a timestamptz
-            column = _first_column(node.args)
+            column = _common_column(node.args)
             return _TIMESTAMPTZ if column is not None and _holds_dates(column) else column
         case Func(keeps_type=True):
-            return _first_column(node.args)
+            return _common_column(type_args(node))
         case Over():
             return column_of(node.func)
         case CteColumn():
@@ -211,7 +220,7 @@ def column_of(node: object) -> ColumnBase | None:
             # A jsonb extraction returns jsonb: the source column carries the type.
             return column_of(node.item)
         case CaseBase():
-            return _first_column((*(v for _, v in node.whens), node.default))
+            return _common_column((*(v for _, v in node.whens), node.default))
         case _:
             return None
 
@@ -261,20 +270,50 @@ def is_text(node: object) -> bool:
             return column is not None and column.sql_type.split("(", 1)[0] in _TEXT_TYPES
 
 
-def _first_column(nodes: Iterable[object]) -> ColumnBase | None:
-    for node in nodes:
-        if (column := column_of(node)) is not None:
-            return column
-    return None
+def type_args(node: Func) -> tuple[Node, ...]:
+    """The arguments whose common type a ``keeps_type`` function returns."""
+    if isinstance(node, Aggregate) and node.within_group_:
+        return tuple(i.expr if isinstance(i, OrderBy) else i for i in node.within_group_)
+    match node.name:
+        case "array_append" | "array_remove" | "nth_value":
+            return node.args[:1]
+        case "lag" | "lead":  # without the offset
+            return (node.args[0], *node.args[2:])
+        case "nullif":
+            # Of the first argument. Only numbers are converted before they are compared.
+            from mizzle.core.query.base import NUMBERS, common_kind  # as in operand_column()
+
+            return node.args if common_kind(node.args) in NUMBERS else node.args[:1]
+        case _:
+            return node.args
+
+
+def _common_column(values: Iterable[object]) -> ColumnBase | None:
+    """The first column among ``values`` that has their common type: a date next to a
+    timestamp is a timestamp, an integer next to a float is a float."""
+    nodes = [v for v in values if isinstance(v, Node)]
+    columns = (c for n in nodes if (c := column_of(n)) is not None)
+    if (first := next(columns, None)) is None or len(nodes) == 1:
+        return first
+    from mizzle.core.query.base import column_kind, common_kind  # as in operand_column()
+
+    own = column_kind(first)
+    if own is None or (kind := common_kind(nodes)) in (None, own):
+        return first
+    return next((c for c in columns if column_kind(c) == kind), None)
 
 
 def bind(value: object, like: Iterable[object] = ()) -> Node:
     """A value used next to the nodes in ``like``: nodes stay as they are; Python values
     become parameters encoded by a column among ``like``, or else cast to their SQL type."""
+    return _bind(value, _common_column(like))
+
+
+def _bind(value: object, column: ColumnBase | None) -> Node:
     if isinstance(value, Placeholder):
-        column = None if value.column is not None else _first_column(like)
-        return value if column is None else _replace(value, column=column)
-    column = _first_column(like)
+        if value.column is not None or column is None:
+            return value
+        return _replace(value, column=column)
     if isinstance(value, Node):
         return typed_case(value, column)
     if column is not None:
@@ -305,7 +344,8 @@ def _enum_value(member: enum.Enum) -> Node:
 
 
 def _func(name: str, *args: object, keeps_type: bool = False) -> TypedFunc[object]:
-    return TypedFunc[object](name, tuple(bind(a, args) for a in args), keeps_type=keeps_type)
+    column = _common_column(args)
+    return TypedFunc[object](name, tuple(_bind(a, column) for a in args), keeps_type=keeps_type)
 
 
 _IDENT = re.compile(r"[A-Za-z_][A-Za-z0-9_$]*(\.[A-Za-z_][A-Za-z0-9_$]*)?")
@@ -353,8 +393,8 @@ def _case[C: CaseBase](
     default: bool,
     column: ColumnBase | None = None,
 ) -> C:
-    like = raw if column is None else (*raw, column)
-    nodes = tuple(bind(v, like) for v in raw)
+    like = _common_column(raw if column is None else (*raw, column))
+    nodes = tuple(_bind(v, like) for v in raw)
     whens = tuple(zip(conditions, nodes, strict=False))
     return kind(whens, nodes[-1] if default else None, raw)
 
