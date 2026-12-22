@@ -2230,6 +2230,10 @@ def create_app(
     basic_auth: tuple[str, str] | None = None,
     origins: set[str] | None = None,
 ) -> Starlette:
+    if state_path and (state_path.parent.is_symlink() or state_path.parent.is_junction()):
+        # As in write_state(): the folder of a project must not lead to files elsewhere.
+        log.warning("%s is a link: Studio does not keep its queries there", state_path.parent)
+        state_path = None
     studio = Studio(dialect, url, schemas, read_only, state_path=state_path)
 
     @asynccontextmanager

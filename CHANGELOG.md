@@ -28,7 +28,8 @@
 - SQLite: a change from `text()` to a date, timestamp or JSON type refuses text with a NUL
   character.
 - `mizzle typegen` output passes type checkers when a column is named like a type.
-- Studio never writes its state through a symlink in the project's `.mizzle` folder.
+- Studio never writes its state through a symlink: not of `.mizzle/studio.json`, and not of
+  the `.mizzle` folder.
 - Studio: two Studios on one project keep each other's saved queries, and `VACUUM` works in
   the SQLite console.
 

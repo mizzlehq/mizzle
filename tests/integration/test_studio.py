@@ -1310,6 +1310,22 @@ def test_the_state_is_never_written_through_a_symlink(
     assert not state.is_symlink() and set(json.loads(state.read_text())["saved"]) == {"a"}
 
 
+def test_a_state_folder_that_is_a_link_is_not_used(
+    pg_url: str, driver: PostgresDriver, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "studio.json").write_text('{"mine": 1}')
+    folder = tmp_path / ".mizzle"
+    folder.symlink_to(outside, target_is_directory=True)
+    with make_client(pg_url, state_path=folder / "studio.json") as client:
+        client.put("/api/queries/saved/a", json={"sql": "select 1"}, headers=AUTH)
+        assert client.get("/api/queries/saved", headers=AUTH).json()  # in memory
+    assert [p.name for p in outside.iterdir()] == ["studio.json"]
+    assert (outside / "studio.json").read_text() == '{"mine": 1}'
+    assert "is a link" in caplog.text
+
+
 def test_contains_after_a_collation_changed_outside_studio(pg_url: str, client: TestClient) -> None:
     def run(statement: str) -> None:
         assert client.post("/api/sql", json={"sql": statement}, headers=AUTH).status_code == 200
