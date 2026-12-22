@@ -59,13 +59,15 @@ MIN_VERSION: Final = (8, 4)
 # MySQL cuts a value that is too long, and stores 0 for text in a number column.
 SQL_MODE: Final = (
     "ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,"
-    "ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION"
+    "ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION,NO_AUTO_VALUE_ON_ZERO"
 )
 # Text is compared by the rules of the database's tables, also between two parameters.
 _SETUP: Final = (
     f"SET SESSION sql_mode = '{SQL_MODE}', time_zone = '+00:00', autocommit = 1, "
     "collation_connection = IF(@@character_set_database = 'utf8mb4', "
-    "@@collation_database, 'utf8mb4_0900_ai_ci')"
+    "@@collation_database, 'utf8mb4_0900_ai_ci'), "
+    # 1.0 / 3 had 5 digits, and GROUP_CONCAT() cut its text after 1024 bytes.
+    "div_precision_increment = 20, group_concat_max_len = 4294967295"
 )
 
 _ISOLATION: dict[IsolationLevel, str] = {

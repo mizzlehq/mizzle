@@ -104,6 +104,12 @@ class CompiledQuery:
     # SELECT. Such a SELECT is a write: it must run on the primary, must never be retried,
     # and explain(analyze=True) must refuse it.
     writes: bool = False
+    # MySQL has no arrays: for each list placeholder of in_(), its parameter and where its ``?``
+    # stands in ``sql``. bind() writes one ``?`` for each value there.
+    lists: tuple[tuple[int, int], ...] = ()
+    # MySQL has no RETURNING: the SELECT that reads the inserted rows back. It runs after this
+    # statement, on the same connection and in one transaction.
+    then: CompiledQuery | None = None
 
     @property
     def session_safe(self) -> bool:
@@ -116,15 +122,21 @@ class CompiledQuery:
 
     @property
     def has_placeholders(self) -> bool:
-        return any(p is not None for p in self.placeholders)
+        return any(p is not None for p in self._all_placeholders())
+
+    def _all_placeholders(self) -> tuple[Placeholder | None, ...]:
+        return self.placeholders + (() if self.then is None else self.then.placeholders)
 
     def bind(self, values: Mapping[str, object]) -> CompiledQuery:
         """Fill placeholder slots with ``values`` (by placeholder name)."""
-        names = {p.name for p in self.placeholders if p is not None}
+        names = {p.name for p in self._all_placeholders() if p is not None}
         if missing := names - values.keys():
             raise QueryError(f"missing values for placeholders: {', '.join(sorted(missing))}")
         if extra := values.keys() - names:
             raise QueryError(f"unknown placeholders: {', '.join(sorted(extra))}")
+        return self._bind(values)
+
+    def _bind(self, values: Mapping[str, object]) -> CompiledQuery:
         params: list[object] = []
         for value, p in zip(self.params, self.placeholders, strict=True):
             if p is not None:
@@ -139,8 +151,14 @@ class CompiledQuery:
                     p.column.validate(value)
                 value = _bound(p.column, value) if p.column else value
             params.append(value)
+        sql = self.sql
+        for index, position in reversed(self.lists):
+            items = cast("Sequence[object]", params[index])
+            marks = ", ".join("?" * len(items)) or "SELECT NULL WHERE FALSE"  # IN () is no SQL
+            sql = sql[:position] + marks + sql[position + 1 :]
+            params[index : index + 1] = items
         return CompiledQuery(
-            self.sql,
+            sql,
             tuple(params),
             (None,) * len(params),
             self.raw,
@@ -148,6 +166,7 @@ class CompiledQuery:
             self.dynamic,
             self.opaque,
             self.writes,
+            then=None if self.then is None else self.then._bind(values),
         )
 
 
@@ -500,6 +519,11 @@ class Compiler:
     # SQLite: a WITH query may read a later one, an ON a later join, and the outer columns
     # in a WITH query are looked up again wherever it is read. Not on PostgreSQL.
     reads_ahead: bool = True
+    # insert_many(): the most parameters of one statement, whether a row of VALUES can say
+    # DEFAULT, and the most rows returning() can give at once (None: no limit).
+    batch_params: int = 32_767
+    default_in_values: bool = True
+    returning_rows: int | None = None
 
     def __init__(
         self,
@@ -555,7 +579,7 @@ class Compiler:
             self._lifted, self._liftable, self._grouped = [], [], {}
             self._generated = set()
             try:
-                text = no_nul(self.visit(node))  # also raw sql() and collate() text (Q4-8)
+                text = self.finish(self.visit(node))
             except _AliasClash as clash:
                 # A user's FROM item has the name of a generated alias it would hide: give
                 # out other names. Each retry avoids one more of the user's names (Q3).
@@ -613,6 +637,14 @@ class Compiler:
 
     def param_marker(self, _index: int, /) -> str:
         return "?"
+
+    def finish(self, text: str) -> str:
+        """The SQL text of a whole statement."""
+        return no_nul(text)  # also raw sql() and collate() text (Q4-8)
+
+    def type_name(self, sql_type: str) -> str:
+        """The name of a type in CAST."""
+        return sql_type
 
     def quote(self, ident: str) -> str:
         return '"' + no_nul(ident).replace('"', '""') + '"'
@@ -980,7 +1012,7 @@ class Compiler:
                     )
                 marker = self.bind(value)
                 if wider is not None:
-                    marker = f"CAST({marker} AS {wider})"
+                    marker = f"CAST({marker} AS {self.type_name(wider)})"
                 bound = self._bound[key] = (node, marker)
         return bound[1]
 
@@ -1180,16 +1212,22 @@ class Compiler:
         expr = node.expr
         case = cast("Node | None", node.__dict__.get("_case"))
         if case is not None and id(case) in self._grouped:  # as typed_case() found it
-            return f"CAST(CAST({self.visit(case)} AS text) AS {node.type})"
+            return (
+                f"CAST(CAST({self.visit(case)} AS {self.type_name('text')}) "
+                f"AS {self.type_name(node.type)})"
+            )
         if (
             self.inline_literals
             and node.type in _JSON
             and isinstance(expr, Param)
             and isinstance(expr.value, list | tuple | dict)
         ):  # JSON text, not CAST(ARRAY[1, 2] AS jsonb) (Q4-2)
-            return f"CAST({self.literal(json.dumps(cast(object, expr.value)))} AS {node.type})"
+            return (
+                f"CAST({self.literal(json.dumps(cast(object, expr.value)))} "
+                f"AS {self.type_name(node.type)})"
+            )
         inner = self._typed_raw(expr, node.type) if isinstance(expr, Raw) else self.scalar(expr)
-        return f"CAST({inner} AS {node.type})"
+        return f"CAST({inner} AS {self.type_name(node.type)})"
 
     def visit_Fragment(self, node: Fragment) -> str:
         return "".join(p if isinstance(p, str) else self.visit(p) for p in node.parts)
@@ -1249,6 +1287,24 @@ class Compiler:
         if isinstance(slot, type):
             return ", ".join(self.visit(c) for c in slot.__table__.columns.values())
         return self.visit(slot)
+
+    def named_slot(self, slot: Slot) -> str:
+        """``slot`` with the output name that Cte.source_column() expects. SQLite and MySQL name
+        a computed column after its whole SQL text."""
+        text = Compiler.select_slot(self, slot)
+        source: Node | type[Table] = slot
+        while isinstance(source, Nullable | Cast):
+            source = source.expr
+        if isinstance(source, Over):
+            source = source.func
+        if isinstance(source, Func):
+            return f"{text} AS {self.quote(source.name)}"
+        if source is not slot:
+            if isinstance(source, ColumnBase):
+                return f"{text} AS {self.column_name(source)}"
+            if isinstance(source, CteColumn):
+                return f"{text} AS {self.quote(source.name)}"
+        return text
 
     def count_value(self, value: int | Placeholder) -> str:
         return self.visit(value) if isinstance(value, Placeholder) else self.bind(value)
@@ -1327,7 +1383,7 @@ class Compiler:
         if not all(plain_column(e) for e in node.order_by_):
             # ORDER BY of a UNION... only takes output column names; ordering by an
             # expression of them needs the combined rows as a subquery.
-            parts = ["SELECT * FROM (" + parts[0] + ') AS "_combined"']
+            parts = [f"SELECT * FROM ({parts[0]}) AS {self.quote('_combined')}"]
         if node.order_by_:
             # The combined result has only its output columns: refer to them by name. A
             # column selected under a dict key is named by that key (C42).
@@ -1504,6 +1560,10 @@ class Compiler:
         return "RETURNING " + ", ".join(self.visit(expr) for expr in projection)
 
     def on_conflict_clause(self, table: type[Table], conflict: OnConflict, /) -> str:
+        if conflict.action == "duplicate":
+            raise QueryError(
+                "only MySQL has on_duplicate_key_update(): use on_conflict_do_update()"
+            )
         if conflict.constraint is not None:
             target = f"ON CONSTRAINT {self.quote(conflict.constraint)} "
         elif conflict.target:
@@ -1520,10 +1580,13 @@ class Compiler:
         return text
 
     def set_list(self, table: type[Table], values: Mapping[str, object]) -> str:
+        return ", ".join(f"{name} = {value}" for name, value in self.set_items(table, values))
+
+    def set_items(self, table: type[Table], values: Mapping[str, object]) -> list[tuple[str, str]]:
+        """Each column that an update sets, and its value, as SQL."""
         columns = table.__table__.columns
         items = [
-            f"{self.column_name(columns[k])} = {self.value(columns[k], v)}"
-            for k, v in values.items()
+            (self.column_name(columns[k]), self.value(columns[k], v)) for k, v in values.items()
         ]
         for attr, column in columns.items():  # .on_update() / .on_update_now() hooks
             hook = column.on_update_value
@@ -1535,8 +1598,8 @@ class Compiler:
                 value = hook()
                 self._dynamic = True
             column.validate(value)
-            items.append(f"{self.column_name(column)} = {self.value(column, value)}")
-        return ", ".join(items)
+            items.append((self.column_name(column), self.value(column, value)))
+        return items
 
     def visit_Insert(self, node: Insert[Table]) -> str:
         self._writes = True

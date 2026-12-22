@@ -285,7 +285,7 @@ async def test_connection_errors() -> None:
     with pytest.raises(ConnectionError):
         await Database.connect("postgresql://nobody:pw@127.0.0.1:1/none")
     with pytest.raises(MizzleError, match="unsupported"):
-        await Database.connect("mysql://x")
+        await Database.connect("oracle://x")
     with pytest.raises(MizzleError, match="not connected"):
         await Database().select().from_(Users)
 

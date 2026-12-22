@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from abc import ABC, abstractmethod
 from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Iterator, Sequence
 from dataclasses import dataclass, field
@@ -142,10 +143,14 @@ class Prepared[R]:
 type Converter = Callable[[object], object]
 
 
-# The converters below change only what SQLite returns: PostgreSQL's driver already gives the
-# Python type of each kind.
+# The converters below change only what SQLite and MySQL return: PostgreSQL's driver already
+# gives the Python type of each kind.
 def _utc(value: object) -> object:
-    return datetime.fromisoformat(value).replace(tzinfo=UTC) if isinstance(value, str) else value
+    if isinstance(value, str):
+        value = datetime.fromisoformat(value)
+    if isinstance(value, datetime) and value.tzinfo is None:  # MySQL's session is in UTC
+        return value.replace(tzinfo=UTC)
+    return value
 
 
 def _date(value: object) -> object:
@@ -169,8 +174,8 @@ _CONVERTERS: dict[str, Converter] = {
     "date": _date,
     "timestamp": lambda v: datetime.fromisoformat(v) if isinstance(v, str) else v,
     "timestamptz": _utc,
-    # SQLite computes intervals in microseconds.
-    "interval": lambda v: timedelta(microseconds=v) if isinstance(v, int) else v,
+    # SQLite and MySQL compute intervals in microseconds.
+    "interval": lambda v: timedelta(microseconds=int(v)) if isinstance(v, int | Decimal) else v,
 }
 
 STAMPS = ("date", "timestamp", "timestamptz")  # a mix of them has the last one's type
@@ -179,7 +184,7 @@ _KINDS = {
     **dict.fromkeys(("smallint", "integer", "bigint"), "int"),
     **dict.fromkeys(("smallserial", "serial", "bigserial"), "int"),
     **dict.fromkeys(("real", "double precision"), "float"),
-    **dict.fromkeys(("text", "varchar", "char"), "text"),
+    **dict.fromkeys(("text", "varchar", "char", "mediumtext", "longtext"), "text"),
     **dict.fromkeys(("json", "jsonb", "json text"), "json"),
     **{name: name for name in ("numeric", "interval", *STAMPS)},
     "boolean": "bool",
@@ -378,6 +383,8 @@ def _func_kind(node: Func) -> str | None:
             return "float"
         case "log":
             return "numeric"
+        case name if name in _JSON_DOCUMENTS:
+            return "json"
         case "avg":  # of an integer or numeric it is numeric; of a float, a float
             kind = common_kind(node.args)
             return "numeric" if kind == "int" else kind
@@ -399,12 +406,35 @@ def _func_kind(node: Func) -> str | None:
             return "text" if is_text(node) else None
 
 
+_JSON_DOCUMENTS = frozenset(
+    ("json_agg", "jsonb_agg", "json_object_agg", "jsonb_build_object", "jsonb_build_array")
+)
+
+
+def _json_document(node: Node) -> bool:
+    """Whether ``node`` is a JSON list or object, never a JSON string."""
+    while isinstance(node, Nullable | Over):
+        node = node.expr if isinstance(node, Nullable) else node.func
+    if not isinstance(node, Func) or node.opaque:
+        return False
+    return node.name in _JSON_DOCUMENTS or (
+        node.keeps_type and any(map(_json_document, type_args(node)))
+    )
+
+
+def _loaded(value: object) -> object:
+    # MySQL's driver returns the text of a JSON value.
+    return cast(object, json.loads(value)) if isinstance(value, str) else value
+
+
 def _expression_converter(node: Node) -> Converter | None:
     column = column_of(node)
     if column is not node and unsure_date(node):  # the date column's would refuse a time
         return _CONVERTERS["date"]
     if column is not None and (column is node or column.decoder is not None):
         return column.decoder
+    if _json_document(node):
+        return _loaded
     # Some drivers return integers and ISO strings for typed expressions.
     return _CONVERTERS.get(value_kind(node) or "")
 

@@ -225,15 +225,17 @@ studio = [
 
 [package.metadata]
 requires-dist = [
+    { name = "asyncmy", marker = "extra == 'mysql'", specifier = ">=0.3" },
     { name = "asyncpg", specifier = ">=0.32" },
     { name = "pydantic", marker = "extra == 'pydantic'", specifier = ">=2.7" },
     { name = "starlette", marker = "extra == 'studio'", specifier = ">=0.40" },
     { name = "uvicorn", marker = "extra == 'studio'", specifier = ">=0.30" },
 ]
-provides-extras = ["pydantic", "speed", "studio"]
+provides-extras = ["mysql", "pydantic", "speed", "studio"]
 
 [package.metadata.requires-dev]
 dev = [
+    { name = "asyncmy", specifier = ">=0.3" },
     { name = "asyncpg-stubs", specifier = ">=0.30" },
     { name = "basedpyright", specifier = ">=1.40.2" },
     { name = "fastapi", specifier = ">=0.115" },

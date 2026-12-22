@@ -35,7 +35,6 @@ from mizzle.core.sql.nodes import (
     Between,
     BinaryOp,
     Cast,
-    CteColumn,
     Cube,
     ExprBase,
     Fragment,
@@ -388,6 +387,8 @@ def _max_params() -> int:
 @final
 class SQLiteCompiler(Compiler):
     nests_unions: bool = False
+    batch_params: int = 32_766  # SQLite's own default
+    default_in_values: bool = False
     # The kinds of the output columns: of the UNION being compiled, and for the next one,
     # when it is part of another query that sets them.
     _kinds: Sequence[str | None] = ()
@@ -447,22 +448,7 @@ class SQLiteCompiler(Compiler):
 
     @override
     def select_slot(self, slot: Slot) -> str:
-        # SQLite otherwise names computed columns after the whole SQL expression.
-        # Match the output names used by Cte.source_column().
-        text = super().select_slot(slot)
-        source: Node | type[Table] = slot
-        while isinstance(source, Nullable | Cast):
-            source = source.expr
-        if isinstance(source, Over):
-            source = source.func
-        if isinstance(source, Func):
-            return f"{text} AS {self.quote(source.name)}"
-        if source is not slot:
-            if isinstance(source, ColumnBase):
-                return f"{text} AS {self.column_name(source)}"
-            if isinstance(source, CteColumn):
-                return f"{text} AS {self.quote(source.name)}"
-        return text
+        return self.named_slot(slot)
 
     def _json_key(self, key: str) -> str:
         # Bind a complete quoted path: -> treats '$...' and '[...]' as

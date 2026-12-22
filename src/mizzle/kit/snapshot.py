@@ -45,6 +45,7 @@ from mizzle.core.snapshot import (
     key,
     sequence_defaults,
 )
+from mizzle.core.sql.nodes import Node, OrderBy
 from mizzle.db import Session
 from mizzle.dialects.base import Dialect
 from mizzle.kit.config import SchemaObject
@@ -379,7 +380,7 @@ def _index(constraint: Index, dialect: Dialect, casing: Casing | None) -> IndexS
     opclasses = constraint.opclasses(len(keys))
     if len(plain) != len(keys):  # an expression index; opclasses inline
         index["expression"] = ", ".join(
-            close_comment(dialect.expression(k, casing)) + (f" {op}" if op else "")
+            close_comment(_index_key(k, dialect, casing)) + (f" {op}" if op else "")
             for k, op in zip(keys, opclasses, strict=True)
         )
     elif any(opclasses):
@@ -391,6 +392,16 @@ def _index(constraint: Index, dialect: Dialect, casing: Casing | None) -> IndexS
     if constraint.nulls_not_distinct:
         index["nulls_not_distinct"] = True
     return index
+
+
+def _index_key(key: Node, dialect: Dialect, casing: Casing | None) -> str:
+    if dialect.name != "mysql":
+        return dialect.expression(key, casing)
+    # MySQL wants an expression in parentheses, inside of DESC.
+    expr = key.expr if isinstance(key, OrderBy) else key
+    text = dialect.expression(expr, casing)
+    text = text if isinstance(expr, ColumnBase) else f"({text})"
+    return text + (" DESC" if isinstance(key, OrderBy) and key.descending else "")
 
 
 def _policy(policy: Policy, dialect: Dialect, casing: Casing | None) -> PolicySnap:

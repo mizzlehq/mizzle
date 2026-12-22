@@ -156,7 +156,7 @@ def output_width(query: SelectBase | CompoundBase) -> int:
 @dataclass(frozen=True)
 class OnConflict:
     target: tuple[ColumnBase, ...]
-    action: Literal["nothing", "update"]
+    action: Literal["nothing", "update", "duplicate"]
     set_: dict[str, object] = field(default_factory=dict[str, object])
     where: Expr[bool] | None = None
     # A named unique/exclusion constraint instead of a column list.
@@ -329,6 +329,15 @@ class Insert[T: Table](ReturningMixin[T]):
             raise QueryError("on_conflict_do_update() needs a non-empty set_")
         check_values(self.table, set_)
         return evolve(self, conflict=OnConflict(targets, "update", dict(set_), where, constraint))
+
+    def on_duplicate_key_update(self, set_: Mapping[str, object]) -> Self:
+        """MySQL's upsert: a row that repeats the value of any unique key changes the stored
+        row instead. ``excluded(Users.col)`` is the value of the new row. An awaited insert
+        counts such a row twice when it changes something."""
+        if not set_:
+            raise QueryError("on_duplicate_key_update() needs a non-empty set_")
+        check_values(self.table, set_)
+        return evolve(self, conflict=OnConflict((), "duplicate", dict(set_)))
 
     @override
     async def run_compiled(self, compiled: CompiledQuery) -> int:

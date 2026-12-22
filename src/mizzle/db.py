@@ -32,7 +32,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from typing import Literal, Self, final, overload
 
-from mizzle.core.compiler import CompiledQuery
+from mizzle.core.compiler import CompiledQuery, Compiler
 from mizzle.core.errors import (
     AfterCommitError,
     AfterRollbackError,
@@ -66,6 +66,7 @@ from mizzle.dialects.base import (
     Reconnected,
     ResetMode,
 )
+from mizzle.dialects.mysql.driver import MySQLDriver
 from mizzle.dialects.postgres import PostgresDialect
 from mizzle.dialects.postgres.driver import PostgresDriver
 from mizzle.dialects.postgres.types import CustomColumn
@@ -183,8 +184,6 @@ class QueryEvent:
 
 type QueryLogger = Callable[[QueryEvent], None]
 type _CallKind = Literal["fetch", "execute", "dicts"]
-# The most bind parameters one statement can have (asyncpg / the wire protocol).
-MAX_PARAMS = 32767
 
 
 async def _run_commit_hooks(hooks: Sequence[Callable[[], Awaitable[None]]]) -> None:
@@ -432,6 +431,8 @@ class Session(QueryBuilder):
             if analyze:
                 raise QueryError("SQLite does not support EXPLAIN ANALYZE")
             prefix = "EXPLAIN QUERY PLAN"
+        elif self._dialect.name == "mysql":
+            prefix = "EXPLAIN ANALYZE" if analyze else "EXPLAIN FORMAT=TREE"
         explained = CompiledQuery(
             f"{prefix} {compiled.sql}",
             compiled.params,
@@ -444,11 +445,14 @@ class Session(QueryBuilder):
         )
         return await self._call(explained, "dicts", is_read and compiled.pure_read)
 
+    def _need_postgres(self, what: str) -> None:
+        if (name := self._dialect.name) != "postgresql":
+            raise QueryError(f"{_NAMES.get(name, name)} does not support {what}")
+
     async def refresh(self, view: type[View], *, concurrently: bool = False) -> None:
         """``REFRESH MATERIALIZED VIEW``. ``concurrently=True`` keeps the view readable
         meanwhile; it needs a unique index on the view."""
-        if self._dialect.name == "sqlite":
-            raise QueryError("SQLite does not support materialized views")
+        self._need_postgres("materialized views")
         if not view.__materialized__:
             raise QueryError(f"{view.__name__} is not a materialized view")
         info = view.__table__
@@ -462,8 +466,7 @@ class Session(QueryBuilder):
         """``NOTIFY channel``: a ``str`` payload is sent as it is, anything else as JSON. In
         a transaction it is delivered when the transaction commits, and not at all if it
         rolls back."""
-        if self._dialect.name == "sqlite":
-            raise QueryError("SQLite does not support NOTIFY")
+        self._need_postgres("NOTIFY")
         _check_channel(channel)
         if payload is None:  # as a parameter it is NULL, and pg_notify() sends '' for it
             payload = "null"
@@ -505,7 +508,7 @@ class Session(QueryBuilder):
         # drains an iterator gave [] the second time (B16).
         first_values = as_mapping(first, table)
         rest = (as_mapping(row, table) for row in it)
-        if self._dialect.name == "sqlite" or any(_text_only(c) for c in info.columns.values()):
+        if self._dialect.name != "postgresql" or any(_text_only(c) for c in info.columns.values()):
             # columns= is checked first, and holds for every row, as with COPY (B13, B14).
             # A default_fn column may be left out: insert_many() runs it, as COPY does (B15).
             made = {a for a, c in info.columns.items() if c.default_factory is not None}
@@ -655,7 +658,7 @@ class Session(QueryBuilder):
             no_values: dict[str, object] = {}
             sizing = evolve(template, rows=(no_values,))
             conflict = template.conflict
-            if conflict is not None and conflict.action == "update":
+            if conflict is not None and conflict.action != "nothing":
                 # Each Python hook binds one value. Reserve its slot without
                 # running it for the dummy row (even on empty input, B23).
                 values = dict(conflict.set_)
@@ -664,6 +667,9 @@ class Session(QueryBuilder):
                         values.setdefault(attr, None)
                 sizing = evolve(sizing, conflict=replace(conflict, set_=values))
             reserved = len(tx.compile(sizing).params)
+            compiler = self._dialect.compiler(self._casing)
+            if returning and compiler.returning_rows is not None:
+                batch_size = min(batch_size or compiler.returning_rows, compiler.returning_rows)
             allow_identity = template.overriding is not None
             batches = _insert_batches(
                 table,
@@ -671,7 +677,7 @@ class Session(QueryBuilder):
                 batch_size,
                 reserved,
                 allow_identity,
-                sqlite=self._dialect.name == "sqlite",
+                compiler=compiler,
                 params_of=lambda node: len(tx.compile(node).params),
             )
             for batch in batches:
@@ -1170,11 +1176,25 @@ class Session(QueryBuilder):
     ) -> Awaitable[list[Row] | int | list[dict[str, object]]]:
         # A plain function returning the driver's coroutine: no extra await layer.
         safe = query.session_safe
+        if query.then is not None:
+            return self._read_back(conn, query, query.then)
         if kind == "fetch":
             return conn.fetch(query.sql, query.params, self._timeout, session_safe=safe)
         if kind == "execute":
             return conn.execute(query.sql, query.params, self._timeout, session_safe=safe)
         return conn.fetch_dicts(query.sql, query.params, self._timeout)
+
+    async def _read_back(
+        self, conn: Connection, query: CompiledQuery, then: CompiledQuery
+    ) -> list[Row]:
+        """An INSERT, and the SELECT that reads its rows back."""
+        async with nullcontext() if self._conn is not None else conn.transaction():
+            safe = query.session_safe and then.session_safe
+            await conn.execute(query.sql, query.params, self._timeout, session_safe=safe)
+            return await conn.fetch(then.sql, then.params, self._timeout, session_safe=safe)
+
+
+_NAMES = {"sqlite": "SQLite", "mysql": "MySQL"}
 
 
 def _insert_batches(
@@ -1184,7 +1204,7 @@ def _insert_batches(
     reserved: int = 0,
     allow_identity: bool = False,
     *,
-    sqlite: bool = False,
+    compiler: Compiler,
     params_of: Callable[[Node], int],
 ) -> Iterator[tuple[dict[str, object], ...]]:
     """Checked rows in batches that fit one INSERT's bind parameters (less ``reserved``
@@ -1192,14 +1212,17 @@ def _insert_batches(
     parameters: sql("{}::int", i) takes one (B09)."""
     batch: list[dict[str, object]] = []
     params = 0
-    # SQLite defaults to 32766 variables per statement.
-    limit = (min(MAX_PARAMS, 32766) if sqlite else MAX_PARAMS) - reserved
+    limit = compiler.batch_params - reserved
     for row in rows:
         values = prepare_row(table, as_mapping(row, table), allow_identity=allow_identity)
         size = sum(params_of(v) if isinstance(v, Node) else 1 for v in values.values())
         # SQLite has no DEFAULT inside a VALUES list. Start a new statement
         # when omitted fields change, keeping input and RETURNING order.
-        split = sqlite and bool(batch) and (not values or values.keys() != batch[0].keys())
+        split = (
+            not compiler.default_in_values
+            and bool(batch)
+            and (not values or values.keys() != batch[0].keys())
+        )
         if batch and (split or params + size > limit or len(batch) == batch_size):
             yield tuple(batch)
             batch, params = [], 0
@@ -1309,10 +1332,15 @@ def dialect_for_url(url: str) -> Dialect:
         from mizzle.dialects.sqlite import SQLiteDialect
 
         return SQLiteDialect()
+    if sep and scheme.lower() == "mysql":
+        from mizzle.dialects.mysql import MySQLDialect
+
+        return MySQLDialect()
     # Never echo the URL: anything after the scheme may hold a password (R7-1).
     shown = f" {scheme!r}" if sep and scheme.isalnum() and len(scheme) <= 20 else ""
     raise MizzleError(
-        f"unsupported database URL{shown}: use postgresql://user:password@host:port/database or sqlite:///path"
+        f"unsupported database URL{shown}: use postgresql://user:password@host:port/database, "
+        "mysql://user:password@host:port/database or sqlite:///path"
     )
 
 
@@ -1539,7 +1567,7 @@ class Database(Session):
         # then rejoin the same shutdown even after the drivers are detached (P04).
         if self._shutdown is None:
             for driver in (self._driver, *self._replicas):
-                if isinstance(driver, PostgresDriver):
+                if isinstance(driver, PostgresDriver | MySQLDriver):
                     driver.check_loop()  # raises while the pools can still be closed
             drivers = self._swap_drivers(None)
             self._shutdown = asyncio.gather(*(driver.close() for driver in drivers))
