@@ -3,6 +3,7 @@ export type Column = {
   type: string
   base_type?: string
   auto_id?: boolean
+  identity?: { always: boolean }
   generated?: { expression: string; stored: boolean }
   not_null: boolean
   default: string | null

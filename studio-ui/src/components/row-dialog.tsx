@@ -12,6 +12,7 @@ import {
 } from "@/components/ui/dialog"
 import { Textarea } from "@/components/ui/textarea"
 import { api, newRow, type TableInfo } from "@/lib/api"
+import { isEnter } from "@/lib/utils"
 
 type Props = {
   table: TableInfo
@@ -63,6 +64,7 @@ export function RowDialog({ table, open, onOpenChange, onCreated }: Props) {
                   {column.not_null &&
                     column.default === null &&
                     !column.auto_id &&
+                    !column.identity &&
                     !column.type.endsWith("serial") && (
                       <span className="text-destructive text-xs">required</span>
                     )}
@@ -72,12 +74,12 @@ export function RowDialog({ table, open, onOpenChange, onCreated }: Props) {
                   value={values.get(column.name) ?? ""}
                   onChange={(e) => setValues(new Map(values).set(column.name, e.target.value))}
                   onKeyDown={(e) => {
-                    if (e.key !== "Enter" || e.shiftKey) return
+                    if (!isEnter(e) || e.shiftKey) return
                     e.preventDefault()
                     e.currentTarget.form?.requestSubmit()
                   }}
                   placeholder={
-                    column.auto_id
+                    column.auto_id || column.identity
                       ? "Assigned automatically"
                       : column.default
                         ? `default: ${column.default}`

@@ -58,6 +58,7 @@ import {
   textareaValue,
   toDbText,
 } from "@/lib/api"
+import { isEnter } from "@/lib/utils"
 
 const PAGE_SIZE = 50
 
@@ -160,7 +161,7 @@ function FilterBar({
         <Input
           value={value}
           onChange={(e) => setValue(e.target.value)}
-          onKeyDown={(e) => e.key === "Enter" && add()}
+          onKeyDown={(e) => isEnter(e) && add()}
           placeholder="value"
           aria-label="Filter value"
           className="h-7 w-40"
@@ -453,7 +454,7 @@ export function DataGrid({ table, readOnly }: { table: TableInfo; readOnly: bool
                               })
                             }
                             onKeyDown={(e) => {
-                              if (e.key === "Enter" && !e.shiftKey) {
+                              if (isEnter(e) && !e.shiftKey) {
                                 e.preventDefault()
                                 void saveEdit(enteredText(editing.wasNull, editing.text))
                               }

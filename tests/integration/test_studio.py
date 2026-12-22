@@ -1140,6 +1140,62 @@ def test_console_reads_at_most_the_rows_it_shows(client: TestClient) -> None:
     assert done["results"][1]["rows"] == [[1]]
 
 
+def test_two_studios_keep_each_others_queries(
+    pg_url: str, driver: PostgresDriver, tmp_path: Path
+) -> None:
+    state = tmp_path / "studio.json"
+    with make_client(pg_url, state_path=state) as one, make_client(pg_url, state_path=state) as two:
+        one.put("/api/queries/saved/top", json={"sql": "select 42"}, headers=AUTH)
+        two.post("/api/sql", json={"sql": "select 1"}, headers=AUTH)
+        two.put("/api/queries/saved/low", json={"sql": "select 0"}, headers=AUTH)
+        one.request("DELETE", "/api/queries/saved/top", headers=AUTH)
+        saved = two.get("/api/queries/saved", headers=AUTH).json()["saved"]
+    assert "top" in {q["name"] for q in saved}  # it reads the file at its next change
+    assert json.loads(state.read_text())["saved"] == {"low": "select 0"}
+    assert [p.name for p in tmp_path.iterdir() if p.name.startswith("studio")] == ["studio.json"]
+
+
+def test_a_float_keeps_its_digits_when_the_database_shows_fewer(
+    pg_url: str, client: TestClient
+) -> None:
+    def run(statement: str) -> dict[str, Any]:
+        return client.post("/api/sql", json={"sql": statement}, headers=AUTH).json()
+
+    run("drop table if exists st_floats; create table st_floats (v float8 primary key, n int)")
+    run("insert into st_floats values (0.1::float8 + 0.2, 1)")
+    name = urlsplit(pg_url).path.strip("/")
+    run(f'alter database "{name}" set extra_float_digits = 0')
+    try:
+        with make_client(pg_url) as other:
+            path = "/api/tables/public/st_floats/rows"
+            [row] = other.get(path, headers=AUTH).json()["rows"]
+            assert row["v"] == 0.1 + 0.2
+            change = {"key": {"v": row["v"]}, "values": {"n": "2"}}
+            assert other.patch(path, json=change, headers=AUTH).status_code == 200
+    finally:
+        run(f'alter database "{name}" reset extra_float_digits; drop table st_floats')
+
+
+def test_contains_with_a_nondeterministic_collation(client: TestClient) -> None:
+    def run(statement: str) -> dict[str, Any]:
+        return client.post("/api/sql", json={"sql": statement}, headers=AUTH).json()
+
+    run("drop table if exists st_ci; drop collation if exists st_nocase")
+    run(
+        "create collation st_nocase (provider = icu, locale = 'und-u-ks-level2', "
+        "deterministic = false); create table st_ci (id int primary key, v text collate st_nocase);"
+        "insert into st_ci values (1, 'Hello'), (2, 'Bye')"
+    )
+    try:
+        filters = json.dumps([{"column": "v", "op": "ilike", "value": "%ELL%"}])
+        got = client.get(
+            "/api/tables/public/st_ci/rows", params={"filters": filters}, headers=AUTH
+        ).json()
+        assert [r["id"] for r in got["rows"]] == [1], got
+    finally:
+        run("drop table st_ci; drop collation st_nocase")
+
+
 def test_studio_state_file_is_private(pg_url: str, driver: PostgresDriver, tmp_path: Path) -> None:
     # C6: the history (passwords included) was written world-readable, and not ignored.
     state = tmp_path / ".mizzle" / "studio.json"

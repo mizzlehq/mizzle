@@ -387,14 +387,22 @@ class Studio:
             if not ignore.exists():
                 ignore.write_text("# mizzle Studio state: query history may hold secrets\n*\n")
             payload = json.dumps({"history": self.history, "saved": self.saved}, indent=2)
+            # Through a file of its own, so that another Studio never reads half of it.
+            part = self.state_path.with_name(f"{self.state_path.name}.{os.getpid()}")
             flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
-            with os.fdopen(os.open(self.state_path, flags, 0o600), "w", encoding="utf-8") as f:
+            with os.fdopen(os.open(part, flags, 0o600), "w", encoding="utf-8") as f:
                 f.write(payload + "\n")
-            self.state_path.chmod(0o600)  # a file written by an older version kept its mode
+            part.replace(self.state_path)
         except OSError:
             log.warning("could not write Studio state %s", self.state_path)
 
+    def refresh_state(self) -> None:
+        """Before a change: another Studio of this project may have written the file."""
+        if not self.read_only:
+            self.load_state()
+
     def record_history(self, sql: str, *, ok: bool) -> None:
+        self.refresh_state()
         self.history.append(
             {
                 "sql": sql,
@@ -406,10 +414,12 @@ class Studio:
         self.save_state()
 
     def save_query(self, name: str, sql: str) -> None:
+        self.refresh_state()
         self.saved[name] = sql
         self.save_state()
 
     def delete_query(self, name: str) -> bool:
+        self.refresh_state()
         existed = self.saved.pop(name, None) is not None
         if existed:
             self.save_state()
@@ -810,7 +820,9 @@ def _where(
             params.append(pattern)
             like = "~~" if op == "like" else "~~*"
             pattern = f"${len(params)}::pg_catalog.text"
-            match = f"{ref}::pg_catalog.text OPERATOR(pg_catalog.{like}) {pattern}"
+            # The default collation: ILIKE refuses a nondeterministic one.
+            text = f'{ref}::pg_catalog.text COLLATE pg_catalog."default"'
+            match = f"{text} OPERATOR(pg_catalog.{like}) {pattern}"
             grid = _shown(ref, b)
             if grid and column["name"] not in studio.text_columns(table):
                 match = f"({match} OR {grid} OPERATOR(pg_catalog.{like}) {pattern})"
@@ -1798,6 +1810,7 @@ async def get_history(studio: Studio, _request: Request) -> Response:
 
 
 async def clear_history(studio: Studio, _request: Request) -> Response:
+    studio.refresh_state()
     studio.history = []
     studio.save_state()
     return JSONResponse({"cleared": True})
@@ -2155,6 +2168,12 @@ class _NamesConvertor(PathConvertor):
 register_url_convertor("names", _NamesConvertor())
 
 
+async def _exact_floats(conn: Connection) -> None:
+    """Show all digits of a float, also where a database or role has fewer by default: saving
+    the cell unchanged wrote back what the grid showed."""
+    await conn.execute("SET extra_float_digits = 1", [])
+
+
 def create_app(
     *,
     dialect: Dialect,
@@ -2180,7 +2199,12 @@ def create_app(
                 url, pool_size=1, statement_cache_size=0, readonly=True
             )
         else:
-            studio.driver = await dialect.connect(url, pool_size=4, statement_cache_size=100)
+            studio.driver = await dialect.connect(
+                url,
+                pool_size=4,
+                statement_cache_size=100,
+                on_connect=None if studio.sqlite else _exact_floats,
+            )
         try:
             if read_only and not studio.sqlite:
                 async with studio.driver.acquire() as conn:
