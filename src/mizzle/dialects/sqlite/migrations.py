@@ -103,24 +103,25 @@ def temporary_name(base: str, occupied: set[str]) -> str:
 
 def trimmed(table: TableSnap) -> TableSnap:
     """``table`` with expressions as SQLite stores and introspection reads them: without
-    surrounding whitespace, and without a UNIQUE that repeats the primary key, as
-    build_snapshot. Snapshots keep the model's text, older ones included."""
-    from mizzle.dialects.sqlite.introspect import key_parts, unquote
+    surrounding whitespace, with plain line ends (a CRLF script made the table), and without
+    a UNIQUE that repeats the primary key, as build_snapshot. Snapshots keep the model's
+    text, older ones included."""
+    from mizzle.dialects.sqlite.introspect import key_parts, newlines, unquote
 
     table = copy.deepcopy(table)
     for column in table["columns"].values():
         if column["default"] is not None:
-            column["default"] = column["default"].strip()
+            column["default"] = newlines(column["default"].strip())
         if generated := column.get("generated"):
-            generated["expression"] = generated["expression"].strip()
+            generated["expression"] = newlines(generated["expression"].strip())
     for check in table["checks"].values():
-        check["expression"] = check["expression"].strip()
+        check["expression"] = newlines(check["expression"].strip())
     names = {identifier_key(n): n for n in table["columns"]}
     for index in table["indexes"].values():
         if index["where"] is not None:
-            index["where"] = index["where"].strip()
+            index["where"] = newlines(index["where"].strip())
         if "expression" in index:
-            index["expression"] = index["expression"].strip()
+            index["expression"] = newlines(index["expression"].strip())
             # sql("name") as a key is that column.
             keys = list(key_parts(f"({index['expression']}\n)"))
             columns = [names.get(identifier_key(unquote(k[0]))) for k in keys if len(k) == 1]
@@ -145,21 +146,27 @@ def plan(old: Snapshot, new: Snapshot, resolve: RenameResolver) -> list[Step]:
     )
     if len(set(moves.values())) != len(moves):
         raise MigrationError("cannot rename multiple tables to the same name")
+    # A name must be free before a rename takes it: drops first, then the renames.
+    drops: list[Step] = []
+    renamed: list[Step] = []
+    settled: list[Step] = []
     steps: list[Step] = []
     indexes: list[Step] = []
+    leaving = {identifier_key(name) for name in moves}
+    arriving = {identifier_key(name) for name in moves.values()}
     for name, table in before.items():
         target = moves.get(name, name)
         if target not in after:
-            steps.append(DropTable("main", name))
+            drops.append(DropTable("main", name))
             continue
         if name != target:
-            if identifier_key(name) == identifier_key(target):
-                # SQLite rejects a direct rename to a name differing only in case.
+            if identifier_key(target) in leaving:
+                # Its own name in another case, or that of a table renamed too.
                 temporary = temporary_name(f"__mizzle_rename_{name}", occupied)
-                steps.append(RenameTable("main", name, temporary))
-                steps.append(RenameTable("main", temporary, target))
+                renamed.append(RenameTable("main", name, temporary))
+                settled.append(RenameTable("main", temporary, target))
             else:
-                steps.append(RenameTable("main", name, target))
+                renamed.append(RenameTable("main", name, target))
         desired = after[target]
         left, right = table["columns"], desired["columns"]
         renames = resolve(
@@ -179,13 +186,16 @@ def plan(old: Snapshot, new: Snapshot, resolve: RenameResolver) -> list[Step]:
         )
         if not simple:
             temporary = temporary_name(f"__mizzle_new_{target}", occupied)
+            drops += [
+                DropIndex("main", i) for i in table["indexes"] if identifier_key(i) in arriving
+            ]
             steps.append(Rebuild(table, desired, renames, temporary))
             indexes.extend(CreateIndex("main", target, i) for i in desired["indexes"].values())
             continue
         steps.extend(AddColumn("main", target, col) for col in appended)
         for key, index in table["indexes"].items():
             if desired["indexes"].get(key) != index:
-                steps.append(DropIndex("main", key))
+                drops.append(DropIndex("main", key))
         for key, index in desired["indexes"].items():
             if table["indexes"].get(key) != index:
                 indexes.append(CreateIndex("main", target, index))
@@ -193,7 +203,7 @@ def plan(old: Snapshot, new: Snapshot, resolve: RenameResolver) -> list[Step]:
         if name not in before and name not in moves.values():
             steps.append(CreateTable(table))
             indexes.extend(CreateIndex("main", name, i) for i in table["indexes"].values())
-    return steps + indexes
+    return drops + renamed + settled + steps + indexes
 
 
 def _rowid_alias(table: TableSnap) -> str:
@@ -243,7 +253,8 @@ def _conversion(ref: str, new: str, source: str, target: str) -> tuple[str, str]
                 f"typeof({new}) = 'blob'",
             )
         case "DATE TEXT":
-            return f"CASE WHEN {valid} THEN {day} ELSE {ref} END", (
+            # date() of the whole value: one with an offset is read as UTC.
+            return f"CASE WHEN {valid} THEN date({ref}) ELSE {ref} END", (
                 f"date({new}) = {new} AND {new} > '0001'"
             )
         case "TIMESTAMP TEXT":
@@ -252,9 +263,13 @@ def _conversion(ref: str, new: str, source: str, target: str) -> tuple[str, str]
             text = f"rtrim(replace({ref}, 'T', ' '), 'Z ')"
             fraction = f"substr({text}, 20)"
             seconds = f"substr({new}, 1, 19)"
+            # datetime() also reads several spaces or Ts, which move the seconds past 19:
+            # its NULL was then stored, and the value was lost.
+            whole = f"datetime(substr({text}, 1, 19))"
             return (
-                f"CASE WHEN {valid} AND {fraction} NOT GLOB '*[^.0-9]*' "
-                f"THEN datetime(substr({text}, 1, 19)) || CASE WHEN CAST({fraction} AS REAL) > 0 "
+                f"CASE WHEN {valid} AND {whole} IS NOT NULL "
+                f"AND {fraction} NOT GLOB '*[^.0-9]*' "
+                f"THEN {whole} || CASE WHEN CAST({fraction} AS REAL) > 0 "
                 f"THEN substr({fraction} || '000000', 1, 7) ELSE '' END ELSE {ref} END",
                 f"datetime({seconds}) = {seconds} AND substr({new}, 12, 2) < '24' "
                 f"AND {new} > '0001' AND (length({new}) = 19 "
@@ -379,14 +394,14 @@ def render_steps(steps: Sequence[Step]) -> list[Statement]:
 
 def split_sql(text: str) -> list[str]:
     """Use SQLite's parser for triggers, quoted semicolons and multi-statement seeds."""
-    from mizzle.dialects.sqlite.introspect import tokens
+    from mizzle.dialects.sqlite.introspect import semicolons, tokens
 
     result: list[str] = []
     start = 0
-    for i, char in enumerate(text):
-        if char == ";" and sqlite3.complete_statement(text[start : i + 1]):
-            result.append(text[start : i + 1])
-            start = i + 1
+    for end in semicolons(text):  # not those in strings: each check reads the statement again
+        if sqlite3.complete_statement(text[start:end]):
+            result.append(text[start:end])
+            start = end
     if rest := text[start:].strip():
         result.append(rest)
     return [s for s in result if any(t != ";" for t in tokens(s))]
@@ -395,6 +410,7 @@ def split_sql(text: str) -> list[str]:
 type ForeignKeyProblem = tuple[str, str, object]  # child, parent, row or description
 
 _MISSING = "missing table"
+_MISMATCH = "foreign key mismatch"  # SQLite's text names both tables, which can be renamed
 
 
 async def foreign_key_problems(conn: Connection) -> tuple[set[str], list[ForeignKeyProblem]]:
@@ -421,7 +437,8 @@ async def foreign_key_problems(conn: Connection) -> tuple[set[str], list[Foreign
         except QueryTimeout:
             raise
         except DatabaseError as exc:  # the parent has no unique index on the columns
-            problems.append((child, "", str(exc.original or exc)))
+            reason = str(exc.original or exc)
+            problems.append((child, "", _MISMATCH if _MISMATCH in reason else reason))
         else:
             problems += [(child, str(p), (rowid, columns[n])) for _, rowid, p, n in rows]
     return tables, problems
@@ -454,7 +471,13 @@ async def check_foreign_keys(
             )
         raise MigrationError(
             "SQLite foreign key check failed, rolling back schema changes: "
-            + (f"{child} has rows that refer to no row of {parent}" if parent else str(what))
+            + (
+                f"{child} has rows that refer to no row of {parent}"
+                if parent
+                else f"{child} refers to columns without a unique index"
+                if what == _MISMATCH
+                else str(what)
+            )
         )
 
 
@@ -740,7 +763,12 @@ async def apply_sqlite(
     assert isinstance(conn, SQLiteConnection)
     # A rebuild sets legacy_alter_table, and a failed transaction does not undo a PRAGMA.
     [(legacy,)] = await conn.fetch("PRAGMA legacy_alter_table", [])
-    relaxed = any("legacy_alter_table" in s.sql.lower() for s in statements)
+    # SQLite checks views and triggers on some changes only: not on DROP TABLE, or on an
+    # ADD COLUMN that a SELECT * in a trigger reads.
+    changes_tables = any(
+        "table" in text and ("drop" in text or "alter" in text)
+        for text in (s.sql.lower() for s in statements)
+    )
     [(enforced,)] = await conn.fetch("PRAGMA foreign_keys", [])
     # A generated migration runs without them from start to end, whatever it says.
     sets_keys = enforced and any(
@@ -753,7 +781,7 @@ async def apply_sqlite(
     commits = not conn._db.in_transaction  # pyright: ignore[reportPrivateUsage]
     try:
         async with conn.foreign_keys(bool(enforced)), conn.transaction():
-            before = await _dependents(conn) if relaxed else {}
+            before = await _dependents(conn) if changes_tables else {}
             keys = await foreign_key_problems(conn) if sets_keys and commits else None
             enabled = bool(enforced)
             for statement in statements:
@@ -765,7 +793,8 @@ async def apply_sqlite(
                         continue
                     if forbidden_command(sql):
                         raise MigrationError(
-                            "SQLite migrations cannot change transactions or attach databases"
+                            "SQLite migrations and seeds run in one transaction: remove BEGIN, "
+                            "COMMIT, ROLLBACK, SAVEPOINT, RELEASE, ATTACH and DETACH"
                         )
                     if words[0].upper() == "DROP" and (operation := _table_operation(words)):
                         name, _ = operation
@@ -775,7 +804,9 @@ async def apply_sqlite(
                             [name],
                         ):
                             raise MigrationError(
-                                f"{name} has triggers, use a custom migration to preserve them"
+                                f"{name} has triggers, which DROP TABLE deletes: in a custom "
+                                "migration, run DROP TRIGGER for each before it, and create "
+                                "those to keep again after it"
                             )
                     await _execute(conn, sql)
                     # SQLite ignores PRAGMA foreign_keys in a transaction, and the usual
@@ -785,7 +816,7 @@ async def apply_sqlite(
                         enabled = value
             if keys is not None:
                 await check_foreign_keys(conn, keys)
-            if relaxed:
+            if changes_tables:
                 await check_views_and_triggers(conn, before)
             if after is not None:
                 await conn.execute(*after)

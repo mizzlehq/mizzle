@@ -4,6 +4,15 @@
 
 - Fixed: SQLite migrations can add a column named `rowid`, which SQLite 3.54
   refuses in `ADD COLUMN`.
+- Fixed: a SQLite column changed to `timestamp()` could lose a value it could not read.
+- Fixed: a SQLite migration that breaks a view or trigger is refused, also for
+  `DROP TABLE` and `ADD COLUMN`.
+- Fixed: a column named `list` made a schema file that Python 3.12 and 3.13 could not load.
+- Fixed: a carriage return in a default was lost in a migration file.
+- Fixed: a datetime compared with `current_date()` or another date expression lost its
+  time; it is refused now, as next to a date column.
+- Fixed: `date_trunc()` of a date column refused a datetime.
+- Fixed: large SQLite seed files with many semicolons in text were slow.
 
 ## 0.4.3
 

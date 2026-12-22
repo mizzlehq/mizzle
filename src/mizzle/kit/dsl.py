@@ -34,6 +34,7 @@ import inspect
 import itertools
 import re
 import types
+import unicodedata
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Literal, cast, final
@@ -1438,12 +1439,17 @@ _TYPE_NAMES = [
     (r"bit varying(\(\d+\))?", r"varbit\1"),
 ]
 _PLAIN = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+_TEXT_TYPES = ("text", "TEXT", "character varying")
+_STRING = re.compile(r"'((?:[^']|'')*)'(?:::(?:text|character varying))?")
 
 
 def _fits(sql_text: str) -> bool:
     """Whether SQL from the database reads back exactly from @attr(...). The .mizzle reader
     splits text unlike PostgreSQL ("a\\" is a whole name there, a string may span lines), so
-    a crafted default or index in a pulled database could end early and add attributes."""
+    a crafted default or index in a pulled database could end early and add attributes.
+    The file is read with plain line ends, so a carriage return is lost."""
+    if "\r" in sql_text:
+        return False
     try:
         parser = _Parser(f"({sql_text})", "")
         parser.expect("(")
@@ -1453,8 +1459,9 @@ def _fits(sql_text: str) -> bool:
 
 
 def _safe_text(value: str) -> bool:
-    """Whether a "quoted" or `quoted` value reads back as value: one line, printable."""
-    return value.isprintable()
+    """Whether a "quoted" or `quoted` value reads back as value: one line, without control
+    characters. Any space or joined emoji is fine."""
+    return not any(unicodedata.category(c) in ("Cc", "Cs", "Zl", "Zp") for c in value)
 
 
 _WRITTEN = str.maketrans({v: f"\\{k}" for k, v in _ESCAPES.items()})
@@ -1506,7 +1513,7 @@ class _Writer:
     def ok(self, *names: str, text: bool = False) -> bool:
         """Whether each reads back; "text" also holds a newline or tab, escaped (H30)."""
         bad = [n for n in names if not _safe_text(n.translate(_WRITTEN) if text else n)]
-        self.missing += [f"name {n!r}" for n in bad]
+        self.missing += [f"{'text' if text else 'name'} {n!r}" for n in bad]
         return not bad
 
     def role(self, r: RoleSnap) -> None:
@@ -1523,7 +1530,7 @@ class _Writer:
         name = self.key(e["schema"], e["name"])
         self.enum_types[printed] = name
         values = ", ".join(v if _PLAIN.fullmatch(v) else _text(v) for v in e["values"])
-        self.out += [f"enum {name} {{ {values} }}", ""]
+        self.out += [f"enum {name} {{ {values} }}" if values else f"enum {name} {{ }}", ""]
 
     def type_name(self, sql_type: str) -> str:
         if self.snapshot["dialect"] == "sqlite":
@@ -1681,7 +1688,14 @@ class _Writer:
             u = cast(dict[str, object], uniques[c["name"]])
             attrs.append("@unique" + _flags(u, ("nulls_not_distinct", *_DEFER)))
         if c["default"] is not None:
-            attrs.append(f"@default({self.sql(c['default'], f'{where}.{c["name"]}: default')})")
+            default = c["default"]
+            # A string with a line end does not read back as SQL, but does as "text".
+            plain = _STRING.fullmatch(default) if c["type"] in _TEXT_TYPES else None
+            if plain and not _fits(default):
+                value = plain[1].replace("''", "'")
+                attrs.append(f"@default({_text(value)})") if self.ok(value, text=True) else None
+            else:
+                attrs.append(f"@default({self.sql(default, f'{where}.{c["name"]}: default')})")
         if collation := c.get("collation"):
             attrs.append(f"@collate({_text(collation)})") if self.ok(collation) else None
         if comment := c.get("comment"):

@@ -31,10 +31,11 @@ from mizzle.dialects.postgres.ddl import enum_type
 
 # Names a class body calls (text(), sql(...), one(...)): an attribute of the same name would
 # shadow them for the rest of the class, so such columns get a trailing "_" (and name=).
-# The decorators of config()/query() and View.query too (K4-15).
+# The decorators of config()/query() and View.query too (K4-15), and the list of
+# config()'s annotation, which Python before 3.14 evaluates in the class body.
 _RESERVED_ATTRS = {
     *("config", "from_db", "sql", "one", "many", "Column", "Any", *pg.__all__),
-    *("classmethod", "override", "query", "blob"),
+    *("classmethod", "override", "query", "blob", "list"),
 }
 
 _SIMPLE_TYPES = {

@@ -404,6 +404,15 @@ class MigrationsDir:
         custom: bool = False,
         supersedes: Sequence[str] = (),
     ) -> Migration:
+        if self.dialect == "sqlite":
+            from mizzle.dialects.sqlite.introspect import loses_carriage_return
+
+            if lost := next((s.sql for s in statements if loses_carriage_return(s.sql)), None):
+                raise MigrationError(
+                    "a migration file cannot hold a carriage return and a newline in a string: "
+                    "write them as char(13, 10), as in sql(\"('a' || char(13, 10) || 'b')\")\n"
+                    f"SQL: {lost}"
+                )
         journal = self.journal()
         removed: list[JournalEntry] = []
         if supersedes:

@@ -225,6 +225,8 @@ value that does not fit, such as `'abc'` or `1.5` for an integer, a Unix time fo
 or text that is not JSON, stops the migration with an error that names the column, and nothing
 changes. Correct such values in a custom migration first. This SQL uses only SQLite's built-in
 functions, so any SQLite program can run it. Values of a `custom()` type are copied as they are.
+A number that the new type holds only roughly is rounded: a whole number above 2^53 that
+becomes `real()`, or a `real()` that becomes `text()`.
 
 SQLite checks every view and trigger when a table is renamed, so a broken one anywhere in the
 database stops the rename. The error names it: fix it or drop it first.

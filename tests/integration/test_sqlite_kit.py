@@ -1640,3 +1640,130 @@ async def test_sqlite_six_connections_migrate_a_new_file(tmp_path: Path) -> None
     finally:
         for db in dbs:
             await db.close()
+
+
+def evolve(root: Path, before: str, sql_text: str, after: str, *args: str) -> None:
+    """A database made by one .mizzle schema, with rows, and a migration to another."""
+    if not (root / "mizzle.toml").exists():
+        cli(root, "init", "--dialect", "sqlite")
+    schema(root, before)
+    cli(root, "generate", "--allow-data-loss")
+    cli(root, "migrate")
+    rows(root, *sql_text.split(";;"))
+    schema(root, after)
+    cli(root, "generate", "--allow-data-loss", *args)
+
+
+def schema(root: Path, source: str) -> None:
+    (root / "s.mizzle").write_text(source)
+    cli(root, "schema", "s.mizzle", "--out", "db/schema.py")
+
+
+def fetch(root: Path, query: str) -> list[tuple[object, ...]]:
+    with sqlite3.connect(root / "data.db") as conn:
+        return conn.execute(query).fetchall()
+
+
+def test_sqlite_timestamp_change_never_loses_a_value(tmp_path: Path) -> None:
+    """datetime() reads two spaces, but the cut text was NULL, and NULL was stored."""
+    evolve(
+        tmp_path,
+        "table z {\n id int @id\n at text?\n}\n",
+        "INSERT INTO z VALUES (1, '2020-01-02 03:04:05'), (2, '2020-01-02  03:04:05')",
+        "table z {\n id int @id\n at timestamp?\n}\n",
+    )
+    assert "a value does not fit" in cli(tmp_path, "migrate", fails=True)
+    assert fetch(tmp_path, "SELECT at FROM z WHERE id = 2") == [("2020-01-02  03:04:05",)]
+    rows(tmp_path, "DELETE FROM z WHERE id = 2")
+    cli(tmp_path, "migrate")
+    assert fetch(tmp_path, "SELECT at FROM z") == [("2020-01-02 03:04:05",)]
+
+
+def test_sqlite_date_change_reads_an_offset_as_utc(tmp_path: Path) -> None:
+    evolve(
+        tmp_path,
+        "table z {\n id int @id\n at text?\n}\n",
+        "INSERT INTO z VALUES (1, '2020-01-02 01:00:00+02:00'), (2, '2020-01-02 01:00:00')",
+        "table z {\n id int @id\n at date?\n}\n",
+    )
+    cli(tmp_path, "migrate")
+    assert fetch(tmp_path, "SELECT at FROM z ORDER BY id") == [("2020-01-01",), ("2020-01-02",)]
+
+
+@pytest.mark.parametrize(
+    ("objects", "after"),
+    [
+        ("CREATE VIEW v AS SELECT x FROM z", "table a {\n id int @id\n}\n"),
+        (
+            "CREATE TRIGGER log AFTER INSERT ON a BEGIN INSERT INTO z(x) VALUES (NEW.id); END",
+            "table a {\n id int @id\n}\n",
+        ),
+        (
+            "CREATE TRIGGER log AFTER INSERT ON a BEGIN INSERT INTO z SELECT * FROM a; END",
+            "table a {\n id int @id\n b int?\n}\ntable z {\n x int?\n}\n",
+        ),
+    ],
+)
+def test_sqlite_drop_or_add_that_breaks_a_view_or_trigger(
+    tmp_path: Path, objects: str, after: str
+) -> None:
+    evolve(tmp_path, "table a {\n id int @id\n}\ntable z {\n x int?\n}\n", objects, after)
+    assert "no longer works" in cli(tmp_path, "migrate", fails=True)
+    rows(tmp_path, "INSERT INTO a VALUES (1)")  # and the database still does
+
+
+def test_sqlite_rename_to_a_name_that_becomes_free(tmp_path: Path) -> None:
+    evolve(
+        tmp_path,
+        "table a {\n id int @id\n b int?\n @@index(b) @name(foo)\n}\n"
+        "table c {\n id int @id\n}\ntable `Q x` {\n id int @id\n}\n",
+        "INSERT INTO a VALUES (1, 2);; INSERT INTO c VALUES (3)",
+        "table foo {\n id int @id\n b int?\n}\ntable `q X` {\n id int @id\n}\n",
+        *("--rename", "a=foo", "--rename", "c=q X"),
+    )
+    cli(tmp_path, "migrate")
+    assert fetch(tmp_path, "SELECT * FROM foo") == [(1, 2)]
+    assert fetch(tmp_path, 'SELECT * FROM "q X"') == [(3,)]
+
+
+async def test_sqlite_old_foreign_key_mismatch_allows_a_rename(tmp_path: Path) -> None:
+    async with await Database.connect(f"sqlite:///{tmp_path / 'a.db'}") as db:
+        await db.execute(sql("CREATE TABLE p (id INT)"))
+        await db.execute(sql("CREATE TABLE c (p INT REFERENCES p(id))"))
+        async with db.driver.acquire() as conn:
+            async with migration_lock(conn, SQLiteDialect(), 5):
+                await apply_statements(conn, [Statement("ALTER TABLE c RENAME TO c2")])
+            with pytest.raises(MigrationError, match="without a unique index"):
+                async with migration_lock(conn, SQLiteDialect(), 5):
+                    new = Statement("CREATE TABLE d (p INT REFERENCES p(id))")
+                    await apply_statements(conn, [new])
+
+
+def test_split_sql_reads_a_long_string_once() -> None:
+    from time import perf_counter
+
+    from mizzle.dialects.sqlite.migrations import split_sql
+
+    trigger = "CREATE TRIGGER t AFTER INSERT ON a BEGIN SELECT ';'; SELECT 2; END;"
+    long = "INSERT INTO a VALUES ('" + "&nbsp;" * 100_000 + "');"
+    start = perf_counter()
+    assert split_sql(f"{trigger} -- a; b\n{long} SELECT [;]") == [
+        trigger,
+        f" -- a; b\n{long}",
+        "SELECT [;]",
+    ]
+    assert perf_counter() - start < 2
+
+
+def test_sqlite_line_ends_in_a_schema(tmp_path: Path) -> None:
+    """A CRLF script made the table: no rebuild. A CRLF in a string cannot be in a file."""
+    rows(tmp_path, "CREATE TABLE t (a INTEGER, b INTEGER, CHECK (a > 0\r\n  AND b > 0))")
+    cli(tmp_path, "init", "--dialect", "sqlite")
+    (tmp_path / "db/schema.py").unlink()
+    cli(tmp_path, "pull", "--out", "db/schema.py")
+    text_ = (tmp_path / "db/schema.py").read_text()
+    (tmp_path / "db/schema.py").write_text(text_.replace("\\r\\n", "\\n"))
+    assert "up to date" in cli(tmp_path, "push", "--dry-run")
+    schema(tmp_path, 'table u {\n id int @id\n a text @default("x\\r\\ny")\n}\n')
+    refused = cli(tmp_path, "generate", "--allow-data-loss", "--no-renames", fails=True)
+    assert "char(13, 10)" in refused

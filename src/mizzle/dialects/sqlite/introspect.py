@@ -35,6 +35,32 @@ def standalone_comments(text: str) -> Iterator[tuple[int, int]]:
                 yield start, match.end()
 
 
+def semicolons(text: str) -> Iterator[int]:
+    """The end of each ``;`` outside strings, quoted names and comments."""
+    return (m.end() for m in _TOKEN.finditer(text) if m[0] == ";")
+
+
+_CRLF = re.compile(_TOKEN.pattern + r"|\r\n", re.S)
+_QUOTES = tuple("'\"`[")
+
+
+def newlines(sql: str) -> str:
+    """``sql`` with a plain newline for each CRLF, except in strings and quoted names."""
+
+    def one(match: re.Match[str]) -> str:
+        text = match[0]
+        return text if text.startswith(_QUOTES) else text.replace("\r\n", "\n")
+
+    return _CRLF.sub(one, sql) if "\r\n" in sql else sql
+
+
+def loses_carriage_return(sql: str) -> bool:
+    """Whether a string holds a CRLF, which a migration file reads back as a newline."""
+    return "\r\n" in sql and any(
+        "\r\n" in m[0] and m[0].startswith(_QUOTES) for m in _TOKEN.finditer(sql)
+    )
+
+
 def numbered_parameters(sql: str) -> str:
     """SQLite treats $2 as a name, assigned a slot by order of appearance."""
 

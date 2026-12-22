@@ -662,9 +662,13 @@ def literal(text: str) -> str:
     off. There a backslash in a plain '...' escapes the next character, so a name ending in
     one ran the rest of the statement as SQL (S7-2): such text is an E'...' string instead."""
     body = no_nul(text).replace("'", "''")
-    if "\\" in body:
-        return "E'" + body.replace("\\", "\\\\") + "'"
-    return f"'{body}'"
+    return f"E'{_escaped(body)}'" if "\\" in body or "\r" in body else f"'{body}'"
+
+
+def _escaped(body: str) -> str:
+    """The inside of a '...' string for an E'...' one. A carriage return is written \\r: a
+    migration file loses one before a newline, as git may add it."""
+    return body.replace("\\", "\\\\").replace("\r", "\\r")
 
 
 # What a statement's text holds, left to right: only a plain '...' string is rewritten.
@@ -685,16 +689,17 @@ _LEXEME = re.compile(
 
 def escape_backslashes(sql: str) -> str:
     """``sql`` read the same with standard_conforming_strings off: each plain '...' string
-    holding a backslash becomes E'...' (as literal() writes it, K8-3). Defaults, checks,
-    views and policies are SQL text, compiled or printed by the server (pulled), where a
-    backslash in '...' was lost or escaped the closing quote; other text is unchanged."""
+    holding a backslash or a carriage return becomes E'...' (as literal() writes it, K8-3).
+    Defaults, checks, views and policies are SQL text, compiled or printed by the server
+    (pulled), where a backslash in '...' was lost or escaped the closing quote; other text
+    is unchanged."""
 
     def one(match: re.Match[str]) -> str:
         plain = match["plain"]
-        if plain is None or "\\" not in plain:
+        if plain is None or ("\\" not in plain and "\r" not in plain):
             return match[0]
         glued = re.fullmatch(r"[\w$]", sql[match.start() - 1 : match.start()]) is not None
-        return (" E'" if glued else "E'") + plain.replace("\\", "\\\\") + "'"
+        return (" E'" if glued else "E'") + _escaped(plain) + "'"
 
     return _LEXEME.sub(one, sql)
 

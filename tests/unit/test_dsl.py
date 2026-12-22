@@ -1474,3 +1474,30 @@ def test_format_ignores_braces_in_comments(source: str, expected: str) -> None:
     # lined up more columns.
     assert format_mizzle(source) == expected
     assert format_mizzle(expected) == expected
+
+
+def test_a_column_named_list_does_not_hide_the_builtin() -> None:
+    # config()'s annotation is read in the class body before Python 3.14.
+    code = to_python("table t {\n  list text\n  @@index(list)\n}\n")
+    assert "list_ = text(" in code and "\n    list = " not in code
+
+
+def test_text_that_reads_back_only_as_a_quoted_value() -> None:
+    source = (
+        'table t {\n  a text @default("x\\r\\ny\'z\\\\q\\n") '
+        '@comment("a\u00a0b \U0001f468\u200d\U0001f469")\n}\n'
+    )
+    snapshot = to_snapshot(source)
+    written = to_mizzle(snapshot)
+    assert "\r" not in written
+    assert to_snapshot(written)["tables"] == snapshot["tables"]
+    snapshot["tables"]["public.t"]["columns"]["a"]["default"] = "lower('x\ry')"
+    with pytest.raises(SchemaError, match="cannot write these yet: public"):
+        to_mizzle(snapshot)
+
+
+def test_carriage_return_in_a_literal_survives_a_migration_file() -> None:
+    from mizzle.dialects.postgres.ddl import escape_backslashes, literal
+
+    assert literal("a\r\nb") == "E'a\\r\nb'"
+    assert escape_backslashes("CHECK (a <> 'x\r\ny')") == "CHECK (a <> E'x\\r\ny')"
