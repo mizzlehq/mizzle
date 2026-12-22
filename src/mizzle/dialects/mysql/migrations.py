@@ -219,9 +219,12 @@ class _Change:
         """The keys and the columns that stay, in the order MySQL needs."""
         old, new, written = self.old, self.new, self.written
         was, now, sql = _definitions(old, self.renames), _definitions(new, {}), keys(written)
-        stay = {
-            n for n in was if now.get(n) == was[n] and not self._stale(old, n, touched, rebuilt)
-        }
+        # An index on an expression also holds what its generated columns read.
+        read = set(touched)
+        for name, column in before.items():
+            if mentions(column.get("generated", {}).get("expression"), read):
+                read |= {name, back.get(name, name)}
+        stay = {n for n in was if now.get(n) == was[n] and not self._stale(old, n, read, rebuilt)}
         freed = [n for n in was if n not in stay]
         needed = [n for n in now if n not in stay]
         for name in list(freed):
@@ -229,7 +232,7 @@ class _Change:
                 (n for n in needed if n not in was and now[n] == was[name] and name not in now),
                 None,
             )
-            if match is not None and not self._stale(old, name, touched, rebuilt):
+            if match is not None and not self._stale(old, name, read, rebuilt):
                 freed.remove(name)
                 needed.remove(match)
                 self.later.append(f"RENAME INDEX {quote(name)} TO {quote(match)}")

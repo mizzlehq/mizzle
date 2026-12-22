@@ -17,7 +17,7 @@ from mizzle.core.errors import SchemaError
 from mizzle.core.schema.constraints import Constraint
 from mizzle.core.snapshot import Snapshot, empty_snapshot
 from mizzle.kit.codegen import render_schema_module
-from mizzle.kit.diff import diff
+from mizzle.kit.diff import RenameKind, diff
 from mizzle.kit.dsl import to_mizzle
 from mizzle.kit.journal import MigrationsDir, parse_sql
 from mizzle.kit.migrate import apply_statements
@@ -345,6 +345,28 @@ async def test_names_that_mysql_shares(db: Database) -> None:
         await apply_statements(conn, dialect.render(diff(empty_snapshot("mysql"), old)))
         await apply_statements(conn, dialect.render(diff(old, new)))
     assert await rows(db, "SHOW TABLES") == [("two",)]
+
+
+async def test_rename_under_an_index_on_a_generated_column(db: Database) -> None:
+    def text(name: str) -> str:
+        return f"{name} int, g varchar(20) AS (CONCAT({name}, 'x')), KEY k ((LOWER(g)))"
+
+    def renamed(
+        _kind: RenameKind, _scope: str, removed: list[str], added: list[str], /
+    ) -> dict[str, str]:
+        return dict(zip(removed, added, strict=True))
+
+    async with db.driver.acquire() as conn:
+        snaps: list[Snapshot] = []
+        for name in ("b", "a"):
+            await conn.execute("DROP TABLE IF EXISTS t", [])
+            await conn.execute(f"CREATE TABLE t ({text(name)})", [])
+            snaps.append(await dialect.introspect(conn, ["default"]))
+        new, old = snaps
+        await conn.execute("INSERT INTO t(a) VALUES (1)", [])
+        await apply_statements(conn, dialect.render(diff(old, new, renamed, normalized=True)))
+        assert await dialect.introspect(conn, ["default"]) == new
+        assert await conn.fetch("SELECT b, g FROM t", []) == [(1, "1x")]
 
 
 async def test_another_database(db: Database) -> None:
