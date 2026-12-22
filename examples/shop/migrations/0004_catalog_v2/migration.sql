@@ -11,7 +11,8 @@ ALTER TABLE "users" ADD COLUMN "phone" text;
 -- mizzle:breakpoint
 ALTER TABLE "stores" ALTER COLUMN "slug" SET DATA TYPE character varying(64) USING "slug"::character varying(64);
 -- mizzle:breakpoint
-DO $mizzle$ DECLARE defs pg_catalog.text[]; refs pg_catalog.text[]; def pg_catalog.text; r record; note pg_catalog.text; BEGIN
+DO $mizzle$ DECLARE was pg_catalog.text[] := ARRAY(SELECT pg_catalog.current_setting(n) FROM pg_catalog.unnest('{DateStyle,extra_float_digits,bytea_output}'::pg_catalog.text[]) n); defs pg_catalog.text[]; refs pg_catalog.text[]; def pg_catalog.text; r record; note pg_catalog.text; BEGIN
+PERFORM pg_catalog.set_config(s.n, s.v, true) FROM ROWS FROM (pg_catalog.unnest('{DateStyle,extra_float_digits,bytea_output}'::pg_catalog.text[]), pg_catalog.unnest('{ISO,1,hex}'::pg_catalog.text[])) s(n, v);
 IF pg_catalog.current_setting('server_version_num')::int OPERATOR(pg_catalog.>=) 170000 THEN
   EXECUTE 'ALTER TABLE "products" ALTER COLUMN "search" SET EXPRESSION AS (setweight(to_tsvector(''english'', name), ''A'') || setweight(to_tsvector(''english'', coalesce(details, '''')), ''B''))';
 ELSE
@@ -44,7 +45,9 @@ END IF;
   IF note IS NOT NULL THEN EXECUTE pg_catalog.format('COMMENT ON COLUMN %s.%I IS %L', '"products"', 'search', note); END IF;
   FOREACH def IN ARRAY coalesce(defs, '{}') LOOP EXECUTE def; END LOOP;
   FOREACH def IN ARRAY coalesce(refs, '{}') LOOP EXECUTE def; END LOOP;
-END IF; END $mizzle$;
+END IF;
+PERFORM pg_catalog.set_config(s.n, s.v, true) FROM ROWS FROM (pg_catalog.unnest('{DateStyle,extra_float_digits,bytea_output}'::pg_catalog.text[]), pg_catalog.unnest(was)) s(n, v);
+END $mizzle$;
 -- mizzle:breakpoint
 CREATE VIEW "top_products" AS
 SELECT "order_items"."product_id" AS "product_id", sum("order_items"."quantity") AS "sold" FROM "order_items" GROUP BY "order_items"."product_id";
