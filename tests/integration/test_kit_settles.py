@@ -229,6 +229,59 @@ async def test_a_pulled_varchar_list_settles_and_is_a_baseline(
     assert "drift:       none" in await doctor(capsys)
 
 
+async def pulled_and_rebuilt(home: Path, kit_url: str, capsys: Output, ddl: str) -> str:
+    """The baseline pull writes for ``ddl``, once it settled and built an empty database."""
+    declare(home, "")
+    await execute(kit_url, ddl)
+    capsys.readouterr()
+    assert await cli("pull", "--update") == 0
+    for _ in range(2):
+        capsys.readouterr()
+        assert await cli("pull", "--update") == 0
+        assert "Up to date" in capsys.readouterr().out
+    await migrated(capsys)
+    await assert_settled(capsys)
+    await execute(kit_url, "DROP SCHEMA public CASCADE; CREATE SCHEMA public")
+    await migrated(capsys)
+    await assert_settled(capsys)
+    assert "drift:       none" in await doctor(capsys)
+    return (home / "migrations" / "0001_pull" / "migration.sql").read_text()
+
+
+async def test_a_list_of_arrays_keeps_its_meaning(home: Path, kit_url: str, capsys: Output) -> None:
+    # The cast of an array of arrays was written as one of texts: the view returned other
+    # rows, and the index and the generated column could not be made.
+    hit = "'a'::text = ANY (ARRAY[tags, other])"
+    await pulled_and_rebuilt(
+        home,
+        kit_url,
+        capsys,
+        "CREATE TABLE t (id int PRIMARY KEY, tags varchar(9)[], other varchar(9)[],"
+        f" g boolean GENERATED ALWAYS AS ({hit}) STORED, CONSTRAINT k CHECK ({hit}));"
+        f"CREATE INDEX i ON t (id) WHERE {hit}; CREATE INDEX e ON t (({hit}));"
+        f"CREATE VIEW v AS SELECT id FROM t WHERE {hit};"
+        f"CREATE POLICY p ON t USING ({hit});",
+    )
+    await execute(kit_url, "INSERT INTO t VALUES (1, '{a}', '{b}')")
+    assert await fetch_one(kit_url, "SELECT v.id, g FROM v JOIN t ON true") == (1, True)
+
+
+async def test_a_list_of_columns_settles(home: Path, kit_url: str, capsys: Output) -> None:
+    # Nothing in the text says these are no arrays: PostgreSQL has to.
+    sql = await pulled_and_rebuilt(
+        home,
+        kit_url,
+        capsys,
+        "CREATE TABLE t (id int PRIMARY KEY, a varchar(9), b varchar(9), c varchar(9),"
+        " CONSTRAINT k CHECK (a = ANY (ARRAY[b, c])),"
+        " CONSTRAINT m CHECK (a = ANY (ARRAY[b, 'x'])));"
+        "CREATE VIEW v AS SELECT x.id FROM t x WHERE x.a <> ALL (ARRAY[x.b, x.c]);"
+        "CREATE MATERIALIZED VIEW mv AS SELECT id, a, b FROM t WHERE a IN ('p', 'q');"
+        "CREATE INDEX mi ON mv (id) WHERE a = ANY (ARRAY[b, a])",
+    )
+    assert "ARRAY[(b)::text, (c)::text]" in sql
+
+
 # -- bpchar (KIT-6) ----------------------------------------------------------------------------
 
 
@@ -291,6 +344,18 @@ async def test_views_named_like_columns_are_made_in_order(
 
 
 # -- empty chunks and byte order marks (KIT-5, KIT-8) ------------------------------------------
+
+
+async def test_a_with_name_does_not_hide_the_view_it_reads(home: Path, capsys: Output) -> None:
+    declare(
+        home,
+        "table t {\n id integer @id\n}\n"
+        "view b {\n id integer\n} as (with z as (select id from z) select id from z)\n"
+        "view z {\n id integer\n b integer\n} as (select id, id as b from t)",
+    )
+    assert await cli("generate") == 0
+    await migrated(capsys)
+    await assert_settled(capsys)
 
 
 @pytest.mark.parametrize(
@@ -405,6 +470,75 @@ async def test_pull_warns_about_temporal_keys_and_unchecked_not_null(
         assert warning in err, err
 
 
+async def test_pull_warns_about_a_partitioned_table(
+    home: Path, kit_url: str, capsys: Output
+) -> None:
+    declare(home, "")
+    await execute(
+        kit_url,
+        "CREATE TABLE ev (id int, at date) PARTITION BY RANGE (at);"
+        "CREATE TABLE sub (id int, at date) PARTITION BY RANGE (at);"
+        "CREATE TABLE sub1 PARTITION OF sub DEFAULT PARTITION BY RANGE (at);",
+    )
+    capsys.readouterr()
+    assert await cli("pull", "--out", "pulled.py") == 0
+    err = capsys.readouterr().err
+    assert "the PARTITION BY of table ev " in err and "the PARTITION BY of table sub " in err
+    assert "partition sub1 of sub" in err and "PARTITION BY of table sub1" not in err
+
+
+# -- operator classes outside the search path --------------------------------------------------
+
+
+@pytest.mark.parametrize("schema", ["ext", '"My ext"'])
+async def test_an_operator_class_keeps_its_schema(
+    home: Path, kit_url: str, capsys: Output, schema: str
+) -> None:
+    # pull wrote gin_trgm_ops alone, and the migration failed: no such operator class.
+    ddl = f"CREATE SCHEMA {schema}; CREATE EXTENSION pg_trgm SCHEMA {schema};"
+    declare(home, "")
+    await execute(
+        kit_url,
+        f"{ddl} CREATE TABLE t (id int PRIMARY KEY, a text, b text);"
+        f"CREATE INDEX i ON t USING gin (a {schema}.gin_trgm_ops);"
+        f"CREATE INDEX j ON t USING gist (lower(a) {schema}.gist_trgm_ops (siglen = 32), b"
+        f" {schema}.gist_trgm_ops);",
+    )
+    definitions = "SELECT array_agg(indexdef ORDER BY 1) FROM pg_indexes WHERE tablename = 't'"
+    before = await fetch_one(kit_url, definitions)
+    assert await cli("pull", "--update") == 0
+    await migrated(capsys)
+    await assert_settled(capsys)
+    assert await cli("pull", "--out", "again.mizzle") == 0  # the reader takes what it writes
+    declare(home, (home / "again.mizzle").read_text())
+    capsys.readouterr()
+    assert await cli("generate") == 0
+    assert "No schema changes" in capsys.readouterr().out
+    await assert_settled(capsys)
+    await execute(kit_url, "DROP TABLE t, __mizzle_migrations")
+    await migrated(capsys)
+    assert await fetch_one(kit_url, definitions) == before
+
+
+async def test_an_old_snapshot_without_the_schema_has_no_drift(
+    home: Path, kit_url: str, capsys: Output
+) -> None:
+    index = '@@index(a) @using(gin) @ops({}gin_trgm_ops) @name("i")'
+    index += '\n @@index(lower(a)) @using(gin) @ops({}gin_trgm_ops) @name("j")'
+    source = "table t {{\n id integer @id\n a text\n " + index + "\n}}"
+    await execute(kit_url, "CREATE SCHEMA ext; CREATE EXTENSION pg_trgm SCHEMA ext")
+    declare(home, source.format("ext.", "ext."))
+    assert await cli("generate") == 0
+    await migrated(capsys)
+    [path] = (home / "migrations").glob("0*/snapshot.json")
+    path.write_text(path.read_text().replace("ext.gin", "gin"))
+    declare(home, source.format("", ""))
+    await assert_settled(capsys)
+    assert "drift:       none" in await doctor(capsys)
+    assert await cli("pull", "--update") == 0
+    assert "Up to date" in capsys.readouterr().out
+
+
 # -- INVALID indexes (A3) ----------------------------------------------------------------------
 
 _T = "table t {\n id serial @id\n a text\nMORE}\n"
@@ -434,7 +568,7 @@ async def test_an_invalid_index_does_not_count_as_there(
     )
     capsys.readouterr()
     assert await cli("migrate") == 1
-    assert "index i on t is INVALID" in capsys.readouterr().err
+    assert "index public.i on public.t is INVALID" in capsys.readouterr().err
     assert await cli("status") == 0
     assert "1 pending" in capsys.readouterr().out
     assert "create index i" in await doctor(capsys)
@@ -455,6 +589,56 @@ async def test_an_invalid_index_does_not_count_as_there(
 async def test_other_migrations_run_beside_an_invalid_index(home: Path, capsys: Output) -> None:
     await custom(home, "ALTER TABLE t ADD COLUMN b integer; -- the index i is another matter")
     assert "Applied 1 migration(s)." in await migrated(capsys)
+
+
+@pytest.mark.parametrize(
+    ("sql", "refused"),
+    [
+        ("CREATE INDEX i ON public.u (a)", False),
+        ("CREATE INDEX i ON u (a); COMMENT ON TABLE tenant.u IS 'x'", False),
+        ("CREATE INDEX IF NOT EXISTS i ON tenant.u (a)", True),
+        ('CREATE INDEX IF NOT EXISTS "i" ON ONLY "tenant" . "u" (a)', True),
+        ("SET search_path = tenant; CREATE INDEX IF NOT EXISTS i ON u (a)", True),
+        ("SET search_path = tenant; CREATE INDEX IF NOT EXISTS i ON u (a); RESET ALL", True),
+        (
+            "-- mizzle:no-transaction\nSET search_path = tenant\n-- mizzle:breakpoint\n"
+            "-- mizzle:no-transaction\nCREATE INDEX CONCURRENTLY IF NOT EXISTS i ON u (a)",
+            True,
+        ),
+    ],
+)
+async def test_an_invalid_index_of_another_schema(
+    home: Path, kit_url: str, capsys: Output, sql: str, refused: bool
+) -> None:
+    declare(home, "table t {\n id integer @id\n}")
+    assert await cli("generate") == 0
+    await execute(
+        kit_url,
+        "CREATE TABLE u (a int); CREATE SCHEMA tenant; CREATE TABLE tenant.u (a int);"
+        "INSERT INTO tenant.u VALUES (1), (1)",
+    )
+    with pytest.raises(asyncpg.UniqueViolationError):
+        await execute(kit_url, "CREATE UNIQUE INDEX CONCURRENTLY i ON tenant.u (a)")
+    await custom(home, sql)
+    capsys.readouterr()
+    assert await cli("migrate") == int(refused)
+    assert ("index tenant.i on tenant.u is INVALID" in capsys.readouterr().err) == refused
+
+
+@pytest.mark.usefixtures("failed_index")
+@pytest.mark.parametrize("name", ["x" * 70, '"' + "é" * 40 + '"', "a" + "é" * 40])
+async def test_an_invalid_index_with_a_long_name(
+    home: Path, kit_url: str, capsys: Output, name: str
+) -> None:
+    with pytest.raises(asyncpg.UniqueViolationError):
+        await execute(kit_url, f"CREATE UNIQUE INDEX CONCURRENTLY {name} ON t (a)")
+    await custom(
+        home,
+        f"-- mizzle:no-transaction\nCREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS {name} ON t (a)",
+    )
+    capsys.readouterr()
+    assert await cli("migrate") == 1
+    assert "is INVALID" in capsys.readouterr().err
 
 
 async def test_an_index_being_built_is_left_alone(home: Path, kit_url: str, capsys: Output) -> None:
@@ -552,6 +736,110 @@ async def test_the_session_keeps_its_own_settings_and_the_lock(kit_url: str) -> 
                 [],
             )
             assert list(row) == ["7s", "5MB", "own", 1]
+    finally:
+        await driver.close()
+
+
+async def test_each_migration_starts_with_the_settings_of_on_connect(
+    home: Path, kit_url: str, capsys: Output
+) -> None:
+    # RESET ALL also undoes a custom setting, and PostgreSQL does not list those.
+    from mizzle import Database
+    from mizzle.dialects.base import Connection
+    from mizzle.kit import migrate
+
+    declare(home, "table t {\n id integer @id\n}")
+    assert await cli("generate") == 0
+    record = "INSERT INTO seen VALUES (current_setting('app.actor'), current_setting('work_mem'));"
+    await custom(home, "CREATE TABLE seen (actor text, mem text);" + record)
+    await custom(home, record + "SET app.actor = 'eve'; SET work_mem = '9MB'")
+    await custom(home, "-- mizzle:no-transaction\nSET app.actor = 'eve'")
+    await custom(home, record)
+
+    async def hook(conn: Connection) -> None:
+        await conn.execute("SELECT set_config('app.actor', 'bob', false)", [])
+        await conn.execute("SET work_mem = '7MB'", [])
+        await conn.execute("CREATE TEMP TABLE mine (id int)", [])
+
+    async with await Database.connect(kit_url, schema=[], on_connect=hook) as db:
+        assert len(await migrate(db, str(home / "migrations"))) == 5
+    assert await fetch_one(kit_url, "SELECT array_agg(actor || mem) FROM seen") == (["bob7MB"] * 3,)
+    capsys.readouterr()
+
+
+async def test_seed_files_share_one_session(home: Path, kit_url: str, capsys: Output) -> None:
+    declare(home, "")
+    await execute(kit_url, "CREATE SCHEMA app; CREATE TABLE app.s (v text)")
+    (home / "seeds").mkdir()
+    (home / "seeds" / "00.sql").write_text("SET search_path = app; SET app.who = 'x'")
+    (home / "seeds" / "01.sql").write_text(
+        "-- mizzle:no-transaction\nINSERT INTO s VALUES (current_setting('app.who'))"
+    )
+    (home / "seeds" / "02.sql").write_text("INSERT INTO s VALUES (current_setting('app.who'))")
+    assert await cli("seed") == 0, capsys.readouterr()
+    assert await fetch_one(kit_url, "SELECT array_agg(v) FROM app.s") == (["x", "x"],)
+
+
+# -- reset with deferred constraints -----------------------------------------------------------
+
+_CIRCLE = """table t {
+ id integer @id
+ a integer? -> t.id @deferrable @initially_deferred
+ n integer? -> t.id @deferrable
+MORE}
+"""
+
+
+async def test_reset_with_deferred_constraints(home: Path, kit_url: str, capsys: Output) -> None:
+    # In reset's one transaction the rows still waited for their check: ALTER TABLE failed.
+    declare(home, _CIRCLE.replace("MORE", ""))
+    assert await cli("generate") == 0
+    circle = "INSERT INTO t (id, a) VALUES (1, 2); INSERT INTO t (id, a) VALUES (2, 1);"
+    await custom(home, circle)
+    declare(home, _CIRCLE.replace("MORE", " b text?\n"))
+    assert await cli("generate") == 0
+    # t_a_fkey waits again, t_n_fkey does not, and a new constraint has its own mode.
+    await custom(
+        home,
+        "INSERT INTO t (id, a) VALUES (3, 4); INSERT INTO t (id, a) VALUES (4, 3);"
+        "DO $$ BEGIN INSERT INTO t (id, n) VALUES (5, 6); RAISE 'not checked at once';"
+        " EXCEPTION WHEN foreign_key_violation THEN END $$;"
+        "CREATE TABLE IF NOT EXISTS late (id int PRIMARY KEY,"
+        " r int REFERENCES late DEFERRABLE INITIALLY DEFERRED);"
+        "DELETE FROM late; INSERT INTO late VALUES (1, 2); INSERT INTO late VALUES (2, 1);",
+    )
+    await migrated(capsys)
+    database = kit_url.rpartition("/")[2]
+    assert await cli("reset", "--force", "--database", database) == 0, capsys.readouterr()
+    assert await fetch_one(kit_url, "SELECT count(*) FROM t") == (4,)
+
+    # A row that breaks a deferred constraint still fails, and changes nothing.
+    await custom(home, "INSERT INTO t (id, a) SELECT 9, 99 WHERE current_setting('x.y', true) = ''")
+    await custom(home, "SELECT 1")
+    await migrated(capsys)
+    await execute(kit_url, f"ALTER DATABASE {database} SET x.y = ''")
+    assert await cli("reset", "--force", "--database", database) == 1
+    assert "database is unchanged" in capsys.readouterr().err
+    assert await fetch_one(kit_url, "SELECT count(*) FROM t") == (4,)
+
+
+async def test_constraints_of_one_name_are_checked(kit_url: str) -> None:
+    from mizzle.dialects.postgres.driver import PostgresDriver
+    from mizzle.kit.migrate import check_constraints_now
+
+    driver = await PostgresDriver.connect(kit_url, pool_size=1)
+    try:
+        async with driver.acquire() as conn, conn.transaction():
+            await check_constraints_now(conn)  # none to check
+            await conn.execute(
+                'CREATE SCHEMA "S.x"; CREATE TABLE "S.x".a (id int PRIMARY KEY, r int, CONSTRAINT'
+                ' "c d" FOREIGN KEY (r) REFERENCES "S.x".a DEFERRABLE INITIALLY DEFERRED);'
+                'CREATE TABLE "S.x".b (r int, CONSTRAINT "c d" CHECK (r > 0));'
+                'INSERT INTO "S.x".a VALUES (1, 2), (2, 1);',
+                [],
+            )
+            await check_constraints_now(conn)
+            await conn.execute('ALTER TABLE "S.x".a ADD COLUMN z int', [])
     finally:
         await driver.close()
 

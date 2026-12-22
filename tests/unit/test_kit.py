@@ -1233,7 +1233,19 @@ def test_a_comment_in_an_index_key_ends_before_the_next_key() -> None:
     ("text", "spread"),
     [
         ("((ARRAY['a'::x, 'b,]'::x])::text[])", "(ARRAY[('a'::x)::text, ('b,]'::x)::text])"),
-        ("(ARRAY[ARRAY[a, b], c])::numeric(5,1)[]", None),
+        (
+            "(ARRAY[ARRAY[1, b], ARRAY[2.5, c]])::numeric(5,1)[]",
+            "ARRAY[ARRAY[(1)::numeric(5,1), (b)::numeric(5,1)], "
+            "ARRAY[(2.5)::numeric(5,1), (c)::numeric(5,1)]]",
+        ),
+        ("(ARRAY[E'a\\'\\\\'::x, b])::text[]", "ARRAY[(E'a\\'\\\\'::x)::text, (b)::text]"),
+        # Of arrays PostgreSQL casts each to text[], and here nothing says they are none.
+        ("(ARRAY[tags, other])::text[]", None),
+        ("(ARRAY['{a}'::x[], b])::text[]", None),
+        ("(ARRAY[a || 'x'::x])::text[]", None),
+        ("(ARRAY[ARRAY['a'::x], tags])::text[]", None),
+        ("(ARRAY[ARRAY['a'::x], ARRAY[b]])::text[]", None),
+        ("(ARRAY['1 2'::int2vector])::text[]", None),
         ("(ARRAY[f(a, b)])::text", "(ARRAY[f(a, b)])::text"),
         ("f(ARRAY[a])::text[]", "f(ARRAY[a])::text[]"),
         ("'(ARRAY[a])::text[]'", "'(ARRAY[a])::text[]'"),
@@ -1241,9 +1253,10 @@ def test_a_comment_in_an_index_key_ends_before_the_next_key() -> None:
     ],
 )
 def test_a_cast_of_an_array_is_one_of_its_elements(text: str, spread: str | None) -> None:
-    from mizzle.kit.sqltext import spread_array_casts
+    from mizzle.kit.sqltext import has_array_cast, spread_array_casts
 
-    want = spread or "ARRAY[ARRAY[(a)::numeric(5,1), (b)::numeric(5,1)], (c)::numeric(5,1)]"
+    want = spread or text
+    assert has_array_cast(want) == (spread is None)
     assert spread_array_casts(text) == want
     assert spread_array_casts(want) == want
 
@@ -1255,6 +1268,18 @@ def test_a_cast_of_an_array_is_one_of_its_elements(text: str, spread: str | None
         ('with c as (select 1 from q) select c.x from c join "V w" on true', {"q", "V w"}),
         ("select extract(year from d), a is distinct from b from t", {"t"}),
         ("select 1 from f(x) union all table z", {"z"}),
+        # A WITH name hides a relation only where it is in force.
+        ("with a as (select 1 from a) select 1 from a", {"a"}),
+        ("with a (x) as not materialized (select 1 from a), b as (select 1 from a) table b", {"a"}),
+        ("with b as (select 1 from a), a as (select 1 from b) select 1 from a", {"a"}),
+        (
+            "with recursive a as (select 1 from a union select 1 from b), b as (table q) table a",
+            {"q"},
+        ),
+        ("select 1 from (with a as (select 1 from q) select 1 from a) s, a", {"q", "a"}),
+        ("with a as (select 1) select 1 from (select 1 from a) s join b on true", {"b"}),
+        ("with a as (with a as (select 1 from a) table a) select 1 from a", {"a"}),
+        ("select 1 from t window w as (order by x), v as (order by y) union table v", {"t", "v"}),
     ],
 )
 def test_relations_are_what_a_query_reads(query: str, names: set[object]) -> None:

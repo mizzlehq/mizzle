@@ -180,7 +180,8 @@ index, and `push` makes it again (not while another session is building it).
 
 A setting a migration changes for its session (`SET ROLE`, `SET search_path`,
 `SET session_replication_role`) is undone when that migration ends, before its history
-record is written.
+record is written. That is a reset, so an `on_connect` hook runs again after it: each
+migration starts with the settings the hook makes.
 
 `check` does not warn about edits to custom migrations. `mizzle drop` deletes the latest
 migration if it has not been applied yet. A custom migration keeps the schema snapshot as it

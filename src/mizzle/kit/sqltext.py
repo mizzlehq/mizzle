@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterator
+from dataclasses import dataclass, field
 from string import ascii_lowercase, ascii_uppercase
 
 # PostgreSQL's dolq_start / dolq_cont: any non-ASCII character counts as a letter.
@@ -238,55 +239,81 @@ _AFTER_FROM = frozenset(
 )
 
 
+@dataclass
+class _Scope:
+    """What one bracket of a query holds: its WITH names, and where it is being read."""
+
+    mode: str = ""  # "with", "select", "from", "on" (a join's condition) or ""
+    cte: str | None = None  # the WITH name this bracket is the query of
+    names: set[str] = field(default_factory=set[str])  # WITH names whose query is read
+    recursive: bool = False  # WITH RECURSIVE: every name counts in every query of the list
+
+
 def relations(text: str) -> set[tuple[str | None, str]]:
     """``(schema, name)`` of the tables and views a query reads: names in a ``FROM`` list,
-    not columns, aliases, functions or the query's own ``WITH`` names."""
+    not columns, aliases, functions or the ``WITH`` names that hide a relation there. Without
+    ``RECURSIVE``, ``WITH a AS (SELECT * FROM a)`` reads the relation ``a``."""
 
     def name(token: str) -> str:
         return token[1:-1].replace('""', '"') if token.startswith('"') else token
 
     tokens = ["", *expression_tokens(text), "", "", ""]
     found: set[tuple[str | None, str]] = set()
-    ctes: set[str] = set()
-    modes = [""]  # per open bracket: "select", "from", "on" (a join's condition) or ""
+    unqualified: list[tuple[str, list[set[str]]]] = []  # and the WITH names in force there
+    queries: dict[int, str] = {}  # where the bracket of a WITH query opens, and its name
+    scopes = [_Scope()]
     for i in range(1, len(tokens) - 3):
         prev, token, after = tokens[i - 1], tokens[i], tokens[i + 1]
-        if prev in ("with", "recursive", ","):  # name AS (, name (a, b) AS (
-            end = i + 1
+        scope = scopes[-1]
+        if prev in ("with", "recursive") or (prev == "," and scope.mode == "with"):
+            end = i + 1  # name AS (, name (a, b) AS NOT MATERIALIZED (
             if after == "(" and ")" in tokens[end:]:
                 end = tokens.index(")", end) + 1
-            if tokens[end : end + 1] == ["as"] and tokens[end + 1] in ("(", "not", "materialized"):
-                ctes.add(name(token))
-        mode = modes[-1]
+            if tokens[end : end + 1] == ["as"]:
+                end += 1
+                while tokens[end] in ("not", "materialized"):
+                    end += 1
+                if tokens[end] == "(":
+                    queries[end] = name(token)
+                    scope.mode = "with"
+                    scope.recursive = scope.recursive or prev == "recursive"
+        mode = scope.mode
         if token == "(":
-            modes.append("from" if mode == "from" and prev in _BEFORE_RELATION else "")
+            inner = "from" if mode == "from" and prev in _BEFORE_RELATION else ""
+            scopes.append(_Scope(inner, queries.get(i)))
         elif token == ")":
-            modes = modes[:-1] or [""]
-        elif token == "select":
-            modes[-1] = "select"
+            if len(scopes) > 1:
+                scopes.pop()
+            if scope.cte is not None:
+                scopes[-1].names.add(scope.cte)
+        elif token == "select" or (token == "with" and prev in ("", "(")):
+            scope.mode = token
         elif (token == "from" and mode == "select" and prev != "distinct") or token == "table":
-            modes[-1] = "from"
+            scope.mode = "from"
         elif mode in ("from", "on"):
             if token in _AFTER_FROM:
-                modes[-1] = ""
+                scope.mode = ""
             elif token in ("on", "using"):
-                modes[-1] = "on"
+                scope.mode = "on"
             elif token in ("join", ","):
-                modes[-1] = "from"
+                scope.mode = "from"
             elif mode == "from" and prev in _BEFORE_RELATION:
                 if after == ".":
                     found.add((name(token), name(tokens[i + 2])))
                 elif after != "(":
-                    found.add((None, name(token)))
-    return {(schema, n) for schema, n in found if schema is not None or n not in ctes}
+                    # A recursive list is not copied: its later names count here too.
+                    names = [s.names if s.recursive else set(s.names) for s in scopes]
+                    unqualified.append((name(token), names))
+    return found | {(None, n) for n, names in unqualified if not any(n in s for s in names)}
 
 
 # An array type as format_type() prints it, up to its [].
 _NAME = r'(?:"(?:[^"]|"")+"|[\w$]+)'
-_ARRAY_TYPE = re.compile(
-    rf"::((?:{_NAME}\.)?{_NAME}(?: varying| precision)?(?:\(\d+(?:,-?\d+)?\))?"
-    r"(?: with(?:out)? time zone)?)\[\]"
+_TYPE = (
+    rf"(?:{_NAME}\.)?{_NAME}(?: varying| precision)?(?:\(\d+(?:,-?\d+)?\))?"
+    r"(?: with(?:out)? time zone)?"
 )
+_ARRAY_TYPE = re.compile(rf"::({_TYPE})\[\]")
 
 
 def _array_elements(text: str, i: int) -> tuple[list[str], int] | None:
@@ -308,40 +335,64 @@ def _array_elements(text: str, i: int) -> tuple[list[str], int] | None:
     return None
 
 
-def spread_array_casts(text: str) -> str:
-    """``(ARRAY[a, b])::text[]`` as ``ARRAY[(a)::text, (b)::text]``.
+# An element of ARRAY[] that is surely no array itself: a number, or a string or NULL with a
+# cast to a type without []. (An int2vector is an array to PostgreSQL before 18.)
+_SCALAR = re.compile(
+    rf"\d[\d.]*|(?:'(?:[^'\\]|'')*'|E'(?:[^'\\]|\\.|'')*'|NULL)"
+    rf"::(?!(?:int2|oid)vector$){_TYPE}",
+    re.DOTALL,
+)
 
-    PostgreSQL prints ``c IN ('a', 'b')`` on a varchar the first way, but reads that text as
-    the second, and prints it so from then on: a pulled check, or one restored from a dump,
-    never matched the text it came from. This is what its parser does with a cast on an
-    ``ARRAY[]``, so both forms compare equal."""
-    out: list[str] = []
-    start = i = 0
+
+def _array_casts(text: str) -> Iterator[tuple[int, int, list[str], str]]:
+    """Each ``(ARRAY[...])::type[]``: where it starts and ends, its elements and its type.
+    The caller may be given one inside another."""
+    i = 0
     while i < len(text):
         if (end := _skip(text, i)) is not None:
             i = end
             continue
         # Not f(ARRAY[...])::text[]: there the cast is on what the function returns.
-        array = (
-            _array_elements(text, i + 7)
-            if text.startswith("(ARRAY[", i) and (i == 0 or not re.match(r'[\w$"]', text[i - 1]))
-            else None
-        )
-        if array is not None and text.startswith(")", array[1]):
-            cast = _ARRAY_TYPE.match(text, array[1] + 1)
-            if cast is not None:
-                out += [text[start:i], _cast_elements(array[0], cast[1])]
-                start = i = cast.end()
-                continue
+        if text.startswith("(ARRAY[", i) and (i == 0 or not re.match(r'[\w$"]', text[i - 1])):
+            array = _array_elements(text, i + 7)
+            if array is not None and text.startswith(")", array[1]):
+                cast = _ARRAY_TYPE.match(text, array[1] + 1)
+                if cast is not None:
+                    yield i, cast.end(), array[0], cast[1]
         i += 1
+
+
+def spread_array_casts(text: str) -> str:
+    """``(ARRAY['a'::x, b])::text[]`` as ``ARRAY[('a'::x)::text, (b)::text]``.
+
+    PostgreSQL prints ``c IN ('a', 'b')`` on a varchar the first way, but reads that text as
+    the second, and prints it so from then on: a pulled check, or one restored from a dump,
+    never matched the text it came from. This is what its parser does with a cast on an
+    ``ARRAY[]``, so both forms compare equal.
+
+    Only when an element shows that they are no arrays (all have one type): of arrays, the
+    parser casts each to ``text[]``. ``has_array_cast`` tells whether one is left."""
+    out: list[str] = []
+    start = 0
+    for at, end, elements, sql_type in _array_casts(text):
+        if at >= start and (spread := _cast_elements(elements, sql_type)) is not None:
+            out += [text[start:at], spread]
+            start = end
     return "".join([*out, text[start:]])
 
 
-def _cast_elements(elements: list[str], sql_type: str) -> str:
-    def one(element: str) -> str:
-        inner = _array_elements(element, 6) if element.startswith("ARRAY[") else None
-        if inner is not None and inner[1] == len(element):  # a dimension: cast its elements
-            return _cast_elements(inner[0], sql_type)
-        return f"({spread_array_casts(element)})::{sql_type}"
+def has_array_cast(text: str) -> bool:
+    """Whether ``spread_array_casts`` left a cast it cannot spread from the text alone."""
+    return next(_array_casts(text), None) is not None
 
-    return f"ARRAY[{', '.join(map(one, elements))}]"
+
+def _cast_elements(elements: list[str], sql_type: str) -> str | None:
+    inner = [_array_elements(e, 6) if e.startswith("ARRAY[") else None for e in elements]
+    if all(a is not None and a[1] == len(e) for a, e in zip(inner, elements, strict=True)):
+        # Dimensions: cast the elements of each.
+        cast = [_cast_elements(a[0], sql_type) for a in inner if a is not None]
+        done = [c for c in cast if c is not None]
+        return f"ARRAY[{', '.join(done)}]" if len(done) == len(elements) else None
+    if not any(_SCALAR.fullmatch(e) for e in elements):
+        return None
+    return f"ARRAY[{', '.join(f'({spread_array_casts(e)})::{sql_type}' for e in elements)}]"

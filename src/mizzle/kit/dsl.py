@@ -525,7 +525,9 @@ def _integer(text: str, path: str, line: int) -> int:
     raise SchemaError(f"{path}:{line}: integer outside the signed 64-bit range")
 
 
-def _items(raw: str | None, path: str, line: int) -> list[tuple[str, str | None]]:
+def _items(
+    raw: str | None, path: str, line: int, *, dotted: bool = False
+) -> list[tuple[str, str | None]]:
     """``a, b: 5, c: "x"`` -> [("a", None), ("b", "5"), ("c", '"x"')]."""
     if not raw:
         return []
@@ -542,6 +544,8 @@ def _items(raw: str | None, path: str, line: int) -> list[tuple[str, str | None]
             key = _unquote(tok.text, path, tok.line)
         elif tok.kind in ("name", "num"):
             key = tok.text
+            if dotted and tok.kind == "name" and parser.accept("."):  # schema.name
+                key += f".{parser.next().text}"
         else:
             raise parser.error(tok.line, f"unexpected {tok.text!r} in ({raw.strip()})")
         value: str | None = None
@@ -1330,7 +1334,7 @@ class _Maker:
         b.index_lines[key, name] = d.line
         nulls = self.flags(("nulls_not_distinct",))
         item = (unique_index if self.flags(("unique",))["unique"] else index)(name, **nulls)
-        ops = _items(d.attrs.get("ops"), b.path, d.at.get("ops", d.line))
+        ops = _items(d.attrs.get("ops"), b.path, d.at.get("ops", d.line), dotted=True)
         if [v for _k, v in ops if v is not None]:
             raise b.error(d.line, "@ops takes operator class names (default for none)")
         opclass: str | list[str | None] | None = None
