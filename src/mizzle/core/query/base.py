@@ -17,6 +17,7 @@ from mizzle.core.schema.table import Table
 from mizzle.core.sql.functions import (
     CaseBase,
     column_of,
+    declared,
     declared_datetime,
     is_text,
     sql_type_of,
@@ -211,12 +212,12 @@ def value_kind(node: Node) -> str | None:
         if isinstance(node, CteColumn):
             source = node.cte.source_expression(node.name)
             if source is None:
-                return None
+                return "float" if node.type_ is float else None
             node = source
         else:
             node = node.expr if isinstance(node, Nullable) else node.func
     if isinstance(node, Operation | CaseBase | Func):
-        return _computed_kind(node)
+        return _computed_kind(node) or ("float" if declared(node, float) else None)
     if isinstance(node, PostfixOp):
         node = cast("PostfixOp[object]", node)
         if node.op == "AT TIME ZONE":
@@ -294,7 +295,7 @@ def output_types(query: Node) -> list[ExprBase]:
 
 def _union_type(nodes: Sequence[ExprBase]) -> ExprBase:
     kinds = {value_kind(node) for node in nodes}
-    if None in kinds or len(kinds) == 1:
+    if len(kinds) == 1 or (None in kinds and common_kind(nodes) is None):
         return nodes[0]
     # PostgreSQL finds the type of a UNION as that of a CASE.
     return CaseBase(tuple((node, node) for node in nodes), None)

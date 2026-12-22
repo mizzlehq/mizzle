@@ -179,19 +179,24 @@ def _declared_date(node: object) -> bool:
 
 
 def declared_datetime(node: object) -> bool:
-    """Whether the user declared ``node`` as a datetime: ``func[datetime](...)`` or
-    ``c("at", datetime)``."""
+    """Whether the user declared ``node`` as a datetime."""
+    return declared(node, datetime.datetime)
+
+
+def declared(node: object, kind: type) -> bool:
+    """Whether the user declared ``node`` as a ``kind``: ``func[kind](...)`` or
+    ``c("at", kind)``."""
     while isinstance(node, Nullable | Over):
         node = node.expr if isinstance(node, Nullable) else node.func
     if isinstance(node, CteColumn):
-        return node.type_ is datetime.datetime
-    return _declared_as(node, datetime.datetime)
+        return node.type_ is kind
+    return _declared_as(node, kind)
 
 
 def _declared_as(node: object, kind: type) -> bool:
     """Whether ``node`` is a ``func[kind](...)`` or ``func[kind | None](...)``."""
-    declared: object = getattr(node, "__orig_class__", None)
-    return declared is not None and get_args(declared)[:1] in ((kind,), (kind | None,))
+    generic: object = getattr(node, "__orig_class__", None)
+    return generic is not None and get_args(generic)[:1] in ((kind,), (kind | None,))
 
 
 def column_of(node: object) -> ColumnBase | None:

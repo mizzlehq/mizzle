@@ -2,6 +2,7 @@
 
 import datetime as dt
 import enum
+import typing
 from collections.abc import AsyncGenerator
 from dataclasses import dataclass
 
@@ -25,15 +26,19 @@ from mizzle import (
     greatest,
     gt,
     in_,
+    least,
     lt,
+    lte,
     max_,
+    min_,
     now,
     placeholder,
     sql,
     to_date,
     to_timestamp,
 )
-from mizzle.pg import array, custom, date, integer, pg_enum, serial, timestamp
+from mizzle.core.sql.nodes import Expr
+from mizzle.pg import array, custom, date, integer, pg_enum, serial, text, timestamp
 from mizzle.pydantic import insert_model
 
 
@@ -233,6 +238,36 @@ async def test_a_date_mixed_with_a_declared_datetime(db: Database) -> None:
     at = func[dt.datetime]("timezone", "UTC", now())
     mixed = greatest(Things.day, at)  # pyright: ignore[reportArgumentType, reportCallIssue]
     assert await db.select(gt(mixed, dt.datetime(2024, 1, 1, 12))).from_(Things) == [(True,)]
+
+
+async def test_a_number_mixed_with_a_declared_float(db: Database) -> None:
+    await db.insert(Things).values(id=2)
+    whole = typing.cast(Expr[float], Things.id)
+    half = func[float]("float8", sql("0.5"))
+    mixed = least(whole, half)
+    assert await db.select(mixed, eq(mixed, 0.5), gt(mixed, 1.5)).from_(Things) == [
+        (0.5, True, False)
+    ]
+    both = db.select({"n": whole}).from_(Things).union(db.select({"n": half}).from_(Things))
+    n = both.subquery("u").c("n", float)
+    assert await db.select(n).from_(both.subquery("u")).where(lt(n, 1.5)) == [(0.5,)]
+
+
+@pytest.mark.parametrize("bound", [True, False])
+async def test_grouped_raw_sql_next_to_other_types(db: Database, bound: bool) -> None:
+    await db.insert(Things).values([{"day": dt.date(2024, 1, d)} for d in (1, 1, 2)])
+    first, second = dt.date(2020, 1, 1), cast(sql("'2024-01-02'"), date())
+    raw = sql("coalesce({}, {})", Things.day, placeholder("d") if bound else first)
+    query = (
+        db.select(cast(raw, text()), count())
+        .from_(Things)
+        .group_by(raw)
+        .having(lte(min_(Things.day), raw))
+        .having(gt(second, raw))
+        .order_by(raw)
+    )
+    values = {"d": first} if bound else {}
+    assert await query.prepare().execute(**values) == [("2024-01-01", 2)]
 
 
 def test_custom_type_that_pydantic_does_not_know() -> None:

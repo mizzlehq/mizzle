@@ -56,6 +56,9 @@
 - `mizzle format - --check` works.
 - Fixed: a `UNION` inside a grouped query, sorted by the text of a group key, could give
   wrong rows.
+- A date or number next to a `func[datetime](...)` or `func[float](...)` has the type
+  PostgreSQL gives it, so a datetime or float compared with it is no error any more.
+- Fixed: raw SQL in `GROUP BY`, used again in `HAVING` or a cast.
 - Fixed on SQLite: a byte order mark in the middle of a migration, seed or raw statement hid
   the statement after it from the safety checks.
 - Fixed: a SQLite default with a CRLF line end is written as `char(13, 10)`, so `pull`,

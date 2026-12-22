@@ -87,6 +87,8 @@ so for a large table compare `get_field_text()` instead, which can use an index 
 expression. `distinct()` and `UNION` still compare the stored JSON text. JSON next to a text,
 boolean or date expression raises `QueryError`, as PostgreSQL has no such comparison.
 
+An interval as text, in `concat()` or a cast to `text()`, is its number of microseconds.
+
 Dates and timestamps support this arithmetic, exact to the microsecond:
 
 | Expression | Result |

@@ -149,6 +149,23 @@ def _either_day(T: type[Items]) -> Mixed:
 EITHER_DAY = Term(_either_day, True, False, lambda r: r["e"] if r["d"] is None else r["d"], "d|e")
 
 
+def _declared(name: str, larger: str) -> Term:
+    """A float or datetime column by a function that only its declared type describes."""
+
+    def build(T: type[Items]) -> Mixed:
+        lite_table = cast(object, T) is LiteItems
+        col = cast(Mixed, getattr(T, name))
+        args = ("ifnull" if lite_table else larger, col, col)
+        if name == "t":
+            return cast(Mixed, cast(object, func[dt.datetime | None](*args)))
+        return func[float | None](*args)
+
+    return Term(build, name == "t", True, lambda r: r[name], f"f({name})")
+
+
+DECLARED_TIME, DECLARED_FLOAT = _declared("t", "timestamp_larger"), _declared("x", "float8larger")
+
+
 def pair(name: str, x: Term, y: Term) -> Term:
     wide = x.wide or y.wide
 
@@ -252,14 +269,16 @@ def function(name: str, x: Term) -> Term:
     return Term(build, False, True, model, f"{name}({x})")
 
 
+# Alone, SQLite gives the text of a function whose type mizzle does not know.
+DAY_OR_TIME = pair("coalesce", column("d"), DECLARED_TIME)
 PAIRS = st.sampled_from(["case", "coalesce", "nullif", "greatest", "least"])
 MOMENTS = st.recursive(
-    st.sampled_from("tde").map(column) | st.just(EITHER_DAY),
+    st.sampled_from("tde").map(column) | st.sampled_from([EITHER_DAY, DAY_OR_TIME]),
     lambda c: st.builds(pair, PAIRS, c, c),
     max_leaves=4,
 )
 NUMBERS = st.recursive(
-    st.sampled_from("abx").map(column),
+    st.sampled_from("abx").map(column) | st.just(DECLARED_FLOAT),
     lambda c: st.one_of(
         st.builds(pair, PAIRS, c, c),
         st.builds(arithmetic, st.sampled_from("+-*/"), c, c),

@@ -483,7 +483,7 @@ class Compiler:
     _lifted: list[int]
     _liftable: list[tuple[int, Sequence[Cte]]]
     # The innermost statement's grouped expressions, by id(): their text per _context.
-    _grouped: dict[int, dict[str | None, str]]
+    _grouped: dict[int, str | None]
     # Text of the raw sql() being compiled, outermost first: it may hold a WITH of its own.
     _raw_text: list[str]
     # Per query being written as a subquery of a UNION (SQLite): how many of _bodies are
@@ -590,14 +590,16 @@ class Compiler:
 
     def _visit_grouped(self, node: Node) -> str:
         """A GROUP BY or DISTINCT ON expression: written once, so that its placeholders have
-        one marker each and PostgreSQL sees the same expression everywhere."""
-        texts, context = self._grouped.pop(id(node)), self._context
+        one marker each and PostgreSQL sees the same expression everywhere. So raw SQL there
+        has no context: a type from the other side gave it a second marker."""
+        text = self._grouped.pop(id(node))
+        self._context = None
         try:
-            if context not in texts:
-                texts[context] = self.visit(node)
-            return texts[context]
+            if text is None:
+                text = self.visit(node)
+            return text
         finally:
-            self._grouped[id(node)] = texts
+            self._grouped[id(node)] = text
 
     def _find_visitor(self, kind: type[Node]) -> _Visitor:
         # Walk the MRO so subclasses (e.g. jsonb -> Column) reuse their parent's visitor.
@@ -1418,7 +1420,7 @@ class Compiler:
             while isinstance(e, Nullable):  # its expression may stand elsewhere without it
                 e = e.expr
             if not isinstance(e, ColumnBase):
-                self._grouped[id(e)] = {}
+                self._grouped[id(e)] = None
         # Clauses are emitted strictly left to right so $n numbering follows the text.
         parts: list[str] = []
         if node.distinct_ and node.distinct_on_:
