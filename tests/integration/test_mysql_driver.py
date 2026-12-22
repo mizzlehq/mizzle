@@ -463,11 +463,8 @@ async def test_the_values_of_a_stream_do_not_reach_the_next_user(my_url: str) ->
         await drv.close()
 
 
-async def test_the_next_user_has_the_database_of_the_url() -> None:
-    url = os.environ.get("MIZZLE_TEST_MYSQL_URL")
-    if not url:
-        pytest.skip("set MIZZLE_TEST_MYSQL_URL to run the MySQL tests")
-    driver = await MySQLDriver.connect(url, pool_size=1, statement_cache_size=10)
+async def test_the_next_user_has_the_database_of_the_url(my_url: str) -> None:
+    driver = await MySQLDriver.connect(my_url, pool_size=1)
     try:
         async with driver.acquire() as conn:
             [(before, thread)] = await conn.fetch("SELECT DATABASE(), CONNECTION_ID()", [])
@@ -475,5 +472,18 @@ async def test_the_next_user_has_the_database_of_the_url() -> None:
         async with driver.acquire() as conn:
             [(after, same)] = await conn.fetch("SELECT DATABASE(), CONNECTION_ID()", [])
         assert (after, same) == (before, thread)
+    finally:
+        await driver.close()
+
+
+async def test_one_text_is_one_statement(my_url: str) -> None:
+    driver = await MySQLDriver.connect(my_url, pool_size=1)
+    try:
+        for _ in range(2):  # also after the pool has reset the connection
+            async with driver.acquire() as conn:
+                await conn.execute("SET @a = 1", [])
+                with pytest.raises(DatabaseError, match="1064"):
+                    async for _batch in conn.cursor("SELECT 1; SELECT 2", [], 10):
+                        pass
     finally:
         await driver.close()

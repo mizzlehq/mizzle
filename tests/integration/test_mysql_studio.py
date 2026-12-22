@@ -329,6 +329,9 @@ def test_read_only(c: TestClient) -> None:
         ):
             run(reader, sql, 403)
         for sql in (
+            # The quote is in a comment for some readers, and starts a string for MySQL.
+            "SELECT /*!80000 '*/ ' */ ; COMMIT; INSERT INTO items VALUES (5); SELECT ' '",
+            "SELECT 1 /*!80000 ; COMMIT; INSERT INTO items VALUES (6) */",
             "WITH x AS (SELECT 1) DELETE FROM items",
             "WITH x AS (SELECT 1) UPDATE items SET id = 4",
             "EXPLAIN ANALYZE DELETE items FROM items JOIN items AS b",

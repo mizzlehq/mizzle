@@ -78,6 +78,8 @@ _ISOLATION: dict[IsolationLevel, str] = {
 
 _IN_TRANSACTION = 1  # SERVER_STATUS_IN_TRANS
 _RESET_CONNECTION = 0x1F  # COM_RESET_CONNECTION
+_SET_OPTION = 0x1B  # COM_SET_OPTION
+_ONE_STATEMENT = b"\1\0"  # MYSQL_OPTION_MULTI_STATEMENTS_OFF
 _UNPREPARABLE = 1295  # "not supported in the prepared statement protocol yet"
 _REPREPARE = 1615  # a table changed too often while the statement was prepared again
 
@@ -168,6 +170,7 @@ class _Raw(Protocol):
     def cursor(self, cursor: object = None) -> _Cursor: ...
     async def _execute_command(self, command: int, sql: bytes) -> None: ...
     async def _read_ok_packet(self) -> object: ...
+    async def read_packet(self) -> object: ...
 
 
 @dataclass(frozen=True)
@@ -833,7 +836,12 @@ class Target:
                 ssl=tls,
                 client_flag=CLIENT.FOUND_ROWS,
             )
-            return cast(_Raw, cast(object, await link))
+            raw = cast(_Raw, cast(object, await link))
+            # asyncmy lets one text hold many statements. Studio's read-only console sees one
+            # SELECT in "SELECT /*!80000 '*/ ' */ ; COMMIT; DELETE ...; SELECT ' '".
+            await raw._execute_command(_SET_OPTION, _ONE_STATEMENT)  # pyright: ignore[reportPrivateUsage]
+            await raw.read_packet()
+            return raw
 
         try:
             async with asyncio.timeout(self.timeout):
