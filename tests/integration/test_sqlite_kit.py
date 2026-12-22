@@ -4,6 +4,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import sqlite3
 import subprocess
 import sys
@@ -12,6 +13,7 @@ from types import new_class
 
 import pytest
 
+import mizzle
 from mizzle import Database, Table, sql
 from mizzle.core.errors import MigrationError
 from mizzle.core.snapshot import Snapshot, empty_snapshot
@@ -64,6 +66,14 @@ def test_sqlite_project(tmp_path: Path) -> None:
     cli(tmp_path, "check")
     cli(tmp_path, "reset", "--force", "--database", "data.db")
     cli(tmp_path, "doctor")
+
+
+def test_no_having_without_group_by() -> None:
+    """SQLite before 3.39 refuses it, and CI has only newer versions."""
+    for path in Path(mizzle.__file__).parent.rglob("*.py"):
+        if "sqlite" in str(path):
+            for query in re.findall(r'"""(.*?)"""', path.read_text(), re.S):
+                assert "HAVING" not in query or "GROUP BY" in query, path
 
 
 async def test_migrate_concurrent(tmp_path: Path) -> None:

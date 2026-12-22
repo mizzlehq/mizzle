@@ -230,8 +230,9 @@ def _conversion(ref: str, new: str, source: str, target: str) -> tuple[str, str]
     if source == target:
         return ref, ""
     day = f"substr({ref}, 1, 10)"
-    # date() moves February 30 to March, and reads 'now' and numbers.
-    valid = f"date({day}) = {day} AND datetime({ref}) IS NOT NULL"
+    # date() moves February 30 to March (an old SQLite only with a modifier), and reads
+    # 'now' and numbers.
+    valid = f"date({day}, '+0 days') = {day} AND datetime({ref}) IS NOT NULL"
     if source == "BOOLEAN INTEGER" and target in ("TEXT", "JSON TEXT"):
         ref = f"CASE {ref} WHEN 1 THEN 'true' WHEN 0 THEN 'false' ELSE {ref} END"
     match target:
@@ -269,7 +270,7 @@ def _conversion(ref: str, new: str, source: str, target: str) -> tuple[str, str]
             )
             return (
                 f"CASE WHEN {valid} THEN {date} ELSE {ref} END",
-                f"date({new}) = {new} AND {new} > '0001'",
+                f"date({new}, '+0 days') = {new} AND {new} > '0001'",
             )
         case "TIMESTAMP TEXT":
             # As timestamp() writes it: a space, seconds, and six digits of a fraction. An
@@ -285,7 +286,7 @@ def _conversion(ref: str, new: str, source: str, target: str) -> tuple[str, str]
                 f"AND {fraction} NOT GLOB '*[^.0-9]*' "
                 f"THEN {whole} || CASE WHEN CAST({fraction} AS REAL) > 0 "
                 f"THEN substr({fraction} || '000000', 1, 7) ELSE '' END ELSE {ref} END",
-                f"datetime({seconds}) = {seconds} AND substr({new}, 12, 2) < '24' "
+                f"datetime({seconds}, '+0 days') = {seconds} AND substr({new}, 12, 2) < '24' "
                 f"AND {new} > '0001' AND (length({new}) = 19 "
                 f"OR substr({new}, 20) GLOB '.{'[0-9]' * 6}')",
             )
@@ -439,10 +440,11 @@ async def foreign_key_problems(conn: Connection) -> ForeignKeyState:
     # foreign_key_check only lists broken rows. An empty child table can
     # still refer to a dropped parent, making subsequent inserts fail.
     numbered: dict[str, str | None] = {}
+    # No HAVING without a GROUP BY: SQLite before 3.39 refuses it.
     for child, parent, number, seq, column, key in await conn.fetch(
         """SELECT child.name, fk."table", fk.id, fk.seq, fk."from",
-           (SELECT max(name) FROM pragma_table_info(child.name, 'main') WHERE pk
-            HAVING count(*) = 1 AND upper(max(type)) = 'INTEGER') FROM main.sqlite_schema AS child
+           (SELECT CASE WHEN count(*) = 1 AND upper(max(type)) = 'INTEGER' THEN max(name) END
+            FROM pragma_table_info(child.name, 'main') WHERE pk) FROM main.sqlite_schema AS child
            JOIN pragma_foreign_key_list(child.name, 'main') AS fk
            WHERE child.type='table' ORDER BY child.name, fk.id, fk.seq""",
         [],

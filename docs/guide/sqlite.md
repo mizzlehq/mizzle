@@ -2,7 +2,8 @@
 
 Use SQLite for a local application, a test database or a small script. The driver uses
 Python's built-in `sqlite3`. The example uses `RETURNING` (SQLite 3.35 or later).
-Nested relationships and prepared lists need the SQLite JSON functions.
+Nested relationships and prepared lists need the SQLite JSON functions. A lookup in a JSON
+column (`Posts.data["key"]`) needs SQLite 3.38 or later.
 JSON comparisons, casts, `round_()` and date arithmetic call functions that Mizzle adds to
 each connection. To run that generated SQL on a separate Python connection, call
 `register(conn)` from `mizzle.dialects.sqlite.functions` first.
