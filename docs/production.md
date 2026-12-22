@@ -28,25 +28,34 @@ await db.retry(transfer)  # re-run a transaction on a serialization conflict
 ## The database URL
 
 The URL is a standard PostgreSQL one. Special characters in the user name, the password and
-the database name must be percent-encoded.
+the database name must be percent-encoded. A user name with a comma cannot log in with a
+SCRAM password: asyncpg does not escape it.
 
 - **Several hosts** are tried in order: `postgresql://u:p@db1:5432,db2:5432/app`. Add
   `target_session_attrs=primary` to skip a standby. Write an IPv6 host as `[::1]:5432`.
 - **`connect_timeout`** (seconds, 0 for no limit) is used instead of the `connect_timeout=`
-  argument.
+  argument. As in libpq, each host of a list has that long to answer, so a dead first host
+  delays every new connection by it. It also limits the setup of `listen()`.
+- **`sslmode=verify-full`** makes sure of the server. It needs `sslrootcert=/path/to/ca.crt`,
+  the certificate of the authority (or that file as `~/.postgresql/root.crt`). For a
+  certificate from a public authority, write `sslrootcert=system`: it uses the system's trust
+  store.
 - **Options that only tune libpq** are ignored: `keepalives` and `keepalives_*`,
   `tcp_user_timeout`, `sslcompression`, `load_balance_hosts`, `fallback_application_name`.
 - **`channel_binding=require` is an error**, because asyncpg has no channel binding and
   ignoring it would make the connection less safe than the URL asks for. Hosted providers
-  often put it in the URL: remove it, and use `sslmode=verify-full` (with `sslrootcert=` if
-  the certificate is from a private authority) to be sure of the server. `prefer` and
-  `disable` are ignored. So it is with `gssencmode=require`, `require_auth` and
-  `requirepeer`.
+  often put it in the URL: remove it, and use `sslmode=verify-full` with `sslrootcert=` to be
+  sure of the server. `prefer` and `disable` are ignored. So it is with `gssencmode=require`,
+  `require_auth` and `requirepeer`.
 - **Any other option** is a server setting, such as `application_name` or `search_path`. One
   the server does not know is an error, and is not tried again (`connect_retries`).
 
 A `Database` works in the event loop it was connected in. Use one `asyncio.run()` for the
 connect and the queries; a query in another loop raises `ConnectionError`.
+
+An `on_connect` hook has 30 seconds, on a new connection and after a reset. This is apart
+from `connect_timeout`, so a slow hook does not need a longer one; a query that waits for the
+new connection still has its `acquire_timeout`.
 
 ## Connection reset
 

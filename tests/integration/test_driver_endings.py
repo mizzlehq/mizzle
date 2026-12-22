@@ -1,0 +1,418 @@
+"""How COPY, executemany() and connecting end when something stops them half way."""
+
+import asyncio
+import shutil
+import socket
+import ssl
+import subprocess
+from collections.abc import AsyncGenerator, Awaitable, Callable, Iterator
+from io import BytesIO
+from pathlib import Path
+from typing import cast
+from urllib.parse import urlsplit
+
+import asyncpg
+import pytest
+
+from mizzle import (
+    CheckViolation,
+    ConnectionError,
+    Database,
+    QueryTimeout,
+    Table,
+    sql,
+)
+from mizzle.db import Session
+from mizzle.dialects.base import Connection
+from mizzle.dialects.postgres import driver as driver_module
+from mizzle.pg import integer, text
+from tests.integration.test_driver_failures import APP, Proxy, elapsed, proxy, short_limits
+
+__all__ = ["proxy", "short_limits"]  # fixtures
+
+
+class Rows(Table, name="de_rows"):
+    id = integer()
+    body = text()
+
+
+@pytest.fixture
+async def admin(pg_url: str) -> AsyncGenerator[asyncpg.Connection]:
+    conn = await asyncpg.connect(pg_url)
+    await conn.execute(
+        "DROP TABLE IF EXISTS de_rows; CREATE TABLE de_rows (id int CHECK (id <> 5), body text);"
+        "CREATE OR REPLACE FUNCTION de_wait() RETURNS trigger LANGUAGE plpgsql AS $$"
+        " BEGIN IF NEW.id = 100 THEN PERFORM pg_sleep(8); END IF; RETURN NEW; END $$;"
+        "CREATE TRIGGER de_wait BEFORE INSERT ON de_rows FOR EACH ROW EXECUTE FUNCTION de_wait()"
+    )
+    yield conn
+    await conn.execute("DROP TABLE de_rows; DROP FUNCTION de_wait()")
+    await conn.close()
+
+
+@pytest.fixture
+def link(proxy: Proxy) -> Proxy:
+    proxy.url = proxy.url.replace(APP, "mizzle_endings")  # those tests count their backends
+    return proxy
+
+
+@pytest.fixture
+async def db(admin: asyncpg.Connection, pg_url: str) -> AsyncGenerator[Database]:
+    del admin
+    async with await Database.connect(pg_url, schema=[Rows], pool_size=1) as database:
+        yield database
+
+
+async def pid(session: Session) -> object:
+    return await session.execute(sql("SELECT pg_backend_pid() AS pid"))
+
+
+async def give_way(_: bytes) -> None:
+    await asyncio.sleep(0)
+
+
+MANY = sql("SELECT g, repeat('x', 200) FROM generate_series(1, 200000) g")
+
+
+def big(start: int, fail_at: int | None = None) -> Iterator[dict[str, object]]:
+    """Far more than the send buffers hold."""
+    for i in range(start, 100_000):
+        if i == fail_at:
+            raise OSError("no such file") from KeyError("mine")
+        yield {"id": i, "body": "x" * 300}
+
+
+# -- COPY TO ------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("nested", [False, True])
+async def test_a_copy_to_cancelled_at_any_moment_keeps_the_connection(
+    db: Database, nested: bool
+) -> None:
+    # Cancelled with its next chunk already there, asyncpg sent no cancel: the connection
+    # went back to the pool, or to the outer transaction, in the middle of the COPY.
+    before = await pid(db)
+    for i in range(300):
+        after = (i % 60) * 0.0003
+        if nested:
+            async with db.transaction() as tx:
+                await tx.insert(Rows).values(id=1000 + i, body="outer")
+                try:
+                    async with tx.transaction() as sp, asyncio.timeout(after):
+                        await sp.copy_to(MANY, give_way)
+                except TimeoutError:
+                    pass
+                assert await pid(tx) == before
+        else:
+            task = asyncio.create_task(db.copy_to(MANY, give_way))
+            await asyncio.sleep(after)
+            task.cancel()
+            await asyncio.wait([task])
+            assert await pid(db) == before
+    assert len(await db.select().from_(Rows)) == (300 if nested else 0)
+
+
+@pytest.mark.parametrize("rows", [1, 1000, 200_000])
+async def test_a_copy_to_that_times_out_keeps_the_transaction(db: Database, rows: int) -> None:
+    # Once the server had sent everything, asyncpg's timeout waited 5 s for an answer that
+    # never came, and the transaction was lost.
+    async def slow(_: bytes) -> None:
+        await asyncio.sleep(0.5)
+
+    start = asyncio.get_running_loop().time()
+    async with db.transaction() as tx:
+        before = await pid(tx)
+        for output in (slow, BytesIO()):
+            for limit in (0.003, 0.7):
+                source = sql(f"SELECT repeat('x', 9) FROM generate_series(1, {rows})")
+                try:
+                    async with tx.transaction() as sp:
+                        await sp.with_timeout(limit).copy_to(source, output)
+                except QueryTimeout:
+                    pass
+                assert await pid(tx) == before
+    assert elapsed(start) < 4
+
+
+async def test_the_output_may_take_its_time_to_clean_up(db: Database) -> None:
+    ended: list[str] = []
+
+    async def output(_: bytes) -> None:
+        try:
+            await asyncio.sleep(10)
+        finally:
+            await asyncio.sleep(1.3)  # longer than the wait for the server
+            ended.append("clean")
+
+    before = await pid(db)
+    with pytest.raises(QueryTimeout):
+        await db.with_timeout(0.1).copy_to(MANY, output)
+    assert ended == ["clean"]
+    assert await pid(db) == before
+
+
+@pytest.mark.usefixtures("short_limits")
+@pytest.mark.parametrize("nested", [False, True])
+async def test_a_copy_to_on_a_frozen_server_ends(link: Proxy, nested: bool) -> None:
+    async def freeze(_: bytes) -> None:
+        link.running.clear()
+
+    async with await Database.connect(link.url, pool_size=1) as db:
+        start = asyncio.get_running_loop().time()
+        with pytest.raises(QueryTimeout):
+            if nested:
+                async with db.transaction() as tx:
+                    await tx.with_timeout(0.3).copy_to(MANY, freeze)
+            else:
+                await db.with_timeout(0.3).copy_to(MANY, freeze)
+        assert elapsed(start) < 3
+        link.running.set()
+        assert await db.execute(sql("SELECT 1 AS one")) == [{"one": 1}]
+
+
+# -- COPY FROM and executemany() ------------------------------------------------------------
+
+SENDS: dict[str, Callable[[Session], Awaitable[object]]] = {
+    "copy_into": lambda s: s.copy_into(Rows, big(6)),
+    "executemany": lambda s: s.executemany(
+        sql("INSERT INTO de_rows VALUES ($1, $2)"), [(i, "x" * 300) for i in range(6, 100_000)]
+    ),
+}
+
+
+@pytest.mark.parametrize("how", ["cancel", "timeout"])
+@pytest.mark.parametrize("name", SENDS)
+async def test_a_stopped_send_keeps_the_outer_transaction(
+    db: Database, name: str, how: str
+) -> None:
+    # A cancelled executemany() never told the server that no more rows come: the connection
+    # was closed after 5 s, and the transaction with it.
+    async with db.transaction() as tx:
+        before = await pid(tx)
+        await tx.insert(Rows).values(id=1, body="outer")
+        with pytest.raises(TimeoutError if how == "cancel" else QueryTimeout):
+            async with asyncio.timeout(0.5 if how == "cancel" else None), tx.transaction() as sp:
+                await SENDS[name](sp.with_timeout(0.5) if how == "timeout" else sp)
+        assert await pid(tx) == before
+    assert [row.id for row in await db.select().from_(Rows)] == [1]
+
+
+async def test_rows_that_fail_after_the_server_refused_one(db: Database) -> None:
+    # asyncpg waited 5 s for an answer it already had, and the transaction was lost.
+    async with db.transaction() as tx:
+        before = await pid(tx)
+        with pytest.raises(OSError, match="no such file") as raised:
+            async with tx.transaction() as sp:
+                await sp.copy_into(Rows, big(5, fail_at=60_000))
+        assert isinstance(raised.value.__cause__, KeyError)  # the user's own: it was cleared
+        assert await pid(tx) == before
+    with pytest.raises(CheckViolation):
+        await db.copy_into(Rows, big(5, fail_at=None))
+
+
+@pytest.mark.usefixtures("short_limits")
+async def test_copy_into_on_a_frozen_server_times_out(
+    admin: asyncpg.Connection, link: Proxy
+) -> None:
+    # It was a ConnectionError, 5 s after the limit.
+    del admin
+    async with await Database.connect(link.url, schema=[Rows], pool_size=1) as db:
+
+        def rows() -> Iterator[dict[str, object]]:
+            for row in big(200):
+                if row["id"] == 5000:
+                    link.running.clear()
+                yield row
+
+        start = asyncio.get_running_loop().time()
+        with pytest.raises(QueryTimeout):
+            await db.with_timeout(0.5).copy_into(Rows, rows())
+        assert elapsed(start) < 3
+
+
+async def test_copy_into_says_why_the_server_ended_it(
+    db: Database, admin: asyncpg.Connection, pg_url: str
+) -> None:
+    async def end() -> None:
+        async with asyncio.timeout(5):
+            while not await admin.fetchval(
+                "SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity WHERE datname ="
+                " current_database() AND query ILIKE 'COPY %de_rows%'"
+                " AND state = 'active' AND wait_event = 'PgSleep'"
+            ):
+                await asyncio.sleep(0.05)
+
+    async with asyncio.TaskGroup() as group:
+        group.create_task(end())
+        with pytest.raises(ConnectionError, match="administrator command"):
+            await db.copy_into(Rows, big(6))
+    if admin.get_server_version().major < 17:
+        return
+    async with await Database.connect(
+        pg_url, schema=[Rows], pool_size=1, server_settings={"transaction_timeout": "400"}
+    ) as limited:
+        # A ConnectionError hid the reason, so a retry looked right.
+        with pytest.raises(QueryTimeout, match="transaction timeout"):
+            await limited.copy_into(Rows, big(6))
+
+
+async def test_a_failed_rollback_keeps_the_cause_of_the_error(db: Database) -> None:
+    cause = KeyError("mine")
+    with pytest.raises(RuntimeError) as raised:
+        async with db.transaction() as tx:
+            await tx.execute(sql("SELECT 1"))
+            cast(driver_module.PostgresConnection, tx._conn)._conn.terminate()
+            raise RuntimeError from cause
+    assert raised.value.__cause__ is cause
+
+
+# -- connecting -----------------------------------------------------------------------------
+
+
+def with_hosts(url: str, first: str) -> str:
+    parts = urlsplit(url)
+    login, _, host = parts.netloc.rpartition("@")
+    return f"{parts.scheme}://{login}@{first},{host}{parts.path}"
+
+
+@pytest.mark.parametrize("attrs", ["any", "primary", "prefer-standby"])
+async def test_a_host_that_does_not_answer_leaves_time_for_the_next(
+    pg_url: str, attrs: str
+) -> None:
+    with socket.create_server(("127.0.0.1", 0)) as silent:  # accepts, never answers
+        port = cast(int, silent.getsockname()[1])
+        url = f"{with_hosts(pg_url, f'127.0.0.1:{port}')}?target_session_attrs={attrs}"
+        async with await Database.connect(url, connect_timeout=1) as db:
+            assert await db.execute(sql("SELECT 1 AS one")) == [{"one": 1}]
+
+
+async def test_no_host_fits(pg_url: str) -> None:
+    url = f"{with_hosts(pg_url, '127.0.0.1:1')}?target_session_attrs=standby"
+    with pytest.raises(ConnectionError, match="could not connect"):
+        await Database.connect(url)
+    url = with_hosts(pg_url, "127.0.0.1:1").replace("//", "//nobody_", 1)
+    with pytest.raises(ConnectionError, match="nobody_") as refused:  # the same everywhere
+        await Database.connect(url)
+    assert not refused.value.retryable
+
+
+@pytest.mark.parametrize("where", ["connect", "listen"])
+async def test_a_hook_on_a_frozen_server_ends(
+    link: Proxy, monkeypatch: pytest.MonkeyPatch, where: str
+) -> None:
+    monkeypatch.setattr(driver_module, "_HOOK_TIMEOUT", 0.4)
+    frozen = where == "connect"
+
+    async def hook(conn: Connection) -> None:
+        if frozen:
+            link.running.clear()
+        await conn.execute("SELECT 1", [])
+
+    async def use() -> None:
+        nonlocal frozen
+        async with await Database.connect(link.url, on_connect=hook) as db:
+            frozen = True
+            async with db.listen("c"):
+                pass
+
+    async with asyncio.timeout(10):
+        with pytest.raises(ConnectionError, match="on_connect hook did not finish"):
+            await use()
+
+
+async def test_a_slow_hook_may_take_longer_than_connect_timeout(pg_url: str) -> None:
+    async def hook(conn: Connection) -> None:
+        await conn.execute("SELECT pg_sleep(1)", [])
+
+    async with await Database.connect(pg_url, on_connect=hook, connect_timeout=0.9) as db:
+        assert await db.execute(sql("SELECT 1 AS one")) == [{"one": 1}]
+
+
+async def test_listen_on_a_frozen_server_ends(link: Proxy) -> None:
+    async def hook(_: Connection) -> None:
+        if listening:
+            link.running.clear()
+
+    listening = False
+    async with await Database.connect(link.url, on_connect=hook, connect_timeout=1) as db:
+        listening = True
+        async with asyncio.timeout(10):
+            with pytest.raises(ConnectionError, match="LISTEN") as raised:
+                async with db.listen("c"):
+                    pass
+        assert raised.value.retryable  # so a reconnect tries again
+        link.running.set()
+
+
+async def test_close_in_the_wrong_loop_changes_nothing(pg_url: str) -> None:
+    # The database lost its pools: it could not be used or closed any more.
+    db = await Database.connect(pg_url, replicas=[pg_url], pool_size=1)
+
+    def other() -> None:
+        with pytest.raises(ConnectionError, match="another event loop"):
+            asyncio.run(db.close())
+
+    await asyncio.to_thread(other)
+    drivers = [db.driver, *db._replicas]
+    assert await db.execute(sql("SELECT 1 AS one")) == [{"one": 1}]
+    await db.close()
+    assert [driver.stats().size for driver in drivers] == [0, 0]
+
+
+# -- TLS ------------------------------------------------------------------------------------
+
+
+@pytest.fixture
+def certificate(tmp_path: Path) -> Path:
+    openssl = shutil.which("openssl")
+    if openssl is None:
+        pytest.skip("needs the openssl command")
+    subprocess.run(
+        f"{openssl} req -x509 -newkey rsa:2048 -nodes -days 2 -subj /CN=localhost"
+        " -addext subjectAltName=DNS:localhost -keyout key -out crt".split(),
+        cwd=tmp_path,
+        check=True,
+        capture_output=True,
+    )
+    return tmp_path / "crt"
+
+
+async def test_the_system_trust_store(
+    pg_url: str, certificate: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    parts = urlsplit(pg_url)
+    context = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
+    context.load_cert_chain(certificate, certificate.with_name("key"))
+    link = Proxy()
+
+    async def connected(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        await reader.readexactly(8)  # SSLRequest
+        writer.write(b"S")
+        try:
+            await writer.start_tls(context)
+        except OSError:  # the client refused the certificate
+            writer.close()
+            return
+        up_reader, up_writer = await asyncio.open_connection(parts.hostname, parts.port or 5432)
+        for ends in ((reader, up_writer), (up_reader, writer)):
+            link.tasks.add(asyncio.create_task(link.pump(*ends)))
+
+    server = await asyncio.start_server(connected, "localhost", 0, family=socket.AF_INET)
+    port = cast(int, server.sockets[0].getsockname()[1])
+    login = parts.netloc.rpartition("@")[0]
+    url = f"{parts.scheme}://{login}@localhost:{port}{parts.path}?sslrootcert="
+    for name in ("PGSSLMODE", "PGSSLROOTCERT"):
+        monkeypatch.delenv(name, raising=False)
+    try:
+        with pytest.raises(ConnectionError, match="CERTIFICATE_VERIFY_FAILED"):
+            await Database.connect(url + "system")
+        monkeypatch.setenv("SSL_CERT_FILE", str(certificate))  # OpenSSL's: the system's store
+        for tail in ("system", "system&sslmode=verify-full", f"{certificate}&sslmode=verify-ca"):
+            async with await Database.connect(url + tail) as db:
+                assert await db.execute(sql("SELECT 1 AS one")) == [{"one": 1}]
+        with pytest.raises(ConnectionError, match=r"not valid for|mismatch"):  # the name is checked
+            await Database.connect(url.replace("@localhost", "@127.0.0.1") + "system")
+    finally:
+        server.close()
+        for task in link.tasks:
+            task.cancel()

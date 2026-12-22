@@ -34,6 +34,12 @@
   hundreds of branches.
 - Two PostgreSQL tables, indexes, keys or enums that need the same name are now an error
   before the migration is made.
+- Fixed: a cancelled `copy_to()` could make the next query on that connection fail, and one
+  that timed out could wait 5 s and lose the transaction.
+- Fixed: `COPY ... FROM STDIN` as plain SQL hung; it is an error now.
+- With several hosts, each host gets the whole `connect_timeout`. An `on_connect` hook has
+  30 s.
+- `sslrootcert=system` works, and a missing certificate file is named in the error.
 
 ## 0.4.3
 
