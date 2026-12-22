@@ -378,6 +378,7 @@ async def db(request: pytest.FixtureRequest) -> AsyncGenerator[Database]:
             ]
         )
         yield database
+        await run_ddl(database, "DROP TABLE fuzz_mixed")
 
 
 async def test_union_in_a_cte_has_the_common_type(db: Database) -> None:
@@ -503,6 +504,7 @@ async def test_array_of_computed_booleans(pg_url: str) -> None:
         await run_ddl(db, DDL)
         await db.insert(Items).values([{"id": 1, "a": 1}, {"id": 2, "a": -1}])
         assert await db.select(array_agg(gt(Items.a, 0))).from_(Items) == [([True, False],)]
+        await run_ddl(db, "DROP TABLE fuzz_mixed")
 
 
 async def test_long_expressions_compile_in_time(db: Database) -> None:

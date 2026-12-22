@@ -169,9 +169,10 @@ export function editedText(text: string, typed: string): string {
   let end = 0
   while (end < most - start && same(old.length - 1 - end, typed.length - 1 - end)) end++
   const lineBreak = old.find((c) => /[\r\n]/.test(c)) ?? "\n"
-  return (
+  const edited =
     old.slice(0, start).join("") +
     typed.slice(start, typed.length - end).replaceAll("\n", lineBreak) +
     old.slice(old.length - end).join("")
-  )
+  // A "\r" that now stands before a "\n" would make one line break of two.
+  return textareaValue(edited) === typed ? edited : typed
 }

@@ -1767,3 +1767,116 @@ def test_sqlite_line_ends_in_a_schema(tmp_path: Path) -> None:
     schema(tmp_path, 'table u {\n id int @id\n a text @default("x\\r\\ny")\n}\n')
     refused = cli(tmp_path, "generate", "--allow-data-loss", "--no-renames", fails=True)
     assert "char(13, 10)" in refused
+
+
+ENTRY = """
+from mizzle import Constraint, Table, index, sql
+from mizzle.sqlite import *
+class Entry(Table,name="entry"{options}):
+    id=integer().primary_key()
+    {column}
+"""
+
+
+def evolve_entry(root: Path, before: str, rows: str, after: str, *, strict: bool = False) -> None:
+    """``entry`` with ``rows`` and the column ``before``, migrated to the column ``after``."""
+    (root / "mizzle.toml").write_text('dialect="sqlite"\nschema=["schema"]\n')
+    options = ',storage={"strict":True}' if strict else ""
+    (root / "schema.py").write_text(ENTRY.format(column=before, options=options))
+    cli(root, "generate")
+    cli(root, "migrate")
+    with sqlite3.connect(root / "data.db") as db:
+        db.execute(f"INSERT INTO entry (v) VALUES {rows}")
+    (root / "schema.py").write_text(ENTRY.format(column=after, options=""))
+    if strict:
+        assert "data" in cli(root, "generate", fails=True)
+    cli(root, "generate", "--allow-data-loss")
+
+
+def test_a_timestamp_becomes_its_own_day_on_any_sqlite(tmp_path: Path) -> None:
+    rows = (
+        "('2024-12-31 23:59:59.999999'), ('2024-12-31T23:59:59.9999+00:00'),"
+        "('2024-12-31T23:59:59-02:00'), ('2024-12-31T23:59-02:00'), ('2024-12-31 10:00:00')"
+    )
+    evolve_entry(tmp_path, "v=text()", rows, "v=date()")
+    # SQLite 3.46 rounded date('... 23:59:59.9995') to the next day: such a call must not
+    # get the fraction. This SQLite may be a newer one.
+    script = sorted(tmp_path.glob("migrations/*/migration.sql"))[-1].read_text()
+    assert "THEN date(src" not in script
+    cli(tmp_path, "migrate")
+    with sqlite3.connect(tmp_path / "data.db") as db:
+        found = [v for (v,) in db.execute("SELECT v FROM entry ORDER BY id")]
+    assert found == ["2024-12-31", "2024-12-31", "2025-01-01", "2025-01-01", "2024-12-31"]
+
+
+def test_any_outside_strict_asks_before_it_changes_text(tmp_path: Path) -> None:
+    evolve_entry(tmp_path, 'v=custom("ANY")', "('007')", 'v=custom("ANY")', strict=True)
+
+
+def test_pull_of_a_carriage_return_in_a_string(tmp_path: Path) -> None:
+    (tmp_path / "mizzle.toml").write_text('dialect="sqlite"\nschema=["schema"]\n')
+    with sqlite3.connect(tmp_path / "data.db") as db:
+        db.execute("CREATE TABLE t (id integer PRIMARY KEY, a text DEFAULT 'it''s\r\ny')")
+    assert "Created baseline" in cli(tmp_path, "pull")
+    cli(tmp_path, "migrate")
+    cli(tmp_path, "migrate", db="new.db")
+    with sqlite3.connect(tmp_path / "new.db") as db:
+        db.execute("INSERT INTO t (id) VALUES (1)")
+        assert db.execute("SELECT a FROM t").fetchall() == [("it's\r\ny",)]
+
+
+def test_an_index_condition_that_ends_in_a_comment_settles(tmp_path: Path) -> None:
+    config = """v=text()
+    @classmethod
+    def config(cls) -> list[Constraint]:
+        return [index("i").on(cls.v).where(sql("v <> '' -- not empty;"))]"""
+    evolve_entry(tmp_path, config, "('a')", config.replace("text()", "text().not_null()"))
+    cli(tmp_path, "migrate")
+    assert "up to date" in cli(tmp_path, "push", "--dry-run").lower()
+
+
+def test_reset_prints_only_what_was_committed(tmp_path: Path) -> None:
+    evolve_entry(tmp_path, "v=text()", "('a')", "v=text()")
+    with sqlite3.connect(tmp_path / "data.db") as db:
+        db.execute("CREATE TABLE other (u integer REFERENCES entry(id))")
+        db.execute("INSERT INTO other VALUES (1)")
+    out = cli(tmp_path, "reset", "--force", "--database", "data.db", fails=True)
+    assert "rolling back" in out
+    assert "Applied" not in out
+
+
+def test_names_with_an_emoji(tmp_path: Path) -> None:
+    evolve_entry(tmp_path, "v=text()", "('a')", "v=text().unique()")
+    with sqlite3.connect(tmp_path / "data.db") as db:
+        db.execute("CREATE TABLE x (id integer PRIMARY KEY, \U0001f600x text UNIQUE)")
+    cli(tmp_path, "migrate")
+    assert "drop table x" in cli(tmp_path, "doctor", fails=True)
+
+
+def test_without_rowid_keeps_a_row_that_was_broken_before(tmp_path: Path) -> None:
+    (tmp_path / "mizzle.toml").write_text('dialect="sqlite"\nschema=["schema"]\n')
+    source = """
+from mizzle import Table
+from mizzle.sqlite import *
+class P(Table,name="p"):
+    id=integer().primary_key()
+class C(Table,name="c"%s):
+    id=integer().primary_key()
+    p=integer().references(lambda: P.id)
+"""
+    (tmp_path / "schema.py").write_text(source % "")
+    cli(tmp_path, "generate")
+    cli(tmp_path, "migrate")
+    with sqlite3.connect(tmp_path / "data.db") as db:
+        db.execute("INSERT INTO c VALUES (1, 9)")
+    (tmp_path / "schema.py").write_text(source % ',storage={"without_rowid":True}')
+    cli(tmp_path, "generate")
+    cli(tmp_path, "migrate")
+    with sqlite3.connect(tmp_path / "data.db") as db:
+        assert db.execute("SELECT * FROM c").fetchall() == [(1, 9)]
+
+
+def test_columns_that_differ_only_in_case(tmp_path: Path) -> None:
+    (tmp_path / "mizzle.toml").write_text('dialect="sqlite"\nschema=["schema"]\n')
+    (tmp_path / "schema.py").write_text(ENTRY.format(column="v=text(); V=text()", options=""))
+    assert "differ only in case" in cli(tmp_path, "generate", fails=True)

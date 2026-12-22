@@ -12,10 +12,16 @@ from mizzle import (
     Database,
     QueryError,
     Table,
+    any_,
+    at_time_zone,
+    cast,
     coalesce,
+    count,
     current_date,
     date_trunc,
     eq,
+    greatest,
+    gt,
     in_,
     lt,
     max_,
@@ -23,8 +29,10 @@ from mizzle import (
     placeholder,
     sql,
     to_date,
+    to_timestamp,
 )
-from mizzle.pg import array, custom, date, integer, pg_enum, serial
+from mizzle.pg import array, custom, date, integer, pg_enum, serial, timestamp
+from mizzle.pydantic import insert_model
 
 
 class Rate(float, enum.Enum):
@@ -55,9 +63,12 @@ class Far(Table, name="qv_same", schema="qv_other"):
     id = integer().primary_key()
 
 
-DDL = """
+DROP = """
 DROP SCHEMA IF EXISTS qv_other CASCADE; DROP TABLE IF EXISTS qv_things, qv_same;
-DROP TYPE IF EXISTS qv_rate; CREATE TYPE qv_rate AS ENUM ('1.5', '2.5');
+DROP TYPE IF EXISTS qv_rate
+"""
+DDL = """
+CREATE TYPE qv_rate AS ENUM ('1.5', '2.5');
 CREATE TABLE qv_things (id serial PRIMARY KEY, day date, rate qv_rate,
   attrs jsonb, either int, pts int[]);
 CREATE TABLE qv_same (id int PRIMARY KEY); CREATE SCHEMA qv_other;
@@ -68,9 +79,11 @@ CREATE TABLE qv_other.qv_same (id int PRIMARY KEY)
 @pytest.fixture
 async def db(pg_url: str) -> AsyncGenerator[Database]:
     async with await Database.connect(pg_url, schema=[Things, Near, Far]) as database:
-        for statement in DDL.split(";"):
+        for statement in f"{DROP};{DDL}".split(";"):
             await database.execute(sql(statement))
         yield database
+        for statement in DROP.split(";"):  # other tests compare the whole database
+            await database.execute(sql(statement))
 
 
 async def test_a_date_expression_refuses_a_datetime(db: Database) -> None:
@@ -153,3 +166,63 @@ async def test_long_union_that_shares_a_cte(db: Database) -> None:
     for _ in range(600):
         query = query.union_all(one)
     assert len(await query) == 602
+
+
+async def test_a_list_placeholder_next_to_a_computed_date(db: Database) -> None:
+    await db.insert(Things).values(id=1)
+    noon = dt.datetime.combine(dt.date.today(), dt.time(12))
+    days = db.select({"day": coalesce(to_date("2024-01-01", "YYYY-MM-DD"), current_date())})
+    day = days.from_(Things).subquery("days")
+    computed = day.c("day", dt.date)
+    for condition in (in_(computed, placeholder("x")), eq(computed, any_(placeholder("x")))):
+        query = db.select(computed).from_(day).where(condition).prepare()
+        assert await query.execute(x=[dt.date(2024, 1, 1)]) == [(dt.date(2024, 1, 1),)]
+        with pytest.raises(QueryError, match="expects date"):  # its time was dropped
+            await query.execute(x=[dt.datetime(2024, 1, 1, 15)])
+    with pytest.raises(QueryError, match="expects date"):
+        await db.select(eq(max_(current_date()).over(), noon)).from_(Things)
+
+
+async def test_a_date_mixed_with_a_timestamp_takes_a_datetime(db: Database) -> None:
+    await db.insert(Things).values(id=1, day=dt.date(2024, 1, 1))
+    past = dt.datetime(2000, 1, 1, 12)
+    utc = at_time_zone(now(), "UTC")
+    for mixed in (  # the types do not allow it; PostgreSQL does
+        greatest(current_date(), utc),  # pyright: ignore[reportArgumentType, reportCallIssue]
+        greatest(current_date(), to_timestamp(5)),  # pyright: ignore[reportArgumentType, reportCallIssue]
+        coalesce(Things.day, utc),  # pyright: ignore[reportArgumentType, reportCallIssue]
+    ):
+        assert await db.select(Things.id).from_(Things).where(gt(mixed, past)) == [(1,)]
+    first = db.select({"a": to_date("2024-01-01", "YYYY-MM-DD")}).from_(Things)
+    both = first.union_all(db.select({"a": utc}).from_(Things)).subquery("both")
+    at = both.c("a", dt.datetime)
+    assert len(await db.select(at).from_(both).where(gt(at, dt.datetime(2024, 1, 1, 1)))) == 1
+
+
+async def test_a_grouped_expression_with_a_placeholder(db: Database) -> None:
+    await db.insert(Things).values([{"day": dt.date(2024, 1, d)} for d in (1, 1, 2)])
+    e = date_trunc("day", at_time_zone(cast(Things.day, timestamp()), placeholder("tz")))
+    days = [dt.datetime(2024, 1, d, tzinfo=dt.UTC) for d in (1, 2)]
+    grouped = db.select(e, count()).from_(Things).group_by(e).having(gt(e, days[0])).order_by(e)
+    assert await grouped.prepare().execute(tz="UTC") == [(days[1], 1)]
+    rolled = db.select(e, count()).from_(Things).rollup(e).order_by(e)
+    rows = await rolled.prepare().execute(tz="UTC")
+    assert rows == [(days[0], 2), (days[1], 1), (None, 3)]
+    distinct = db.select(e).from_(Things).distinct_on(e).order_by(e)
+    assert await distinct.prepare().execute(tz="UTC") == [(d,) for d in days]
+    raw = sql("coalesce(day, {})", placeholder("d"))
+    by_raw = db.select(raw, count()).from_(Things).group_by(raw).order_by(raw).prepare()
+    assert len(await by_raw.execute(d=dt.date(2020, 1, 1))) == 2
+
+
+def test_custom_type_parameters_reach_the_model() -> None:
+    class Listed(Table, name="qv_listed"):
+        days = custom("date[]", py_type=list[dt.date]).not_null()
+        points = custom("jsonb", py_type=dict[str, int]).not_null()
+
+    model = insert_model(Listed)
+    good = model.model_validate_json('{"days": ["2024-01-01"], "points": {"a": 1}}')
+    assert good.model_dump() == {"days": [dt.date(2024, 1, 1)], "points": {"a": 1}}
+    for bad in ('{"days": ["zz"], "points": {}}', '{"days": [], "points": {"a": "q"}}'):
+        with pytest.raises(ValueError, match="validation error"):
+            model.model_validate_json(bad)

@@ -168,6 +168,9 @@ _KINDS = {
 }
 
 
+_AT_TIME_ZONE = {"date": "timestamp", "timestamptz": "timestamp", "timestamp": "timestamptz"}
+
+
 def _kind(sql_type: str | None) -> str | None:
     if sql_type is None or sql_type.endswith("]"):  # numeric(5, 2)[] is not a number
         return None
@@ -185,9 +188,11 @@ def common_kind(nodes: Sequence[Node | None]) -> str | None:
     known = kinds - {None}
     for family in (NUMBERS, STAMPS):
         if known and known <= set(family):
-            # An unknown number may be a float, which makes the result one.
-            unsure = family is NUMBERS and None in kinds and "float" not in known
-            return None if unsure else max(known, key=lambda k: family.index(k or ""))
+            kind = max(known, key=lambda k: family.index(k or ""))
+            # An unknown number may be a float, which makes the result one; next to a date,
+            # it may be a timestamp.
+            unsure = kind == "date" if family is STAMPS else kind != "float"
+            return None if unsure and None in kinds else kind
     return known.pop() if len(known) == 1 else None
 
 
@@ -205,6 +210,9 @@ def value_kind(node: Node) -> str | None:
         return _computed_kind(node)
     if isinstance(node, PostfixOp):
         node = cast("PostfixOp[object]", node)
+        if node.op == "AT TIME ZONE":
+            kind = value_kind(node.item)
+            return _AT_TIME_ZONE.get(kind or "")
         return "json" if node.op in ("->", "#>") else "text" if is_text(node) else None
     column = node.column if isinstance(node, Param | Placeholder) else column_of(node)
     if column is not None:
@@ -302,8 +310,10 @@ def _func_kind(node: Func) -> str | None:
     match node.name:
         case "bool_and" | "every" | "bool_or" | "starts_with":
             return "bool"
-        case "now":
+        case "now" | "to_timestamp":
             return "timestamptz"
+        case "to_date":
+            return "date"
         case "count" | "length" | "strpos" | "row_number" | "rank" | "dense_rank" | "ntile":
             return "int"
         case "random" | "percent_rank" | "cume_dist":

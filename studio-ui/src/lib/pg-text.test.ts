@@ -128,4 +128,5 @@ test("an edit keeps the carriage returns it does not touch", () => {
   assert.equal(editedText("\r\n\r\n", "\n"), "\r\n")
   assert.equal(editedText("x\r", "x\n\ud83d\ude00"), "x\r\ud83d\ude00")
   assert.equal(editedText("a\nb", "a\n\nb"), "a\n\nb")
+  assert.equal(editedText("10%\r20%\nok", "10%\n\nok"), "10%\n\nok") // not one "\r\n"
 })

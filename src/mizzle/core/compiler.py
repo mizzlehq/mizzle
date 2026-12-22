@@ -11,10 +11,11 @@ import json
 import math
 import re
 import uuid
-from collections.abc import Callable, Collection, Generator, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Generator, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from decimal import Decimal
+from itertools import chain
 from typing import TYPE_CHECKING, cast
 
 from mizzle.core.errors import QueryError
@@ -28,6 +29,7 @@ from mizzle.core.sql.functions import (
     check_array_operand,
     column_of,
     membership_values,
+    operand_column,
     typed_case,
 )
 from mizzle.core.sql.nodes import (
@@ -223,7 +225,22 @@ def _as_ints(value: object) -> object:
 def _name(column: ColumnBase) -> str:
     """``column``'s name, or its element's for the array type of a scalar column."""
     named = column if column.table is not None else column.base_column()
-    return named.qualified_name if named.table is not None else f"a {named.sql_type} expression"
+    if named.table is not None:
+        return named.qualified_name
+    article = "an" if named.sql_type.startswith(("i", "o")) else "a"
+    return f"{article} {named.sql_type} expression"
+
+
+def _group_items(node: SelectBase) -> Iterator[Node]:
+    """The expressions of DISTINCT ON and GROUP BY, also those inside ROLLUP and co."""
+    yield from node.distinct_on_
+    for item in node.group_by_:
+        if isinstance(item, Rollup | Cube):
+            yield from item.items
+        elif isinstance(item, GroupingSets):
+            yield from chain.from_iterable(item.sets)
+        else:
+            yield item
 
 
 def _list_values(column: ColumnBase | None, value: object) -> Sequence[object]:
@@ -463,6 +480,8 @@ class Compiler:
     _lift: set[int]
     _lifted: list[int]
     _liftable: list[tuple[int, Sequence[Cte]]]
+    # The innermost statement's grouped expressions, by id(): their text per _context.
+    _grouped: dict[int, dict[str | None, str]]
     # Text of the raw sql() being compiled, outermost first: it may hold a WITH of its own.
     _raw_text: list[str]
     # Per query being written as a subquery of a UNION (SQLite): how many of _bodies are
@@ -511,6 +530,7 @@ class Compiler:
         self._lifted = []
         self._liftable = []
         self._raw_text = []
+        self._grouped = {}
         self._wrapped = []
         self._alias_count = 0
         self._generated = set()
@@ -530,7 +550,7 @@ class Compiler:
             self._bound = {}
             self._context = None
             self._ctes, self._bodies, self._outer_refs, self._raw_text = [], [], {}, []
-            self._lifted, self._liftable = [], []
+            self._lifted, self._liftable, self._grouped = [], [], {}
             self._generated = set()
             try:
                 text = no_nul(self.visit(node))  # also raw sql() and collate() text (Q4-8)
@@ -557,12 +577,25 @@ class Compiler:
         )
 
     def visit(self, node: Node) -> str:
+        if self._grouped and id(node) in self._grouped:
+            return self._visit_grouped(node)
         kind = type(node)
         try:
             visitor = _VISITORS[type(self), kind]
         except KeyError:
             visitor = _VISITORS[type(self), kind] = self._find_visitor(kind)
         return visitor(self, node)
+
+    def _visit_grouped(self, node: Node) -> str:
+        """A GROUP BY or DISTINCT ON expression: written once, so that its placeholders have
+        one marker each and PostgreSQL sees the same expression everywhere."""
+        texts, context = self._grouped.pop(id(node)), self._context
+        try:
+            if context not in texts:
+                texts[context] = self.visit(node)
+            return texts[context]
+        finally:
+            self._grouped[id(node)] = texts
 
     def _find_visitor(self, kind: type[Node]) -> _Visitor:
         # Walk the MRO so subclasses (e.g. jsonb -> Column) reuse their parent's visitor.
@@ -835,7 +868,10 @@ class Compiler:
         PostgreSQL reads ``FROM "authors"`` as the CTE, so a select returned the CTE's
         rows and a delete's ``NOT IN (SELECT ... FROM authors)`` removed rows (Q1)."""
         name = table.__table__.name
-        if self.table_name(table) == self.quote(name) and any(c.name == name for c in self._ctes):
+        key = self.name_key(name)
+        if self.table_name(table) == self.quote(name) and any(
+            self.name_key(c.name) == key for c in self._ctes
+        ):
             raise QueryError(
                 f"the WITH query {self.quote(name)} has the name of the table "
                 f"{table.__name__}, so where the table is read the database would read the "
@@ -963,7 +999,11 @@ class Compiler:
         # compared against, so an enum list is a `role[]` parameter, not `text[]`.
         if issubclass(type(node), AnyAll):
             quantified = cast("AnyAll[object]", node)
-            value, column = quantified.value, column_of(other)
+            value = quantified.value
+            # A placeholder's list takes the type of what it is compared with, also of a date
+            # that no column gives; a literal list is cast to the type of its own values.
+            typed = operand_column if isinstance(value, Placeholder) else column_of
+            column = typed(other) if isinstance(other, ExprBase) else None
             listed = quantified.values is not None or isinstance(value, Placeholder)
             if listed and column is not None and column.item is not None:
                 # PostgreSQL has no array-of-arrays type for the parameter (Q4-3).
@@ -1316,6 +1356,7 @@ class Compiler:
         # A nested SELECT (e.g. EXISTS in a UNION's ORDER BY) names its own tables again.
         qualify, self.qualify_columns = self.qualify_columns, self._qualify_default
         saved, self._output_names = self._output_names, None
+        grouped, self._grouped = self._grouped, {}
         depth, scopes = len(self._ctes), len(self._scopes)
         sources = (node.source, *(j.source for j in node.joins))
         try:
@@ -1329,6 +1370,7 @@ class Compiler:
         finally:
             self.qualify_columns = qualify
             self._output_names = saved
+            self._grouped = grouped
             del self._ctes[depth:]  # its WITH queries are not in scope after it
             del self._scopes[scopes:]
 
@@ -1361,6 +1403,7 @@ class Compiler:
     def _select_body(self, node: SelectBase) -> str:
         if node.lock is not None:
             self._locking = True
+        self._grouped = {id(e): {} for e in _group_items(node) if not isinstance(e, ColumnBase)}
         # Clauses are emitted strictly left to right so $n numbering follows the text.
         parts: list[str] = []
         if node.distinct_ and node.distinct_on_:

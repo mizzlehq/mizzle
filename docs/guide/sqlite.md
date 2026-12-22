@@ -224,7 +224,9 @@ blob, a timestamp to its date, a date to midnight, and ISO 8601 text to a date o
 value that does not fit, such as `'abc'` or `1.5` for an integer, a Unix time for a timestamp,
 or text that is not JSON, stops the migration with an error that names the column, and nothing
 changes. Correct such values in a custom migration first. This SQL uses only SQLite's built-in
-functions, so any SQLite program can run it. Values of a `custom()` type are copied as they are.
+functions, so any SQLite program can run it. Values of a `custom()` type are copied as they are,
+but SQLite itself turns text that looks like a number into that number in a column with a
+numeric type, such as `DECIMAL`, or `ANY` outside a `STRICT` table: `'007'` becomes `7`.
 A number that the new type holds only roughly is rounded: a whole number above 2^53 that
 becomes `real()`, or a `real()` that becomes `text()`.
 

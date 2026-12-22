@@ -55,11 +55,14 @@ class Rebuild(Step):
     @property
     @override
     def data_loss(self) -> bool:
+        # Outside a STRICT table, ANY turns the text '007' into the number 7.
+        loose = "strict" in self.before.get("options", {}).keys() - self.after.get("options", {})
         for name, col in self.before["columns"].items():
             target = self.after["columns"].get(self.renames.get(name, name))
             if (
                 not target
                 or col["type"] != target["type"]
+                or (loose and target["type"] == "ANY")
                 or ("generated" in target and "generated" not in col)
             ):
                 return True
@@ -119,7 +122,8 @@ def trimmed(table: TableSnap) -> TableSnap:
     names = {identifier_key(n): n for n in table["columns"]}
     for index in table["indexes"].values():
         if index["where"] is not None:
-            index["where"] = newlines(index["where"].strip())
+            # SQLite drops the last semicolon of a statement, also one that ends a comment.
+            index["where"] = newlines(index["where"].strip().rstrip("; \t\r\n"))
         if "expression" in index:
             index["expression"] = newlines(index["expression"].strip())
             # sql("name") as a key is that column.
@@ -253,9 +257,15 @@ def _conversion(ref: str, new: str, source: str, target: str) -> tuple[str, str]
                 f"typeof({new}) = 'blob'",
             )
         case "DATE TEXT":
-            # date() of the whole value: one with an offset is read as UTC.
-            return f"CASE WHEN {valid} THEN date({ref}) ELSE {ref} END", (
-                f"date({new}) = {new} AND {new} > '0001'"
+            # A value with an offset is read as UTC, without its fraction: SQLite 3.46 rounds
+            # 23:59:59.9995 to the next day.
+            offset = f"substr(rtrim({ref}), -6)"
+            utc = f"ifnull(date(substr({ref}, 1, 19) || {offset}), date({ref}))"
+            zoned = f"substr({ref}, 11) GLOB '*:*' AND {offset} GLOB '[-+][0-9][0-9]:[0-9][0-9]'"
+            date = f"CASE WHEN {zoned} THEN {utc} ELSE {day} END"
+            return (
+                f"CASE WHEN {valid} THEN {date} ELSE {ref} END",
+                f"date({new}) = {new} AND {new} > '0001'",
             )
         case "TIMESTAMP TEXT":
             # As timestamp() writes it: a space, seconds, and six digits of a fraction. An
@@ -407,7 +417,8 @@ def split_sql(text: str) -> list[str]:
     return [s for s in result if any(t != ";" for t in tokens(s))]
 
 
-type ForeignKeyProblem = tuple[str, str, object]  # child, parent, row or description
+# child, parent, and a description or the rowid (None without one) and columns of the row
+type ForeignKeyProblem = tuple[str, str, str | tuple[object, str]]
 
 _MISSING = "missing table"
 _MISMATCH = "foreign key mismatch"  # SQLite's text names both tables, which can be renamed
@@ -450,10 +461,14 @@ async def check_foreign_keys(
     """Refuse the foreign keys broken since ``before``; older ones are not the migration's."""
     tables, problems = await foreign_key_problems(conn)
     moved = tables ^ before[0]  # a renamed table keeps its broken rows
+    # Rows without a rowid are only counted: a table can change to WITHOUT ROWID.
+    unnumbered = {identifier_key(c) for c, _, w in (*problems, *before[1]) if w[0] is None}
 
     def key(problem: ForeignKeyProblem) -> ForeignKeyProblem:
         child, parent, what = problem
         child, parent = identifier_key(child), identifier_key(parent)
+        if child in unnumbered and isinstance(what, tuple):
+            what = (None, what[1])
         return (
             "" if child in moved else child,
             "" if parent in moved and what != _MISSING else parent,

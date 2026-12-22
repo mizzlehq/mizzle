@@ -2098,7 +2098,8 @@ class _Guard(BaseHTTPMiddleware):
     async def dispatch(self, request: Request, call_next: RequestResponseEndpoint) -> Response:
         # The path the router matches. An older Starlette built request.url from the Host
         # header, so "Host: x/y?" gave it another path and skipped the login.
-        api = cast(str, request.scope["path"]).startswith("/api/")
+        # It holds the prefix too when the app is mounted below another one.
+        api = "/api/" in cast(str, request.scope["path"])
         if (
             self.allowed_hosts is not None
             and request.headers.get("host", "") not in self.allowed_hosts

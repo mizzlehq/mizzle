@@ -549,6 +549,18 @@ def test_crlf_migration_sql_and_old_hash(tmp_path: Path) -> None:
         pending_migrations([migration], {"0001_x": "0" * 64})
 
 
+@pytest.mark.parametrize("value", ['u."name"', "1.", '"u"', "1.5", "'x'", "a::text"])
+def test_a_body_ends_after_any_case(value: str) -> None:
+    body = f"CREATE FUNCTION f() RETURNS text BEGIN ATOMIC SELECT CASE WHEN a THEN {value} END; END"
+    assert split_statements(f"{body}; SELECT 1") == [body, "SELECT 1"]
+    assert transaction_control(f"{body}; COMMIT; SELECT 1") == "COMMIT"
+
+
+def test_a_body_without_a_clear_end_hides_no_commit() -> None:
+    body = "CREATE FUNCTION f() RETURNS int BEGIN ATOMIC SELECT a case; END"
+    assert transaction_control(f"{body}; COMMIT") is not None
+
+
 def test_commit_after_a_breakpoint_is_transaction_control(tmp_path: Path) -> None:
     # K4-17: no ';' before the breakpoint, so the COMMIT did not start a statement.
     sql = (

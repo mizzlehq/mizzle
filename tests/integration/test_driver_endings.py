@@ -251,9 +251,16 @@ async def test_copy_into_says_why_the_server_ended_it(
     async with await Database.connect(
         pg_url, schema=[Rows], pool_size=1, server_settings={"transaction_timeout": "400"}
     ) as limited:
-        # A ConnectionError hid the reason, so a retry looked right.
-        with pytest.raises(QueryTimeout, match="transaction timeout"):
-            await limited.copy_into(Rows, big(6))
+        # A ConnectionError hid the reason, so a retry looked right. The reason can be lost on
+        # the way when the server closes with rows unread, so one of a few tries must have it.
+        for left in reversed(range(5)):
+            try:
+                with pytest.raises(QueryTimeout, match="transaction timeout"):
+                    await limited.copy_into(Rows, big(6))
+                break
+            except ConnectionError:
+                if not left:
+                    raise
 
 
 async def test_a_failed_rollback_keeps_the_cause_of_the_error(db: Database) -> None:

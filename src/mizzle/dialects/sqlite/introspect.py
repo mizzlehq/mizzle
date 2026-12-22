@@ -21,7 +21,7 @@ from mizzle.dialects.sqlite.migrations import trimmed
 from mizzle.dialects.sqlite.types import identifier_key, rowid_column
 
 _TOKEN = re.compile(
-    r"""--[^\n]*|/\*.*?\*/|'(?:''|[^'])*'|"(?:""|[^"])*"|`(?:``|[^`])*`|\[[^\]]*\]|[\w$]+|[^\s]""",
+    r"""--[^\n]*|/\*.*?\*/|'(?:''|[^'])*'|"(?:""|[^"])*"|`(?:``|[^`])*`|\[[^\]]*\]|[\w$\x80-\U0010ffff]+|[^\s]""",
     re.S,
 )
 
@@ -59,6 +59,18 @@ def loses_carriage_return(sql: str) -> bool:
     return "\r\n" in sql and any(
         "\r\n" in m[0] and m[0].startswith(_QUOTES) for m in _TOKEN.finditer(sql)
     )
+
+
+def spell_carriage_returns(sql: str) -> str:
+    """``sql`` with each CRLF of a string as ``char(13, 10)``, which a file can hold."""
+
+    def spell(match: re.Match[str]) -> str:
+        text = match[0]
+        if not text.startswith("'") or "\r\n" not in text:
+            return text
+        return "(" + text.replace("\r\n", "' || char(13, 10) || '") + ")"
+
+    return _TOKEN.sub(spell, sql)
 
 
 def numbered_parameters(sql: str) -> str:

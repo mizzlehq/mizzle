@@ -447,6 +447,8 @@ def pg_enum[E: enum.Enum](
 class CustomColumn[T](Column[T]):
     """See ``custom``. A relational query nests its values as their JSON form."""
 
+    declared: object = None  # py_type, with its parameters (list[date]), for a pydantic model
+
 
 _NON_FINITE = frozenset({"NaN", "Infinity", "-Infinity"})
 
@@ -523,6 +525,7 @@ def custom(
         decoder=cast(Callable[[object], object] | None, decode),
     )
     column.json_decoder = _json_parser(py_type)
+    column.declared = py_type
     return column
 
 

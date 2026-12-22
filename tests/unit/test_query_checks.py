@@ -413,6 +413,15 @@ class ShopUsers(Table, name="users", schema="qc_shop"):
     email = text()
 
 
+def test_cte_name_cut_to_the_name_of_a_table(qb: QueryBuilder) -> None:
+    class Long(Table, name="x" * 63):
+        id = integer().primary_key()
+
+    cte = qb.select(Long.id).from_(Long).cte("x" * 64)  # PostgreSQL keeps 63 bytes
+    with pytest.raises(QueryError, match="has the name of the table"):
+        qb.with_(cte).select(Long.id).from_(Long).to_sql()
+
+
 def test_cte_named_like_a_table_is_refused_where_it_would_replace_it(qb: QueryBuilder) -> None:
     # Q1: PostgreSQL reads FROM "users" as the WITH query "users", so a select returned the
     # CTE's rows and a delete with NOT IN (SELECT ... FROM users) removed rows it must not.

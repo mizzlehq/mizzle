@@ -28,7 +28,7 @@ import re
 from collections.abc import Callable, Mapping, Sequence
 from datetime import time
 from decimal import Decimal
-from typing import Annotated, Any, Literal, TypeAliasType, cast
+from typing import Annotated, Any, Literal, TypeAliasType, cast, get_origin
 
 from asyncpg import BitString, Line, Point
 
@@ -87,6 +87,8 @@ def column_type(column: ColumnBase) -> object:
         return Annotated[list[float], pydantic.Field(min_length=size, max_length=size)]
     if column.sql_type.startswith("sparsevec("):
         return dict[int, float]
+    if isinstance(column, CustomColumn) and get_origin(column.declared) is not None:
+        return column.declared
     base = column.accepts[0]
     if base is str and (m := _CHARACTER.fullmatch(column.sql_type)):
         return Annotated[str, pydantic.Field(max_length=int(m.group(1)))]

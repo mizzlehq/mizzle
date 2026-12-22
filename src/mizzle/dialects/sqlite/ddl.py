@@ -66,6 +66,8 @@ def create_table(table: TableSnap, *, strict: bool = False) -> str:
         raise SchemaError(f"unsupported SQLite table options on {table['name']}")
     if all("generated" in c for c in table["columns"].values()):
         raise SchemaError(f"SQLite needs a column that is not generated in {table['name']}")
+    if len({identifier_key(c) for c in table["columns"]}) < len(table["columns"]):
+        raise SchemaError(f"two columns of {table['name']} differ only in case")
     flags = table.get("options", {})
     if any(k not in ("strict", "without_rowid") or v != "true" for k, v in flags.items()):
         raise SchemaError("SQLite storage supports strict=True and without_rowid=True")

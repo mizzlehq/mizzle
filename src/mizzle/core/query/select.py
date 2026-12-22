@@ -113,15 +113,17 @@ class Cte(Node):
         if not isinstance(query, CompoundBase):
             return self._output(query, name)[1]
         # Kept on the CTE: a UNION of queries over another UNION asks once per query.
-        cache = cast("dict[str, ExprBase | None]", self.__dict__.setdefault("_unions", {}))
-        if name not in cache:
-            first = query.left
-            while isinstance(first, CompoundBase):
-                first = first.left  # output columns are named by the first query
-            index, found = self._output(first, name)
-            types = output_types(query) if found is not None else []
-            cache[name] = types[index] if index < len(types) else found
-        return cache[name]
+        cache: dict[str, object] = self.__dict__
+        first = query.left
+        while isinstance(first, CompoundBase):
+            first = first.left  # output columns are named by the first query
+        index, found = self._output(first, name)
+        if found is None:
+            return None
+        if "_types" not in cache:
+            cache["_types"] = output_types(query)
+        types = cast("list[ExprBase]", cache["_types"])
+        return types[index] if index < len(types) else found
 
     @staticmethod
     def _output(query: SelectBase | Returning[Table], name: str) -> tuple[int, ExprBase | None]:

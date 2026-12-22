@@ -13,13 +13,14 @@ import os
 import sys
 import uuid
 from collections.abc import Awaitable, Callable, Sequence
+from dataclasses import replace
 from pathlib import Path
 from typing import Protocol, cast
 from urllib.parse import parse_qs, unquote, urlparse
 
 from mizzle.core.errors import DatabaseError, DataLossBlocked, MigrationError, MizzleError
 from mizzle.core.snapshot import Snapshot, empty_snapshot
-from mizzle.core.steps import CreateTable, Step
+from mizzle.core.steps import CreateTable, Statement, Step
 from mizzle.dialects.base import Connection, Dialect, Driver
 from mizzle.kit.codegen import render_schema_module, render_types_module
 from mizzle.kit.config import Config, load_config
@@ -614,8 +615,9 @@ def cmd_reset(config: Config, args: Args) -> int:
                 raise MigrationError(
                     f"reset failed and was rolled back; the database is unchanged: {exc}{hint}"
                 ) from exc
-            for migration in migrations[:first]:  # printed once they are committed
-                print(f"Applied {migration.name}")
+            if dialect.name == "postgresql":  # printed once they are committed
+                for migration in migrations[:first]:
+                    print(f"Applied {migration.name}")
             for done, migration in enumerate(migrations[first:], first):
                 try:
                     await rerun(migration)
@@ -631,6 +633,9 @@ def cmd_reset(config: Config, args: Args) -> int:
             return len(migrations)
 
     applied = asyncio.run(_with_driver(config, run))
+    if config.dialect_name == "sqlite":  # committed, all together, when the lock ends
+        for migration in migrations:
+            print(f"Applied {migration.name}")
     print(f"Reset: applied {applied} migration(s).")
     return 0
 
@@ -764,6 +769,15 @@ def cmd_push(config: Config, args: Args) -> int:
     return asyncio.run(_with_driver(config, run))
 
 
+def _pulled(config: Config, steps: Sequence[Step]) -> list[Statement]:
+    statements = config.dialect().render(steps)
+    if config.dialect_name != "sqlite":
+        return statements
+    from mizzle.dialects.sqlite.introspect import spell_carriage_returns
+
+    return [replace(s, sql=spell_carriage_returns(s.sql)) for s in statements]
+
+
 def cmd_pull(config: Config, args: Args) -> int:
     # A new project gets the pulled tables as its schema module. An existing schema module
     # is never overwritten (the result goes next to it, to compare and copy from), unless
@@ -831,7 +845,7 @@ def cmd_pull(config: Config, args: Args) -> int:
     print(f"Wrote {out} ({len(snapshot['tables'])} tables)")
     if update:
         snapshot["id"], snapshot["prev_id"] = str(uuid.uuid4()), previous["id"]
-        statements = config.dialect().render(steps)
+        statements = _pulled(config, steps)
         migration = directory.write(args.name or "pull", statements, snapshot, PULLED_HEADER)
         print(f"Recorded {migration.path} ({len(steps)} changes, already in the database)")
     if not directory.migrations():
@@ -843,7 +857,7 @@ def cmd_pull(config: Config, args: Args) -> int:
             f"{BASELINE}\n-- Pulled from an existing database. migrate records it as applied "
             "where these objects exist, and creates them on an empty database.\n"
         )
-        migration = directory.write("pull", config.dialect().render(steps), snapshot, header)
+        migration = directory.write("pull", _pulled(config, steps), snapshot, header)
         print(f"Created baseline {migration.path}")
     return 0
 

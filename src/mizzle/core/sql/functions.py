@@ -155,26 +155,25 @@ def _holds_dates(column: ColumnBase) -> bool:
 def operand_column(node: ExprBase) -> ColumnBase | None:
     """``column_of``, and for a date that no column gives (``current_date()``, a subquery's
     computed column) a date column: the driver would drop the time of a datetime next to it."""
-    column = column_of(node)
-    if column is not None or not _is_date(node):
+    if (column := column_of(node)) is not None:
         return column
     from mizzle.core.query.base import value_kind  # import cycle at module level
 
-    return _DATE if value_kind(node) in ("date", None) else None
+    kind = value_kind(node)
+    return _DATE if kind == "date" or (kind is None and _declared_date(node)) else None
 
 
-def _is_date(node: object) -> bool:
+def _declared_date(node: object) -> bool:
+    """Whether ``node`` is a date by ``c("day", date)`` of a query whose type is not known."""
     match node:
         case Nullable():
-            return _is_date(node.expr)
-        case Fragment(parts=("CURRENT_DATE",)) | Func(name="to_date", opaque=False):
-            return True
+            return _declared_date(node.expr)
+        case Over():
+            return _declared_date(node.func)
         case CteColumn():
-            return node.type_ is datetime.date or _is_date(node.cte.source_expression(node.name))
+            return node.type_ is datetime.date
         case Func(keeps_type=True) if node.name != "date_trunc":
-            return any(_is_date(arg) for arg in node.args)
-        case CaseBase():
-            return any(_is_date(value) for _, value in node.whens) or _is_date(node.default)
+            return all(map(_declared_date, type_args(node)))
         case _:
             return False
 
