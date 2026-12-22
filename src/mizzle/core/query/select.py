@@ -19,6 +19,7 @@ from mizzle.core.query.base import (
     Row,
     Runner,
     evolve,
+    output_types,
     row_decoder,
     table_columns,
     table_decoder,
@@ -106,12 +107,28 @@ class Cte(Node):
         return column_of(self.source_expression(name))
 
     def source_expression(self, name: str) -> ExprBase | None:
-        """Resolve an output back to the expression that supplies its value."""
+        """Resolve an output back to the expression that supplies its value, or for a UNION
+        one that has its type."""
         query = self.query
-        while isinstance(query, CompoundBase):
-            query = query.left  # output columns are named by the first query
+        if not isinstance(query, CompoundBase):
+            return self._output(query, name)[1]
+        # Kept on the CTE: a UNION of queries over another UNION asks once per query.
+        cache = cast("dict[str, ExprBase | None]", self.__dict__.setdefault("_unions", {}))
+        if name not in cache:
+            first = query.left
+            while isinstance(first, CompoundBase):
+                first = first.left  # output columns are named by the first query
+            index, found = self._output(first, name)
+            types = output_types(query) if found is not None else []
+            cache[name] = types[index] if index < len(types) else found
+        return cache[name]
+
+    @staticmethod
+    def _output(query: SelectBase | Returning[Table], name: str) -> tuple[int, ExprBase | None]:
+        """The position and expression of the output column ``name``."""
         if isinstance(query.projection, dict):
-            return query.projection.get(name)
+            found = query.projection.get(name)
+            return (0 if found is None else list(query.projection).index(name)), found
         slots: tuple[Slot, ...]
         if isinstance(query, Returning):
             slots = query.projection if query.projection is not None else (query.table,)
@@ -119,20 +136,22 @@ class Cte(Node):
             slots = query.slots()
         # Only the emitted SQL name identifies the result. An attribute or its
         # snake_case spelling can be a different column's explicit SQL name.
+        index = -1
         for slot in slots:
             columns = tuple(slot.__table__.columns.values()) if isinstance(slot, type) else (slot,)
             for item in columns:
+                index += 1
                 # CAST retains its input column's name but changes its decoder.
                 source: Node = item
                 while isinstance(source, Nullable | Cast):
                     source = source.expr
                 if isinstance(source, ColumnBase) and source.db_name(query.runner.casing) == name:
-                    return item
+                    return index, item
                 if isinstance(source, Over):
                     source = source.func
                 if isinstance(source, CteColumn | Func) and source.name == name:
-                    return item
-        return None
+                    return index, item
+        return 0, None
 
 
 def _hint_types(hint: object) -> list[type[object]] | None:
@@ -553,7 +572,19 @@ class CompoundBase(Node):
         first = self.left
         while isinstance(first, CompoundBase):
             first = first.left
-        return first.decoder()  # rows have the shape of the first query
+        # Rows have the shape of the first query, values the common type of all.
+        projection = first.projection
+        if projection is None:
+            return first.decoder()
+        types = iter(output_types(self))
+        if isinstance(projection, dict):
+            return evolve(first, projection=dict(zip(projection, types, strict=True))).decoder()
+        slots: list[Slot] = []
+        for slot in projection:
+            columns = len(table_columns(slot)) if isinstance(slot, type) else 1
+            typed = [next(types) for _ in range(columns)]
+            slots.append(slot if isinstance(slot, type) else typed[0])
+        return evolve(first, projection=tuple(slots)).decoder()
 
 
 @dataclass(frozen=True, eq=False)

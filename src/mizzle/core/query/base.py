@@ -14,7 +14,7 @@ from mizzle.core.errors import QueryError
 from mizzle.core.naming import Casing
 from mizzle.core.schema.column import ColumnBase
 from mizzle.core.schema.table import Table
-from mizzle.core.sql.functions import CaseBase, column_of, is_text, sql_type_of
+from mizzle.core.sql.functions import CaseBase, column_of, is_text, sql_type_of, type_args
 from mizzle.core.sql.nodes import (
     Between,
     BinaryOp,
@@ -22,6 +22,7 @@ from mizzle.core.sql.nodes import (
     Cast,
     CteColumn,
     Exists,
+    ExprBase,
     Fragment,
     Func,
     InList,
@@ -146,6 +147,7 @@ def _decimal(value: object) -> object:
 _CONVERTERS: dict[str, Converter] = {
     "bool": bool,
     "numeric": _decimal,
+    "float": lambda v: float(v) if isinstance(v, int) else v,  # greatest(integer, real)
     "date": lambda v: date.fromisoformat(v) if isinstance(v, str) else v,
     "timestamp": lambda v: datetime.fromisoformat(v) if isinstance(v, str) else v,
     "timestamptz": _utc,
@@ -154,7 +156,7 @@ _CONVERTERS: dict[str, Converter] = {
 }
 
 STAMPS = ("date", "timestamp", "timestamptz")  # a mix of them has the last one's type
-_NUMBERS = ("int", "numeric", "float")  # likewise
+NUMBERS = ("int", "numeric", "float")  # likewise
 _KINDS = {
     **dict.fromkeys(("smallint", "integer", "bigint"), "int"),
     **dict.fromkeys(("smallserial", "serial", "bigserial"), "int"),
@@ -167,18 +169,24 @@ _KINDS = {
 
 
 def _kind(sql_type: str | None) -> str | None:
-    return _KINDS.get(sql_type.partition("(")[0]) if sql_type is not None else None
+    if sql_type is None or sql_type.endswith("]"):  # numeric(5, 2)[] is not a number
+        return None
+    return _KINDS.get(sql_type.partition("(")[0])
 
 
-def _common_kind(nodes: Sequence[Node | None]) -> str | None:
+def column_kind(column: ColumnBase) -> str | None:
+    return None if column.enum is not None else _kind(column.sql_type)
+
+
+def common_kind(nodes: Sequence[Node | None]) -> str | None:
     """The kind of a CASE, COALESCE or arithmetic over ``nodes``; NULLs do not count."""
     typed = [n for n in nodes if n is not None and not (isinstance(n, Param) and n.value is None)]
     kinds = {value_kind(n) for n in typed}
     known = kinds - {None}
-    for family in (_NUMBERS, STAMPS):
+    for family in (NUMBERS, STAMPS):
         if known and known <= set(family):
             # An unknown number may be a float, which makes the result one.
-            unsure = family is _NUMBERS and None in kinds
+            unsure = family is NUMBERS and None in kinds and "float" not in known
             return None if unsure else max(known, key=lambda k: family.index(k or ""))
     return known.pop() if len(known) == 1 else None
 
@@ -193,12 +201,14 @@ def value_kind(node: Node) -> str | None:
             node = source
         else:
             node = node.expr if isinstance(node, Nullable) else node.func
+    if isinstance(node, Operation | CaseBase | Func):
+        return _computed_kind(node)
     if isinstance(node, PostfixOp):
         node = cast("PostfixOp[object]", node)
         return "json" if node.op in ("->", "#>") else "text" if is_text(node) else None
     column = node.column if isinstance(node, Param | Placeholder) else column_of(node)
     if column is not None:
-        return None if column.enum is not None else _kind(column.sql_type)
+        return column_kind(column)
     if isinstance(node, BinaryOp | Between | BoolOp | Exists | InList | Not | Postfix):
         return "bool"
     match node:
@@ -206,30 +216,71 @@ def value_kind(node: Node) -> str | None:
             return "json" if isinstance(node.value, dict | list) else _kind(sql_type_of(node.value))
         case Cast():
             return _kind(node.type)
-        case CaseBase():
-            return _common_kind([*(value for _, value in node.whens), node.default])
-        case Operation():
-            return _operation_kind(node)
-        case Func() if not node.opaque:
-            return _func_kind(node)
         case Fragment(parts=("CURRENT_TIMESTAMP",)):
             return "timestamptz"
         case Fragment(parts=("CURRENT_DATE",)):
             return "date"
         case _:
-            return _subquery_kind(node)
+            outputs = output_types(node)
+            return value_kind(outputs[0]) if len(outputs) == 1 else None
 
 
-def _subquery_kind(node: Node) -> str | None:
+def _computed_kind(node: Operation | CaseBase | Func) -> str | None:
+    """The kind, kept on the node: nested expressions ask for it at every level."""
+    todo = [node]
+    # The start of a long sum first, each term is one level deeper.
+    while isinstance(last := todo[-1], Operation) and isinstance(last.left, Operation):
+        if "_kind" in last.left.__dict__:
+            break
+        todo.append(last.left)
+    for item in reversed(todo):
+        cache: dict[str, object] = item.__dict__
+        if "_kind" in cache:
+            continue
+        if isinstance(item, Operation):
+            cache["_kind"] = _operation_kind(item)
+        elif isinstance(item, CaseBase):
+            cache["_kind"] = common_kind([*(value for _, value in item.whens), item.default])
+        else:
+            cache["_kind"] = None if item.opaque else _func_kind(item)
+    return cast("str | None", node.__dict__["_kind"])
+
+
+def output_rows(query: Node) -> list[list[ExprBase]]:
+    """The output columns of each SELECT of a UNION..., or of the one ``query`` is."""
     from mizzle.core.query.select import CompoundBase, SelectBase  # import cycle at module level
 
-    while isinstance(node, CompoundBase):
-        node = node.left
-    if not isinstance(node, SelectBase):
-        return None
-    projection = node.projection
-    slots = tuple(projection.values()) if isinstance(projection, dict) else node.slots()
-    return value_kind(slots[0]) if len(slots) == 1 and isinstance(slots[0], Node) else None
+    rows: list[list[ExprBase]] = []
+    stack = [query]
+    while stack:
+        part = stack.pop()
+        if isinstance(part, CompoundBase):
+            stack += (part.right, part.left)
+        elif isinstance(part, SelectBase):
+            rows.append(
+                [
+                    column
+                    for slot in part.slots()
+                    for column in (
+                        slot.__table__.columns.values() if isinstance(slot, type) else (slot,)
+                    )
+                ]
+            )
+    return rows
+
+
+def output_types(query: Node) -> list[ExprBase]:
+    """An expression with the type of each output column of ``query``."""
+    rows = output_rows(query)
+    return rows[0] if len(rows) == 1 else [_union_type(c) for c in zip(*rows, strict=False)]
+
+
+def _union_type(nodes: Sequence[ExprBase]) -> ExprBase:
+    kinds = {value_kind(node) for node in nodes}
+    if None in kinds or len(kinds) == 1:
+        return nodes[0]
+    # PostgreSQL finds the type of a UNION as that of a CASE.
+    return CaseBase(tuple((node, node) for node in nodes), None)
 
 
 def _operation_kind(node: Operation) -> str | None:
@@ -243,8 +294,8 @@ def _operation_kind(node: Operation) -> str | None:
         if other in STAMPS:
             return "timestamptz" if other == "timestamptz" else "timestamp"
         return other if other == "interval" else None
-    kind = _common_kind((node.left, node.right))
-    return kind if kind in _NUMBERS else None
+    kind = common_kind((node.left, node.right))
+    return kind if kind in NUMBERS else None
 
 
 def _func_kind(node: Func) -> str | None:
@@ -255,32 +306,35 @@ def _func_kind(node: Func) -> str | None:
             return "timestamptz"
         case "count" | "length" | "strpos" | "row_number" | "rank" | "dense_rank" | "ntile":
             return "int"
-        case "random":
+        case "random" | "percent_rank" | "cume_dist":
             return "float"
-        case "nullif":
-            return value_kind(node.args[0])
-        case "round" | "avg" if node.args:
-            if node.name == "round" and len(node.args) == 2:
-                return "numeric"
-            kind = value_kind(node.args[0])
-            # avg of an integer or numeric is numeric; of a float, a float.
-            return "numeric" if (kind, node.name) == ("int", "avg") else _round_kind(kind)
+        case "log":
+            return "numeric"
+        case "avg":  # of an integer or numeric it is numeric; of a float, a float
+            kind = common_kind(node.args)
+            return "numeric" if kind == "int" else kind
+        case "round" if len(node.args) == 2:
+            return "numeric"
+        case "round" | "ceil" | "floor" | "sign" | "sqrt" | "exp" | "ln" | "power":
+            kind = common_kind(node.args)
+            return "float" if kind == "int" else kind if kind in NUMBERS else None
         case "abs" | "mod" | "sum":
-            return _common_kind(node.args)
+            return common_kind(node.args)
+        case "array_agg" | "array_append" | "array_remove" | "array_cat" | "unnest" | "date_trunc":
+            column = column_of(node)
+            return None if column is None else column_kind(column)
         case _:
             if node.keeps_type:
-                return _common_kind(node.args)
+                return common_kind(type_args(node))
             return "text" if is_text(node) else None
 
 
-def _round_kind(kind: str | None) -> str | None:
-    return "float" if kind == "int" else kind if kind in _NUMBERS else None
-
-
 def _expression_converter(node: Node) -> Converter | None:
-    # Some drivers return integers and ISO strings for typed expressions.
     column = column_of(node)
-    return column.decoder if column is not None else _CONVERTERS.get(value_kind(node) or "")
+    if column is not None and (column is node or column.decoder is not None):
+        return column.decoder
+    # Some drivers return integers and ISO strings for typed expressions.
+    return _CONVERTERS.get(value_kind(node) or "")
 
 
 def value_decoder(index: int, node: Node) -> Callable[[Row], object]:

@@ -166,8 +166,9 @@ def test_avg_of_a_float_column_stays_a_float() -> None:
         n = numeric()
 
     # PostgreSQL returns float for avg(real/double); only int and numeric become Decimal.
-    assert _expression_converter(avg(Nums.r)) is None
-    assert _expression_converter(avg(Nums.d)) is None
+    for column in (Nums.r, Nums.d):
+        convert = _expression_converter(avg(column))
+        assert convert is not None and type(convert(1.5)) is float
     for column in (Nums.id, Nums.n):
         convert = _expression_converter(avg(column))
         assert convert is not None and convert(1.5) == Decimal("1.5")
