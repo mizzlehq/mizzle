@@ -46,6 +46,13 @@
 - Fixed: `GROUP BY` and `DISTINCT ON` of an expression with a placeholder.
 - Fixed on SQLite: `pull` of names with an emoji; `reset` said "Applied" for migrations it
   rolled back; a table that stops being `STRICT` asks before `ANY` columns change text.
+- Fixed: a savepoint in a `copy_to()` callback failed, and context variables were lost there.
+- Fixed: when no host fits `target_session_attrs`, `listen()` connects again and a replica
+  read goes to the primary.
+- Fixed: `pull` and `generate` do not depend on the date, interval and float settings of the
+  server, and keep the schema of names outside `public`.
+- Fixed: two uniques on the same columns, and names that clash with a serial's sequence or a
+  `NOT NULL` of PostgreSQL 18.
 - `mizzle format - --check` works.
 - After the update, the first `generate` on SQLite can rebuild a table or index whose
   expression mixes dates and timestamps, or integers and floats.
