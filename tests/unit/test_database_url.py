@@ -143,6 +143,15 @@ def test_a_service_file_may_name_the_certificate(
         monkeypatch.delenv(name, raising=False)
     assert _system_roots("postgresql:///db?service=prod&sslmode=verify-full") is False
     assert _system_roots("postgresql:///db?service=prod&sslrootcert=system") is True
+    for option in ("sslrootcert", "sslcert"):  # a file the URL itself names
+        with pytest.raises(ConnectionError, match=f"the {option} file '/no.crt' does not exist"):
+            _system_roots(f"postgresql:///db?service=prod&sslmode=verify-full&{option}=/no.crt")
+
+
+@pytest.mark.parametrize("option", ["port=5433", "host=other"])
+def test_a_host_and_an_option_for_it(option: str) -> None:
+    with pytest.raises(ConnectionError, match="option next to a host"):  # it was ignored
+        _prepare_url(f"postgresql://u:p@localhost/db?{option}", 5)
 
 
 @pytest.mark.parametrize(

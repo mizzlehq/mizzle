@@ -2,10 +2,12 @@
 
 import asyncio
 import gc
+import os
 import shutil
 import socket
 import ssl
 import subprocess
+import time
 from collections.abc import AsyncGenerator, Awaitable, Callable, Iterator
 from contextlib import suppress
 from contextvars import ContextVar
@@ -24,6 +26,7 @@ from mizzle import (
     DatabaseError,
     QueryError,
     QueryTimeout,
+    Reconnected,
     Table,
     sql,
 )
@@ -573,3 +576,82 @@ async def test_the_system_trust_store(
         server.close()
         for task in link.tasks:
             task.cancel()
+
+
+async def test_a_listener_read_with_short_timeouts_notices_a_dead_network(link: Proxy) -> None:
+    async with (
+        await Database.connect(link.url) as db,
+        db.listen("polled", keepalive=0.5) as events,
+    ):
+        for task in link.tasks:  # its connection goes silent; new ones work
+            task.cancel()
+        async with asyncio.timeout(10):
+            while True:
+                try:
+                    async with asyncio.timeout(0.1):
+                        event = await anext(events)
+                    break
+                except TimeoutError:
+                    pass
+        assert isinstance(event, Reconnected)
+
+
+async def test_a_copy_to_a_file_that_hangs_keeps_its_timeout(db: Database, tmp_path: Path) -> None:
+    fifo = tmp_path / "fifo"
+    os.mkfifo(fifo)
+    reader = await asyncio.to_thread(os.open, fifo, os.O_RDONLY | os.O_NONBLOCK)
+    began = time.monotonic()
+    try:
+        with pytest.raises(QueryTimeout):
+            await db.with_timeout(0.3).copy_to(MANY, fifo)
+        assert time.monotonic() - began < 3
+    finally:
+        os.close(reader)  # ends the write that hangs
+
+
+async def test_a_copy_to_output_cannot_use_its_transaction_in_a_child_task(db: Database) -> None:
+    async with asyncio.timeout(5), db.transaction() as tx:
+
+        async def output(_: bytes) -> None:
+            await asyncio.gather(tx.execute(sql("SELECT 1")))
+
+        with pytest.raises(QueryError, match="still running"):
+            await tx.copy_to(sql("SELECT 1"), output)
+        assert await tx.execute(sql("SELECT 1 AS one")) == [{"one": 1}]
+
+
+async def test_a_nested_copy_to_output_cannot_use_the_outer_transaction(pg_url: str) -> None:
+    async with (
+        asyncio.timeout(5),
+        await Database.connect(pg_url, pool_size=2) as db,
+        db.transaction() as tx,
+    ):
+
+        async def inner(_: bytes) -> None:
+            await tx.execute(sql("SELECT 1"))
+
+        async def outer(_: bytes) -> None:
+            await db.copy_to(sql("SELECT 1"), inner)
+
+        with pytest.raises(QueryError, match="still running"):
+            await tx.copy_to(sql("SELECT 1"), outer)
+
+
+async def test_a_listener_closed_during_its_check_ends_the_reader(link: Proxy) -> None:
+    async def read() -> str:
+        try:
+            await anext(events)
+        except asyncio.CancelledError:
+            return "cancelled"
+        except Exception as exc:
+            return type(exc).__name__
+        return "read"
+
+    async with await Database.connect(link.url) as db:
+        async with db.listen("closing", keepalive=0.5) as events:
+            for task in link.tasks:
+                task.cancel()
+            reader = asyncio.create_task(read())
+            await asyncio.sleep(0.8)  # the check runs now
+        async with asyncio.timeout(5):
+            assert await reader != "cancelled"

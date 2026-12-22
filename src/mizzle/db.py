@@ -28,6 +28,7 @@ from contextlib import (
     contextmanager,
     nullcontext,
 )
+from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from typing import Literal, Self, final, overload
 
@@ -123,6 +124,10 @@ class _Frame:
         self.rollbacks: list[_Hook] = []
 
 
+# The transactions whose copy_to() output runs here, or in a task the output started.
+_COPYING: ContextVar[tuple[_Tx, ...]] = ContextVar("mizzle_copying", default=())
+
+
 @final
 class _Tx:
     """The state a transaction's sessions (its views) share."""
@@ -132,7 +137,7 @@ class _Tx:
     def __init__(self) -> None:
         self.frames = [_Frame(None)]  # the transaction, then its open savepoints
         self.closed: str | None = None  # why statements are refused
-        self.copying: asyncio.Task[object] | None = None  # the task in copy_to()
+        self.copying = False  # copy_to() runs
 
 
 def _count_ok(value: object, minimum: int) -> bool:
@@ -539,7 +544,8 @@ class Session(QueryBuilder):
             try:
                 async with self._connection(read_only) as conn:
                     if self._conn is not None:
-                        self._tx.copying = asyncio.current_task()
+                        self._tx.copying = True
+                    copying = _COPYING.set((*_COPYING.get(), self._tx))
                     try:
                         return await conn.copy_out(
                             compiled.sql,
@@ -551,7 +557,8 @@ class Session(QueryBuilder):
                             session_safe=compiled.session_safe,
                         )
                     finally:
-                        self._tx.copying = None
+                        _COPYING.reset(copying)
+                        self._tx.copying = False
             except DbConnectionError as lost:
                 await self._after_lost_connection(compiled, False, lost)
                 raise
@@ -999,7 +1006,7 @@ class Session(QueryBuilder):
         tx = self._tx
         if tx.closed is not None:
             raise QueryError(tx.closed)
-        if tx.copying is not None and tx.copying is asyncio.current_task():
+        if tx.copying and tx in _COPYING.get():
             raise QueryError(_IN_OUTPUT)
         owner = tx.frames[-1].owner
         if owner is not None and owner is not asyncio.current_task():

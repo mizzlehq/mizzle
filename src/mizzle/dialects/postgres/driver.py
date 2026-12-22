@@ -18,7 +18,6 @@ from collections.abc import (
     Awaitable,
     Callable,
     Coroutine,
-    Generator,
     Iterable,
     Iterator,
     Mapping,
@@ -26,7 +25,7 @@ from collections.abc import (
     Set,
     ValuesView,
 )
-from contextlib import asynccontextmanager, contextmanager, suppress
+from contextlib import asynccontextmanager, suppress
 from decimal import Decimal
 from functools import partial
 from numbers import Integral, Real
@@ -543,17 +542,19 @@ def _answered(conn: asyncpg.Connection) -> bool:
     return False
 
 
-@contextmanager
-def _closing(file: BinaryIO) -> Generator[None]:
+@asynccontextmanager
+async def _closing(file: BinaryIO) -> AsyncGenerator[None]:
     """Close ``file`` at the end. Its error (a full disk) is raised, but never in place of a
-    cancel or of an error that came first."""
+    cancel or of an error that came first. In a thread: a write that hangs there (a dead
+    network disk) holds the file's lock, and after an error it is not waited for."""
     try:
         yield
     except BaseException:
-        with suppress(Exception):
-            file.close()
+        closed = asyncio.ensure_future(asyncio.to_thread(file.close))
+        closed.add_done_callback(lambda f: f.cancelled() or f.exception())
+        await asyncio.wait([closed], timeout=0.5)
         raise
-    file.close()
+    await asyncio.to_thread(file.close)
 
 
 @final
@@ -616,6 +617,9 @@ class PostgresConnection:
             tail = f"\nSQL: {sql}"
             error.args = (_hide_values(str(error).removesuffix(tail), sql, params) + tail,)
         return error
+
+    def has_on_connect(self) -> bool:
+        return isinstance(self._conn, _PoolConnection) and self._conn.has_on_connect()
 
     async def run_on_connect(self) -> None:
         """The pool's ``on_connect`` hook again: a ``RESET ALL`` undid what it had set. Without
@@ -1037,7 +1041,7 @@ class PostgresConnection:
     ) -> int:
         if isinstance(output, str | os.PathLike):
             file = await asyncio.to_thread(open, output, "wb")
-            with _closing(file):
+            async with _closing(file):
                 return await self.copy_out(
                     sql, params, file, format, header, timeout, session_safe=session_safe
                 )
@@ -1473,6 +1477,8 @@ def _malformed(url: str, exc: Exception) -> DbConnectionError:
     quotes pieces of the URL, so it is shown only for a URL with no user name or password
     in it: masking pieces of a password in it missed some (R5-1, R6-4). A bad query option
     (``?sslmode=bogus``) is named, without its value or the parser's message (R9-4)."""
+    if missing := re.match(r"root certificate file .* does not exist", str(exc)):
+        return _bad_tls(missing[0])
     if option := _bad_option(url, str(exc)):
         detail = f"invalid {option} option"
     elif str(exc).startswith("could not match"):  # "... 3 port numbers to 2 hosts"
@@ -1554,6 +1560,8 @@ def _prepare_url(url: str, connect_timeout: float) -> tuple[str, float | None]:
             limit = int(value) or None
         elif key == "port" and not all(map(_port_ok, value.split(","))):
             raise _bad_url("invalid port option")
+        elif key in ("host", "port") and hosts:  # asyncpg ignored it: a wrong server
+            raise _bad_url(f"it has a {key} option next to a host: write one host:port")
         elif key in _SECURITY_OPTIONS:
             if value not in _SECURITY_OPTIONS[key]:
                 raise _unsupported(key)
@@ -1646,14 +1654,13 @@ def _system_roots(url: str) -> bool:
         return True
     if mode not in ("require", "verify-ca", "verify-full"):
         return False
-    if options.get("service"):  # not PGSERVICE: asyncpg does not read a file for that
-        return False  # the service file may name the certificates
     files = {key: options.get(key) for key in ("sslcrl", "sslcert", "sslkey")}
     files["sslrootcert"] = root
     for option, path in files.items():
         if path and not (os.path.isfile(path) and os.access(path, os.R_OK)):
             raise _bad_tls(f"the {option} file {path!r} does not exist or cannot be read")
-    if not root and mode != "require":
+    # The service file may name the certificates (not PGSERVICE's: asyncpg does not read it).
+    if not root and mode != "require" and not options.get("service"):
         default = os.path.expanduser("~/.postgresql/root.crt")
         if not os.path.isfile(default):
             raise _bad_tls(
@@ -1819,9 +1826,12 @@ class _Listener[T]:
         self._lost = False
         self._overflow = False
         self._closed = False
+        self._heard = 0.0  # when the server last gave a sign of life
+        self._probing: asyncio.Task[None] | None = None
 
     async def start(self) -> None:
         self._conn = await self._listen()
+        self._heard = time.monotonic()
 
     async def _listen(self) -> asyncpg.Connection:
         conn, limit = await self._open_connection()  # its connect_timeout holds here too
@@ -1887,6 +1897,7 @@ class _Listener[T]:
             self._overflow = True
         else:
             self._queue.append((channel, str(payload), pid))
+        self._heard = time.monotonic()
         self._wake.set()
 
     def _on_lost(self, conn: object, /) -> None:
@@ -1913,19 +1924,26 @@ class _Listener[T]:
                 await self._reconnect()
                 return Reconnected()
             self._wake.clear()
+            # The quiet time and the check go on while a caller reads with short timeouts.
+            quiet = time.monotonic() - self._heard
             try:
-                await asyncio.wait_for(self._wake.wait(), self._keepalive)
+                await asyncio.wait_for(self._wake.wait(), max(0.0, self._keepalive - quiet))
             except TimeoutError:
-                await self._probe()
+                if self._probing is None:
+                    self._probing = asyncio.create_task(self._probe())
+                await asyncio.wait([self._probing])  # close() may cancel it
 
     async def _probe(self) -> None:
         conn = self._conn
-        if conn is None:
-            return
         try:
-            await conn.execute("SELECT 1", timeout=self._keepalive)
+            if conn is not None:
+                await conn.execute("SELECT 1", timeout=self._keepalive)
         except Exception:
-            self._lost = True
+            if conn is self._conn:
+                self._lost = True
+        finally:
+            self._heard = time.monotonic()
+            self._probing = None
 
     async def _reconnect(self) -> None:
         old, self._conn = self._conn, None
@@ -1948,6 +1966,7 @@ class _Listener[T]:
                     raise _listener_closed()
                 self._conn = conn
                 self._lost = False
+                self._heard = time.monotonic()
                 return
             await asyncio.sleep(delay)
             delay = min(delay * 2, 10.0)
@@ -1955,6 +1974,8 @@ class _Listener[T]:
     async def close(self) -> None:
         self._closed = True
         self._wake.set()
+        if self._probing is not None:
+            self._probing.cancel()
         conn, self._conn = self._conn, None
         if conn is None:
             return
