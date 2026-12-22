@@ -180,6 +180,44 @@ class Snapshot(TypedDict):
     views: NotRequired[dict[str, ViewSnap]]  # "schema.name" -> view
 
 
+def repeated_uniques(table: TableSnap) -> list[UniqueSnap]:
+    """The unique constraints on the same columns as the primary key or an earlier one. In
+    CREATE TABLE PostgreSQL merges such a one into the first, without a word."""
+    pk = table["primary_key"]
+    seen = [pk["columns"]] if pk else []
+    out: list[UniqueSnap] = []
+    for unique in table["uniques"].values():
+        if unique["columns"] in seen:
+            out.append(unique)
+        seen.append(unique["columns"])
+    return out
+
+
+def constraint_names(table: TableSnap) -> list[tuple[str, str]]:
+    """``(name, kind)`` of each constraint of a table: they share one name space."""
+    pk = table["primary_key"]
+    return [
+        *([(pk["name"], "primary key")] if pk else []),
+        *((n, "unique constraint") for n in table["uniques"]),
+        *((n, "check") for n in table["checks"]),
+        *((n, "foreign key") for n in table["foreign_keys"]),
+    ]
+
+
+def not_null_name(table: TableSnap, column: str) -> str | None:
+    """PostgreSQL 18 makes a constraint of each NOT NULL and names it
+    ``table_column_not_null``. The name to give it when the table has another constraint of
+    that name, else None."""
+    names = dict(constraint_names(table))
+    name = f"{table['name']}_{column}_not_null"
+    if name not in names:
+        return None
+    n = 1
+    while f"{name}{n}" in names:
+        n += 1
+    return f"{name}{n}"
+
+
 def key(schema: str, name: str) -> str:
     return f"{schema}.{name}"
 

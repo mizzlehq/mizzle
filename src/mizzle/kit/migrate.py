@@ -116,13 +116,13 @@ async def apply_statements(
 
 
 # What a connection's session has set for itself (Database's on_connect...): RESET undoes it
-# too. Settings from the URL and server_settings are what RESET goes back to. The role is
-# last: it may not be allowed to set the others.
+# too. Settings from the URL and server_settings are what RESET goes back to. The user and
+# its role are last: they may not be allowed to set the others (and a new user has no role).
 _SESSION = f"""
 SELECT name, setting FROM (
-  SELECT 0 AS part, 'session_authorization' AS name, session_user::pg_catalog.text AS setting
+  SELECT 0 AS part, name, setting FROM pg_catalog.pg_settings WHERE source {EQ} 'session'
   UNION ALL
-  SELECT 1, name, setting FROM pg_catalog.pg_settings WHERE source {EQ} 'session'
+  SELECT 1, 'session_authorization', session_user::pg_catalog.text
   UNION ALL
   SELECT 2, 'role', pg_catalog.current_setting('role')
 ) s ORDER BY part
@@ -145,6 +145,12 @@ async def restore_session(conn: Connection, settings: list[tuple[object, ...]]) 
     await conn.execute("RESET SESSION AUTHORIZATION; RESET ROLE; RESET ALL", [])
     if isinstance(conn, PostgresConnection):
         await conn.run_on_connect()
+        now = await session_settings(conn)
+        if now == settings:
+            return
+        # Not those the hook has set again: only the role it was in then may be able to.
+        settings = [row for row in settings[:-2] if row not in now] + settings[-2:]
+        await conn.execute("RESET SESSION AUTHORIZATION; RESET ROLE", [])
     for row in settings:
         await conn.execute("SELECT pg_catalog.set_config($1, $2, false)", list(row))
 
@@ -182,6 +188,17 @@ WHERE NOT i.indisvalid AND ic.relkind {EQ} 'i' ORDER BY 1, 2, 3
 """
 
 
+def _names_index(tokens: list[str], i: int) -> bool | None:
+    """Whether token ``i`` is where ``ATTACH PARTITION`` names an index (True), or ``CREATE
+    INDEX`` or ``USING INDEX`` does (False); else None."""
+    i -= 2 if tokens[i - 1] == "." else 0
+    while tokens[i - 1] in ("concurrently", "if", "not", "exists"):
+        i -= 1
+    if tokens[i - 1] == "index":
+        return False
+    return True if tokens[i - 2 : i] == ["attach", "partition"] else None
+
+
 async def _refuse_invalid_indexes(conn: Connection, statements: list[Statement]) -> None:
     """``CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS`` does nothing when an earlier try
     failed and left the index INVALID: recording it left the table without its uniqueness."""
@@ -194,24 +211,34 @@ async def _refuse_invalid_indexes(conn: Connection, statements: list[Statement])
 
     sets_path = any("search_path" in s.sql.lower() for s in statements)
     parts = [
-        ["", "", *map(name, expression_tokens(part)), ""]
+        ["", "", *expression_tokens(part), ""]
         for s in statements
         for part in split_statements(s.sql)
     ]
+    # Each index a CREATE or ALTER statement names, by its place in the statement: any other
+    # word (a column of the index's name) is not one.
+    named = [
+        (list(map(name, tokens)), i, attached)
+        for tokens in parts
+        if tokens[2] in ("create", "alter")
+        for i in range(2, len(tokens) - 1)
+        if (attached := _names_index(tokens, i)) is not None
+    ]
 
     def names(schema: str, index: str, table: str, visible: bool) -> bool:
-        """Whether one statement names the index and its table: with the table's schema, or
-        without one when the search path finds the table (a table in another schema can have
-        the same names)."""
+        """Whether a statement names the index and its table (ATTACH PARTITION only the
+        index): with the schema, or without one when the search path finds the table (a table
+        in another schema can have the same names)."""
         visible = visible or sets_path  # it may have found the table when the statement ran
-        for tokens in parts:
-            if index in tokens:
-                for i, token in enumerate(tokens):
-                    if token == table and (
-                        tokens[i - 2] == schema if tokens[i - 1] == "." else visible
-                    ):
-                        return True
-        return False
+        return any(
+            tokens[at] == index
+            and any(
+                token == (index if attached else table)
+                and (tokens[i - 2] == schema if tokens[i - 1] == "." else visible)
+                for i, token in enumerate(tokens)
+            )
+            for tokens, at, attached in named
+        )
 
     bad = [
         f"{schema}.{index} on {schema}.{table}"

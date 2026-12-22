@@ -249,6 +249,7 @@ class AddColumn(Step):
     schema: str
     table: str
     column: ColumnSnap
+    not_null_name: str | None = None  # when PostgreSQL's own is taken
 
     @property
     @override

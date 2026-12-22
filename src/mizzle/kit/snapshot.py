@@ -40,6 +40,7 @@ from mizzle.core.snapshot import (
     UniqueSnap,
     ViewSnap,
     check_schema_name,
+    constraint_names,
     empty_snapshot,
     key,
     sequence_defaults,
@@ -243,7 +244,8 @@ def build_snapshot(
                     if constraint.enabled or constraint.force:
                         snap["rls"] = RlsSnap(enabled=constraint.enabled, force=constraint.force)
 
-        if pk := snap["primary_key"]:  # CREATE TABLE drops a UNIQUE that repeats the key
+        # CREATE TABLE drops a UNIQUE that repeats the key, so diff() ignores one too.
+        if pk := snap["primary_key"]:
             snap["uniques"] = {
                 n: u for n, u in snap["uniques"].items() if u["columns"] != pk["columns"]
             }
@@ -298,6 +300,14 @@ def _check_shared_names(snapshot: Snapshot) -> None:
         pk = table["primary_key"]
         for name in [*table["uniques"], *([pk["name"]] if pk else [])]:
             claim(table["schema"], name, f"a key of {table['name']}")
+        kinds: dict[str, str] = {}
+        for name, kind in constraint_names(table):
+            if name in kinds:
+                raise SchemaError(
+                    f"{table['name']}: a {kinds[name]} and a {kind} are both named {name!r}; "
+                    "PostgreSQL needs a name for each: rename one"
+                )
+            kinds[name] = kind
 
 
 def _check_name_lengths(snapshot: Snapshot, dialect: Dialect) -> None:

@@ -23,6 +23,8 @@ from mizzle.core.snapshot import (
     TableSnap,
     UniqueSnap,
     keyword_default,
+    not_null_name,
+    repeated_uniques,
     sequence_defaults,
 )
 from mizzle.core.sql.nodes import Node
@@ -90,6 +92,34 @@ EQ = "OPERATOR(pg_catalog.=)"
 NE = "OPERATOR(pg_catalog.<>)"
 REGCLASS = "::pg_catalog.regclass"
 PG_CLASS = "'pg_catalog.pg_class'::pg_catalog.regclass"
+
+# Settings that change how the server prints a constant, at values that lose nothing and that
+# every session reads the same.
+PRINTED = {
+    "DateStyle": "ISO",
+    "IntervalStyle": "postgres",
+    "extra_float_digits": "1",
+    "bytea_output": "hex",
+}
+# In a DO block that reads expressions back to run them again: set PRINTED, and undo it. Not
+# IntervalStyle: it changes how the user's SQL is read, and the session reads what it prints.
+_IN_BLOCK = {n: v for n, v in PRINTED.items() if n != "IntervalStyle"}
+_PRINTED_NAMES = f"'{{{','.join(_IN_BLOCK)}}}'::pg_catalog.text[]"
+_WAS = (
+    "was pg_catalog.text[] := ARRAY(SELECT pg_catalog.current_setting(n) "
+    f"FROM pg_catalog.unnest({_PRINTED_NAMES}) n); "
+)
+
+
+def _set_printed(values: str) -> str:
+    return (
+        "PERFORM pg_catalog.set_config(s.n, s.v, true) FROM "
+        f"ROWS FROM (pg_catalog.unnest({_PRINTED_NAMES}), pg_catalog.unnest({values})) s(n, v);\n"
+    )
+
+
+_PIN = _set_printed(f"'{{{','.join(_IN_BLOCK.values())}}}'::pg_catalog.text[]")
+_UNPIN = _set_printed("was")
 
 SERIAL_TYPES = {"serial": "integer", "bigserial": "bigint", "smallserial": "smallint"}
 
@@ -537,7 +567,8 @@ def _sequence_options(new: IdentitySnap, old: IdentitySnap | None, sql_type: str
     return parts
 
 
-def column_definition(column: ColumnSnap) -> str:
+def column_definition(column: ColumnSnap, not_null: str | None = None) -> str:
+    """``not_null``: a name for the NOT NULL constraint (servers before 18 ignore it)."""
     parts = [quote(column["name"]), column["type"]]
     if collation := column.get("collation"):
         parts.append(f"COLLATE {quote_collation(collation)}")
@@ -547,7 +578,7 @@ def column_definition(column: ColumnSnap) -> str:
     if identity := column.get("identity"):
         parts.append(_identity(identity, column["type"]))
     if column["not_null"]:
-        parts.append("NOT NULL")
+        parts.append(f"CONSTRAINT {quote(not_null)} NOT NULL" if not_null else "NOT NULL")
     if column["default"] is not None:
         parts.append(f"DEFAULT {default_sql(column['default'])}")
     return " ".join(parts)
@@ -597,7 +628,8 @@ def _deferred(snap: Mapping[str, object]) -> str:
 
 
 def _create_table(table: TableSnap) -> str:
-    lines = [column_definition(c) for c in table["columns"].values()]
+    lines = [column_definition(c, not_null_name(table, n)) for n, c in table["columns"].items()]
+    repeated = repeated_uniques(table)  # CREATE TABLE would leave them out
     if pk := table["primary_key"]:
         lines.append(
             f"CONSTRAINT {quote(pk['name'])} PRIMARY KEY ({_columns(pk['columns'])}){_deferred(pk)}"
@@ -606,6 +638,7 @@ def _create_table(table: TableSnap) -> str:
         f"CONSTRAINT {quote(u['name'])} {_unique_fragment(u)}({_columns(u['columns'])})"
         f"{_deferred(u)}"
         for u in table["uniques"].values()
+        if u not in repeated
     ]
     lines += [
         f"CONSTRAINT {quote(c['name'])} CHECK ({c['expression']})"
@@ -617,6 +650,8 @@ def _create_table(table: TableSnap) -> str:
     text = f"{kind} {qualified(table['schema'], table['name'])} (\n    {body}\n)"
     if options := table.get("options"):
         text += " WITH (" + ", ".join(_storage_option(k, v) for k, v in options.items()) + ")"
+    for unique in repeated:
+        text += f";\n{render_step(AddUnique(table['schema'], table['name'], unique)).sql}"
     return text
 
 
@@ -817,8 +852,10 @@ def _set_expression(step: AlterColumnGenerated, new: GeneratedSnap) -> str:
     rel, att = literal(table), literal(step.column)
     reg = f"{rel}{REGCLASS}"
     return (
-        "DO $mizzle$ DECLARE defs pg_catalog.text[]; refs pg_catalog.text[]; "
+        f"DO $mizzle$ DECLARE {_WAS}defs pg_catalog.text[]; refs pg_catalog.text[]; "
         "def pg_catalog.text; r record; note pg_catalog.text; BEGIN\n"
+        # SET EXPRESSION prints the column's checks and reads them again too.
+        f"{_PIN}"
         "IF pg_catalog.current_setting('server_version_num')::int "
         "OPERATOR(pg_catalog.>=) 170000 THEN\n"
         f"  EXECUTE {literal(set_expression)};\n"
@@ -870,7 +907,7 @@ def _set_expression(step: AlterColumnGenerated, new: GeneratedSnap) -> str:
         f"{rel}, {att}, note); END IF;\n"
         "  FOREACH def IN ARRAY coalesce(defs, '{}') LOOP EXECUTE def; END LOOP;\n"
         "  FOREACH def IN ARRAY coalesce(refs, '{}') LOOP EXECUTE def; END LOOP;\n"
-        "END IF; END $mizzle$"
+        f"END IF;\n{_UNPIN}END $mizzle$"
     )
 
 
@@ -954,8 +991,8 @@ def render_step(step: Step) -> Statement:
                     "SET (" + ", ".join(_storage_option(k, v) for k, v in set_options.items()) + ")"
                 )
             return alter(schema, table, ", ".join(actions))
-        case AddColumn(schema=schema, table=table, column=column):
-            return alter(schema, table, f"ADD COLUMN {column_definition(column)}")
+        case AddColumn(schema=schema, table=table, column=column, not_null_name=name):
+            return alter(schema, table, f"ADD COLUMN {column_definition(column, name)}")
         case DropColumn(schema=schema, table=table, name=name):
             return alter(schema, table, f"DROP COLUMN {quote(name)}")
         case RenameColumn(schema=schema, table=table, old=old, new=new):
@@ -1091,7 +1128,7 @@ def _save_grants(name: str) -> str:
         "ELSE pg_catalog.quote_ident(pg_catalog.pg_get_userbyid(g.grantee)) END"
     )
     return (
-        "DO $mizzle$ BEGIN\n"
+        f"DO $mizzle$ DECLARE {_WAS}BEGIN\n"
         # PostgreSQL has no statement to disable a view's trigger or rule (only a catalog
         # edit does it): it would come back enabled, so stop before the view is dropped (K6-11).
         f"IF EXISTS (SELECT 1 FROM pg_catalog.pg_trigger WHERE tgrelid {EQ} {reg} "
@@ -1134,6 +1171,7 @@ def _save_grants(name: str) -> str:
         "FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_description d "
         f"ON d.objoid {EQ} a.attrelid AND d.classoid {EQ} {PG_CLASS} "
         f"AND d.objsubid {EQ} a.attnum WHERE a.attrelid {EQ} {reg};\n"
+        f"{_PIN}"
         f"INSERT INTO {_SAVED_SQL} (rel, col, stmt) SELECT {rel}, a.attname, "
         f"pg_catalog.format('ALTER VIEW %s ALTER COLUMN %I SET DEFAULT %s', {rel}, a.attname, "
         "pg_catalog.pg_get_expr(d.adbin, d.adrelid)) FROM pg_catalog.pg_attrdef d "
@@ -1145,7 +1183,7 @@ def _save_grants(name: str) -> str:
         f"INSERT INTO {_SAVED_SQL} (rel, col, stmt) SELECT {rel}, NULL, "
         "pg_catalog.rtrim(pg_catalog.pg_get_ruledef(r.oid), ';') FROM pg_catalog.pg_rewrite r "
         f"WHERE r.ev_class {EQ} {reg} AND r.rulename {NE} '_RETURN';\n"
-        "END $mizzle$"
+        f"{_UNPIN}END $mizzle$"
     )
 
 
