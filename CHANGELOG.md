@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.4.5
 
 - SQLite before 3.39: `migrate`, `push` and `reset` work again. In 0.4.4 they stopped with
   "a GROUP BY clause is required before HAVING".
