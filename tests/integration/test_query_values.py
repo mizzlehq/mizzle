@@ -240,6 +240,14 @@ async def test_a_date_mixed_with_a_declared_datetime(db: Database) -> None:
     assert await db.select(gt(mixed, dt.datetime(2024, 1, 1, 12))).from_(Things) == [(True,)]
 
 
+async def test_a_date_mixed_with_a_nested_datetime(db: Database) -> None:
+    await db.insert(Things).values(id=1, day=dt.date(2024, 1, 1))
+    at = coalesce(*(func[dt.datetime]("timezone", "UTC", now()) for _ in range(2)))
+    for day in (typing.cast(Expr[dt.datetime], Things.day), current_date()):
+        mixed = greatest(typing.cast(Expr[dt.datetime], day), at)
+        assert await db.select(gt(mixed, dt.datetime(2024, 1, 1, 12))).from_(Things) == [(True,)]
+
+
 async def test_a_number_mixed_with_a_declared_float(db: Database) -> None:
     await db.insert(Things).values(id=2)
     whole = typing.cast(Expr[float], Things.id)

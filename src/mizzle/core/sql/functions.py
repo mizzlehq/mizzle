@@ -179,8 +179,16 @@ def _declared_date(node: object) -> bool:
 
 
 def declared_datetime(node: object) -> bool:
-    """Whether the user declared ``node`` as a datetime."""
-    return declared(node, datetime.datetime)
+    """Whether the user declared ``node``, or a part that decides its type, as a datetime."""
+    while isinstance(node, Nullable | Over):
+        node = node.expr if isinstance(node, Nullable) else node.func
+    if declared(node, datetime.datetime):
+        return True
+    if isinstance(node, CaseBase):
+        return any(map(declared_datetime, (*(v for _, v in node.whens), node.default)))
+    return (
+        isinstance(node, Func) and node.keeps_type and any(map(declared_datetime, type_args(node)))
+    )
 
 
 def declared(node: object, kind: type) -> bool:
