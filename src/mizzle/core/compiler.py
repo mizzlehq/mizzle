@@ -232,7 +232,9 @@ def _name(column: ColumnBase) -> str:
 
 
 def _group_items(node: SelectBase) -> Iterator[Node]:
-    """The expressions of DISTINCT ON and GROUP BY, also those inside ROLLUP and co."""
+    """The expressions of DISTINCT, DISTINCT ON and GROUP BY, also those inside ROLLUP and co."""
+    if node.distinct_:
+        yield from (e for e in node.slots() if isinstance(e, Node))
     yield from node.distinct_on_
     for item in node.group_by_:
         if isinstance(item, Rollup | Cube):
@@ -1277,6 +1279,14 @@ class Compiler:
         return not query.ctes or id(query) in self._lifted
 
     def visit_CompoundBase(self, node: CompoundBase) -> str:
+        # Its ORDER BY names its own columns: not the text of an outer GROUP BY expression.
+        grouped, self._grouped = self._grouped, {}
+        try:
+            return self._set_operation(node)
+        finally:
+            self._grouped = grouped
+
+    def _set_operation(self, node: CompoundBase) -> str:
         from mizzle.core.query.select import CompoundBase  # import cycle at module level
 
         first: SelectBase | CompoundBase = node
@@ -1403,7 +1413,12 @@ class Compiler:
     def _select_body(self, node: SelectBase) -> str:
         if node.lock is not None:
             self._locking = True
-        self._grouped = {id(e): {} for e in _group_items(node) if not isinstance(e, ColumnBase)}
+        self._grouped = {}
+        for e in _group_items(node):
+            while isinstance(e, Nullable):  # its expression may stand elsewhere without it
+                e = e.expr
+            if not isinstance(e, ColumnBase):
+                self._grouped[id(e)] = {}
         # Clauses are emitted strictly left to right so $n numbering follows the text.
         parts: list[str] = []
         if node.distinct_ and node.distinct_on_:

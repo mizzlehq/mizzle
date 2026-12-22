@@ -156,8 +156,8 @@ def round_value(value: Value, digits: int | None, source: str) -> Value:
     places = max(-400, min(400, digits or 0))
     rounded = exact.quantize(Decimal(1).scaleb(-places), ROUND_HALF_UP, Context(prec=1000))
     number = float(rounded) + 0.0  # numeric has no -0
-    if number != rounded and isinstance(value, int) and -(2**63) <= rounded < 2**63:
-        return int(rounded)  # a REAL cannot hold it
+    if isinstance(value, int) and abs(rounded) > 2**53 and -(2**63) <= rounded < 2**63:
+        return int(rounded)  # a REAL cannot hold it, or reads back with fewer digits
     return number
 
 

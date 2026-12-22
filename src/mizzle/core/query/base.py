@@ -14,7 +14,14 @@ from mizzle.core.errors import QueryError
 from mizzle.core.naming import Casing
 from mizzle.core.schema.column import ColumnBase
 from mizzle.core.schema.table import Table
-from mizzle.core.sql.functions import CaseBase, column_of, is_text, sql_type_of, type_args
+from mizzle.core.sql.functions import (
+    CaseBase,
+    column_of,
+    declared_datetime,
+    is_text,
+    sql_type_of,
+    type_args,
+)
 from mizzle.core.sql.nodes import (
     Between,
     BinaryOp,
@@ -189,10 +196,12 @@ def common_kind(nodes: Sequence[Node | None]) -> str | None:
     for family in (NUMBERS, STAMPS):
         if known and known <= set(family):
             kind = max(known, key=lambda k: family.index(k or ""))
-            # An unknown number may be a float, which makes the result one; next to a date,
-            # it may be a timestamp.
-            unsure = kind == "date" if family is STAMPS else kind != "float"
-            return None if unsure and None in kinds else kind
+            if family is NUMBERS:  # an unknown number may be a float, which makes it one
+                return None if kind != "float" and None in kinds else kind
+            # Next to an unknown expression a date stays a date: without a kind, SQLite
+            # compared it as text and PostgreSQL's driver dropped the time of a datetime.
+            timed = kind == "date" and any(map(declared_datetime, typed))
+            return "timestamp" if timed else kind
     return known.pop() if len(known) == 1 else None
 
 
@@ -302,6 +311,8 @@ def _operation_kind(node: Operation) -> str | None:
         if other in STAMPS:
             return "timestamptz" if other == "timestamptz" else "timestamp"
         return other if other == "interval" else None
+    if (left, right, node.op) in (("date", "int", "+"), ("date", "int", "-"), ("int", "date", "+")):
+        return "date"
     kind = common_kind((node.left, node.right))
     return kind if kind in NUMBERS else None
 

@@ -178,6 +178,22 @@ def _declared_date(node: object) -> bool:
             return False
 
 
+def declared_datetime(node: object) -> bool:
+    """Whether the user declared ``node`` as a datetime: ``func[datetime](...)`` or
+    ``c("at", datetime)``."""
+    while isinstance(node, Nullable | Over):
+        node = node.expr if isinstance(node, Nullable) else node.func
+    if isinstance(node, CteColumn):
+        return node.type_ is datetime.datetime
+    return _declared_as(node, datetime.datetime)
+
+
+def _declared_as(node: object, kind: type) -> bool:
+    """Whether ``node`` is a ``func[kind](...)`` or ``func[kind | None](...)``."""
+    declared: object = getattr(node, "__orig_class__", None)
+    return declared is not None and get_args(declared)[:1] in ((kind,), (kind | None,))
+
+
 def column_of(node: object) -> ColumnBase | None:
     """The column whose type ``node`` has, if known. It encodes values used next to
     ``node`` and decodes ``node``'s value when selected (e.g. back into an enum)."""
@@ -249,9 +265,7 @@ def is_text(node: object) -> bool:
         case PostfixOp(op="COLLATE"):
             return is_text(node.item)
         case func():  # func[str](...): the declared type
-            kind: object = getattr(_cast(object, node), "__orig_class__", None)
-            declared = kind is not None and get_args(kind)[:1] in ((str,), (str | None,))
-            return declared or node.name in _TEXT_FUNCS
+            return _declared_as(_cast(object, node), str) or node.name in _TEXT_FUNCS
         case Func(keeps_type=False):
             return node.name in _TEXT_FUNCS
         case Func():

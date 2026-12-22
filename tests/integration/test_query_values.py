@@ -6,6 +6,7 @@ from collections.abc import AsyncGenerator
 from dataclasses import dataclass
 
 import pytest
+from asyncpg import Point
 from pydantic import BaseModel
 
 from mizzle import (
@@ -20,6 +21,7 @@ from mizzle import (
     current_date,
     date_trunc,
     eq,
+    func,
     greatest,
     gt,
     in_,
@@ -213,6 +215,36 @@ async def test_a_grouped_expression_with_a_placeholder(db: Database) -> None:
     raw = sql("coalesce(day, {})", placeholder("d"))
     by_raw = db.select(raw, count()).from_(Things).group_by(raw).order_by(raw).prepare()
     assert len(await by_raw.execute(d=dt.date(2020, 1, 1))) == 2
+
+
+async def test_days_added_to_a_date_refuse_a_datetime(db: Database) -> None:
+    await db.insert(Things).values(id=1, day=dt.date(2024, 1, 1))
+    due = Things.day + (Things.id - 1)  # pyright: ignore[reportOperatorIssue]
+    rows = db.select(due).from_(Things).where(eq(due, dt.date(2024, 1, 1)))
+    assert await rows == [(dt.date(2024, 1, 1),)]
+    larger = func[dt.date]("date_larger", Things.day, Things.day)
+    for day in (due, coalesce(due, current_date()), greatest(to_date("2020", "YYYY"), larger)):
+        with pytest.raises(QueryError, match="expects date"):  # its time was dropped
+            await db.select(Things.id).from_(Things).where(eq(day, dt.datetime(2024, 1, 1, 12)))
+
+
+async def test_a_date_mixed_with_a_declared_datetime(db: Database) -> None:
+    await db.insert(Things).values(id=1, day=dt.date(2024, 1, 1))
+    at = func[dt.datetime]("timezone", "UTC", now())
+    mixed = greatest(Things.day, at)  # pyright: ignore[reportArgumentType, reportCallIssue]
+    assert await db.select(gt(mixed, dt.datetime(2024, 1, 1, 12))).from_(Things) == [(True,)]
+
+
+def test_custom_type_that_pydantic_does_not_know() -> None:
+    class Spots(Table, name="qv_spots"):
+        at = custom("point", py_type=Point | None)  # pyright: ignore[reportArgumentType]
+        path = custom("point[]", py_type=list[Point])
+        days = custom("date[]", py_type=list[dt.date])
+
+    model = insert_model(Spots)
+    days = [dt.date(2024, 1, 1), None]  # any PostgreSQL array can hold NULL
+    row = {"at": Point(1, 2), "path": [Point(1, 2)], "days": days}
+    assert model.model_validate(row).model_dump() == row
 
 
 def test_custom_type_parameters_reach_the_model() -> None:

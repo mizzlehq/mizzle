@@ -121,7 +121,10 @@ def _scalar(value: object) -> object:
             raise QueryError("SQLite cannot hold NaN")
         case datetime.datetime():
             if value.utcoffset() is not None:
-                value = value.astimezone(datetime.UTC)
+                try:
+                    value = value.astimezone(datetime.UTC)
+                except OverflowError:
+                    raise QueryError(f"{value} is outside the years 1 to 9999 in UTC") from None
             return value.replace(tzinfo=None).isoformat(" ")
         case datetime.date():
             return value.isoformat()

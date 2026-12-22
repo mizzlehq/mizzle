@@ -31,6 +31,7 @@ from mizzle import (
     excluded,
     exp,
     floor,
+    func,
     greatest,
     gt,
     in_,
@@ -42,6 +43,7 @@ from mizzle import (
     lt,
     max_,
     not_in,
+    nullable,
     nullif,
     placeholder,
     power,
@@ -135,6 +137,16 @@ def column(name: str) -> Term:
         lambda r: r[name],
         name,
     )
+
+
+def _either_day(T: type[Items]) -> Mixed:
+    """d, else e by a function whose type mizzle does not know."""
+    lite_table = cast(object, T) is LiteItems
+    name, args = ("date", (T.e,)) if lite_table else ("date_larger", (T.e, T.e))
+    return cast(Mixed, coalesce(T.d, func[dt.date | None](name, *args)))
+
+
+EITHER_DAY = Term(_either_day, True, False, lambda r: r["e"] if r["d"] is None else r["d"], "d|e")
 
 
 def pair(name: str, x: Term, y: Term) -> Term:
@@ -242,7 +254,9 @@ def function(name: str, x: Term) -> Term:
 
 PAIRS = st.sampled_from(["case", "coalesce", "nullif", "greatest", "least"])
 MOMENTS = st.recursive(
-    st.sampled_from("tde").map(column), lambda c: st.builds(pair, PAIRS, c, c), max_leaves=4
+    st.sampled_from("tde").map(column) | st.just(EITHER_DAY),
+    lambda c: st.builds(pair, PAIRS, c, c),
+    max_leaves=4,
 )
 NUMBERS = st.recursive(
     st.sampled_from("abx").map(column),
@@ -387,6 +401,36 @@ async def test_concat_of_a_boolean(db: Database) -> None:
     t = table_of(db)
     texts = db.select(concat("a:", gt(t.a, 0), sql("NULL"))).from_(t).order_by(t.id)
     assert await texts == [("a:t",), ("a:f",)]
+
+
+async def test_a_date_next_to_an_unknown_type_stays_a_date(db: Database) -> None:
+    T = table_of(db)
+    day = coalesce(T.d, cast(Expr[dt.date | None], cast(object, sql("NULL"))))
+    assert await db.select(T.id).from_(T).where(eq(T.t, cast(Moment, day))) == [(2,)]
+    assert await db.select(day - D(2024, 1, 1)).from_(T).order_by(T.id) == [(1,), (2,)]
+    await db.update(T).set(t=day).all_rows()  # midnight, not a date as text
+    assert await db.select(T.id).from_(T).where(eq(T.t, DT(2024, 1, 2))) == [(1,)]
+
+
+async def test_a_union_inside_a_grouped_query(db: Database) -> None:
+    T = table_of(db)
+    rank = T.a * -1
+    top = db.select(T.a).from_(T).union(db.select(T.b).from_(T)).order_by(rank).limit(2)  # 3, 2
+    for query in (
+        db.select(rank).from_(T).group_by(rank, T.a, T.b),
+        db.select(rank).from_(T).distinct(),
+    ):
+        assert await query.where(in_(T.b, top)).order_by(rank) == [(-3,), (7,)]
+
+
+async def test_distinct_and_nullable_with_a_placeholder(db: Database) -> None:
+    T = table_of(db)
+    e = coalesce(T.e, placeholder("day"))
+    distinct = db.select(e).from_(T).distinct().order_by(e).prepare()
+    assert await distinct.execute(day=D(2024, 1, 5)) == [(D(2024, 1, 5),)]
+    n = nullable(coalesce(T.a, placeholder("n")))
+    grouped = db.select(n + 1).from_(T).group_by(n).order_by(n).prepare()
+    assert await grouped.execute(n=1) == [(-6,), (4,)]
 
 
 async def test_union_in_a_cte_has_the_common_type(db: Database) -> None:
