@@ -149,3 +149,29 @@ export function newRow(columns: Column[], typed: Map<string, string>): Record<st
 export function enteredText(wasNull: boolean, text: string): string | null {
   return wasNull && text === "" ? null : text
 }
+
+/** A text as a textarea shows it: a browser makes every line break "\n" there. */
+export function textareaValue(text: string): string {
+  return text.replace(/\r\n?/g, "\n")
+}
+
+/**
+ * `text` after one change in a textarea, which now shows `typed`. The line breaks the change
+ * did not touch stay "\r\n" or "\r"; a new one is like the first one there.
+ */
+export function editedText(text: string, typed: string): string {
+  if (!text.includes("\r")) return typed
+  const old = text.match(/\r\n|[\s\S]/g) ?? []
+  const most = Math.min(old.length, typed.length)
+  const same = (i: number, j: number) => textareaValue(old[i]) === typed[j]
+  let start = 0
+  while (start < most && same(start, start)) start++
+  let end = 0
+  while (end < most - start && same(old.length - 1 - end, typed.length - 1 - end)) end++
+  const lineBreak = old.find((c) => /[\r\n]/.test(c)) ?? "\n"
+  return (
+    old.slice(0, start).join("") +
+    typed.slice(start, typed.length - end).replaceAll("\n", lineBreak) +
+    old.slice(old.length - end).join("")
+  )
+}

@@ -248,4 +248,12 @@ export function editText(value: unknown): string {
   return String(value)
 }
 
-export { enteredText, filterValue, jsonArrayToPg, newRow, toDbText } from "./pg-text"
+export {
+  editedText,
+  enteredText,
+  filterValue,
+  jsonArrayToPg,
+  newRow,
+  textareaValue,
+  toDbText,
+} from "./pg-text"

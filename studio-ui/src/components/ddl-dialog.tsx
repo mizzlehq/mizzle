@@ -240,8 +240,8 @@ export function DdlDialog({
 
         <div className="my-2 max-h-[60vh] space-y-3 overflow-y-auto pr-1">
           {statements ? (
-            statements.map((statement) => (
-              <div key={statement.sql} className="rounded-md border p-2">
+            statements.map((statement, i) => (
+              <div key={i} className="rounded-md border p-2">
                 <div className="text-muted-foreground mb-1 flex items-center gap-2 text-xs">
                   <span>{statement.description}</span>
                   {statement.data_loss && <Badge variant="destructive">loses data</Badge>}

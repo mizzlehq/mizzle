@@ -43,7 +43,7 @@ function summarize(sql: string): string {
   return oneLine.length > PREVIEW ? `${oneLine.slice(0, PREVIEW)}…` : oneLine
 }
 
-function ResultTable({ result }: { result: SqlStatementResult }) {
+export function ResultTable({ result }: { result: SqlStatementResult }) {
   if (result.columns.length === 0) {
     return (
       <p className="text-muted-foreground px-4 py-2 text-sm">
@@ -55,8 +55,9 @@ function ResultTable({ result }: { result: SqlStatementResult }) {
     <Table className="font-mono text-xs">
       <TableHeader className="bg-background sticky top-0">
         <TableRow>
-          {result.columns.map((c) => (
-            <TableHead key={c} className="font-sans">
+          {result.columns.map((c, i) => (
+            // By position: two columns may have the same name.
+            <TableHead key={i} className="font-sans">
               {c}
             </TableHead>
           ))}

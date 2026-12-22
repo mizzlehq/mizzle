@@ -10,7 +10,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog"
-import { Input } from "@/components/ui/input"
+import { Textarea } from "@/components/ui/textarea"
 import { api, newRow, type TableInfo } from "@/lib/api"
 
 type Props = {
@@ -28,6 +28,8 @@ export function RowDialog({ table, open, onOpenChange, onCreated }: Props) {
 
   const submit = async (event: React.FormEvent) => {
     event.preventDefault()
+    // A second Enter, also while the dialog closes, must not add another row.
+    if (saving || !open) return
     setSaving(true)
     try {
       await api.insert(table, newRow(columns, values))
@@ -48,7 +50,8 @@ export function RowDialog({ table, open, onOpenChange, onCreated }: Props) {
           <DialogHeader>
             <DialogTitle>Add row to {table.name}</DialogTitle>
             <DialogDescription>
-              Leave a field empty to use its default. Arrays and JSON take JSON text.
+              Leave a field empty to use its default. Arrays and JSON take JSON text. Shift + Enter
+              adds a line.
             </DialogDescription>
           </DialogHeader>
           <div className="my-4 grid max-h-[60vh] gap-3 overflow-y-auto pr-1">
@@ -64,9 +67,15 @@ export function RowDialog({ table, open, onOpenChange, onCreated }: Props) {
                       <span className="text-destructive text-xs">required</span>
                     )}
                 </span>
-                <Input
+                <Textarea
+                  rows={1}
                   value={values.get(column.name) ?? ""}
                   onChange={(e) => setValues(new Map(values).set(column.name, e.target.value))}
+                  onKeyDown={(e) => {
+                    if (e.key !== "Enter" || e.shiftKey) return
+                    e.preventDefault()
+                    e.currentTarget.form?.requestSubmit()
+                  }}
                   placeholder={
                     column.auto_id
                       ? "Assigned automatically"
@@ -74,7 +83,7 @@ export function RowDialog({ table, open, onOpenChange, onCreated }: Props) {
                         ? `default: ${column.default}`
                         : ""
                   }
-                  className="font-mono text-xs"
+                  className="max-h-60 min-h-8 py-1.5 font-mono text-xs"
                 />
               </label>
             ))}

@@ -1,7 +1,15 @@
 // node --test src/lib/pg-text.test.ts (Node 24 runs TypeScript as is)
 import assert from "node:assert/strict"
 import { test } from "node:test"
-import { enteredText, filterValue, jsonArrayToPg, newRow, toDbText } from "./pg-text.ts"
+import {
+  editedText,
+  enteredText,
+  filterValue,
+  jsonArrayToPg,
+  newRow,
+  textareaValue,
+  toDbText,
+} from "./pg-text.ts"
 
 const column = (type: string) => ({ name: "c", type, not_null: false, default: null })
 
@@ -106,4 +114,18 @@ test("a filter takes the text the grid shows", () => {
   assert.equal(filterValue(column("text"), "ilike", "50%_\\"), "%50\\%\\_\\\\%")
   // An array of composites goes as its JSON: the server reads it.
   assert.equal(filterValue(column("pair[]"), "eq", '[{"a":1}]', true), '[{"a":1}]')
+})
+
+test("an edit keeps the carriage returns it does not touch", () => {
+  const text = "a\r\nb\nc\rd"
+  assert.equal(textareaValue(text), "a\nb\nc\nd")
+  assert.equal(editedText(text, "a\nb\nc\nd"), text)
+  assert.equal(editedText(text, "a\nb\nc\nd!"), `${text}!`)
+  assert.equal(editedText(text, "a\nB\nc\nd"), "a\r\nB\nc\rd")
+  assert.equal(editedText(text, "a\nb\nc\nd\n"), `${text}\r\n`) // a new one is like the first
+  assert.equal(editedText(text, "a\nbc\nd"), "a\r\nbc\rd")
+  assert.equal(editedText(text, ""), "")
+  assert.equal(editedText("\r\n\r\n", "\n"), "\r\n")
+  assert.equal(editedText("x\r", "x\n\ud83d\ude00"), "x\r\ud83d\ude00")
+  assert.equal(editedText("a\nb", "a\n\nb"), "a\n\nb")
 })

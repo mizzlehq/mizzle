@@ -7,6 +7,7 @@ from typing import Any
 from urllib.parse import unquote, urlsplit, urlunsplit
 
 import pytest
+from starlette.datastructures import URL
 from starlette.testclient import TestClient
 from starlette.types import Receive, Scope, Send
 
@@ -2585,3 +2586,126 @@ async def test_filters_match_the_value_the_grid_shows(pg_url: str, driver: Postg
         assert ids("c", "eq", '{"a":1,"b":"x"}') == [1]
         assert ids("c", "eq", "(1,x)") == [1]
         assert ids("cs", "eq", '[{"a":1,"b":"x"}]') == [1]
+
+
+def test_read_only_refuses_large_object_writes(ro_url: str) -> None:
+    # Before PostgreSQL 16 a READ ONLY transaction does not stop these.
+    calls = [
+        "lo_creat(-1)",
+        "lo_create(0)",
+        "lo_from_bytea(0, 'x')",
+        "lo_put(1, 0, 'x')",
+        "lo_truncate(0, 1)",
+        "lo_truncate64(0, 1)",
+        "lo_unlink(1)",
+        "lowrite(0, 'x')",
+    ]
+    with make_client(ro_url, read_only=True) as client:
+        for call in calls:
+            for sql in (f"select {call}", f'select pg_catalog."{call.replace("(", '"(', 1)}'):
+                response = client.post("/api/sql", json={"sql": sql}, headers=AUTH)
+                assert response.status_code == 403, (sql, response.text)
+        count = "select count(*) from pg_largeobject_metadata"
+        assert client.post("/api/sql", json={"sql": count}, headers=AUTH).status_code == 200
+
+
+def test_console_refuses_copy_from_the_client(client: TestClient) -> None:
+    # The console has no data to send: the server waited for it, and held the connection.
+    for sql in (
+        "copy users from stdin",
+        "/* x */ COPY users(id, email) /* y */ FROM--z\n STDIN WITH (FORMAT csv)",
+        "copy users to stdout",
+        "copy (select * from users) to stdout",
+        "copy users from stdout",  # PostgreSQL reads it as STDIN
+        "insert into users (email) values ('copied'); copy users from stdin",
+    ):
+        response = client.post("/api/sql", json={"sql": sql}, headers=AUTH)
+        assert response.status_code == 400, sql
+        assert "does not work in the SQL console" in response.json()["error"]
+    count = client.post("/api/sql", json={"sql": "select count(*) from users"}, headers=AUTH)
+    assert count.json()["rows"] == [[0]]  # refused before the batch began
+    for sql in (
+        "create table stdin (id int); copy stdin to program 'cat > /dev/null'; drop table stdin",
+        "copy (select id as stdin from users) to program 'cat > /dev/null'",
+        "select 'copy users from stdin'",
+    ):
+        response = client.post("/api/sql", json={"sql": sql}, headers=AUTH)
+        assert response.status_code == 200, (sql, response.text)
+
+
+def test_bit_array_filter_and_key(client: TestClient) -> None:
+    sql = (
+        "create table st_bits (flags bit(3)[] primary key, n int, one bit, v bit varying(5)[]);"
+        "insert into st_bits values ('{101,010}', 1, '1', '{10101}'), ('{111}', 2, '0', '{1}')"
+    )
+    assert client.post("/api/sql", json={"sql": sql}, headers=AUTH).status_code == 200
+    rows = "/api/tables/public/st_bits/rows"
+    try:
+        for column, value in (("flags", "{101,010}"), ("one", "1"), ("v", "{10101}")):
+            filters = json.dumps([{"column": column, "op": "eq", "value": value}])
+            found = client.get(rows, params={"filters": filters}, headers=AUTH)
+            assert found.status_code == 200, found.text
+            assert [r["n"] for r in found.json()["rows"]] == [1], column
+        for key in (["101", "010"], "{101,010}"):
+            saved = client.patch(
+                rows, json={"key": {"flags": key}, "values": {"n": "5"}}, headers=AUTH
+            )
+            assert saved.status_code == 200, saved.text
+        # A value too long for the column is an error, not cut to fit.
+        values = {"flags": "{1011}", "n": "1"}
+        assert client.post(rows, json={"values": values}, headers=AUTH).status_code == 400
+        values = {"flags": "{011}", "one": "1", "v": "{101}"}
+        assert client.post(rows, json={"values": values}, headers=AUTH).status_code == 201
+    finally:
+        client.post("/api/sql", json={"sql": "drop table st_bits"}, headers=AUTH)
+
+
+def test_console_creates_functions_with_atomic_bodies(client: TestClient) -> None:
+    sql = (
+        "create or replace function st_atomic(x int) returns int language sql begin atomic\n"
+        "  select 1 as end; select case when x > 0 then 1 else 2 end; end;"
+        "select st_atomic(5), st_atomic(-5); drop function st_atomic(int)"
+    )
+    response = client.post("/api/sql", json={"sql": sql}, headers=AUTH)
+    assert response.status_code == 200, response.text
+    results = response.json()["results"]
+    assert len(results) == 3 and results[1]["rows"] == [[1, 2]]
+
+
+@pytest.mark.parametrize("path", ["/api/meta", "/api/tables", "/api/queries/history"])
+def test_host_header_cannot_skip_the_login(
+    pg_url: str, monkeypatch: pytest.MonkeyPatch, path: str
+) -> None:
+    # Starlette up to 1.0.0 built request.url from the Host header as it came: with
+    # "Host: x/y?" its path was "/y", while the router matched /api/...
+    original = URL.__init__
+
+    def old(self: URL, url: str = "", scope: Scope | None = None, **components: Any) -> None:
+        if scope is None:
+            original(self, url, scope, **components)
+            return
+        host = next(v.decode("latin-1") for k, v in scope["headers"] if k == b"host")
+        original(self, f"{scope['scheme']}://{host}{scope['path']}")
+
+    monkeypatch.setattr(URL, "__init__", old)
+    app = create_app(
+        dialect=PostgresDialect(),
+        url=pg_url,
+        schemas=["public"],
+        token=TOKEN,
+        allowed_hosts=None,
+        basic_auth=("admin", "secret"),
+    )
+    with TestClient(app) as client:
+        for host in ("x", "x/y?", "x/y#", "x?"):
+            assert client.get(path, headers={"Host": host}).status_code == 401, host
+            assert client.get(path, headers={**AUTH, "Host": host}).status_code == 200, host
+
+
+def test_deeply_nested_json_is_a_clear_error(client: TestClient) -> None:
+    nested = "[" * 200_000 + "]" * 200_000
+    headers = {**AUTH, "Content-Type": "application/json"}
+    for method, url in (("POST", "/api/sql"), ("PATCH", ROWS), ("PUT", "/api/queries/saved/x")):
+        response = client.request(method, url, content=nested, headers=headers)
+        assert response.status_code == 400
+        assert response.json()["error"] == "the JSON is nested too deeply"

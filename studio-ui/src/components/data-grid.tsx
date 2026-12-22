@@ -42,9 +42,11 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table"
+import { Textarea } from "@/components/ui/textarea"
 import { useReload } from "@/hooks/use-reload"
 import {
   api,
+  editedText,
   editText,
   enteredText,
   type Filter,
@@ -53,6 +55,7 @@ import {
   formatValue,
   type Row,
   type TableInfo,
+  textareaValue,
   toDbText,
 } from "@/lib/api"
 
@@ -73,6 +76,12 @@ const OPS: { value: FilterOp; label: string; needsValue: boolean }[] = [
 // S11: the edit carries the row's primary key, not just its index, so a save can
 // never land on whatever row now sits at that index after a reload.
 type Editing = { row: number; key: Row; column: string; text: string; wasNull: boolean }
+
+/** The cell editor starts with the caret after its text. */
+function focusEnd(editor: HTMLTextAreaElement | null) {
+  editor?.focus()
+  editor?.setSelectionRange(editor.value.length, editor.value.length)
+}
 
 function parseJson(text: string, fallback: () => unknown): unknown {
   try {
@@ -420,6 +429,7 @@ export function DataGrid({ table, readOnly }: { table: TableInfo; readOnly: bool
                       title={formatValue(value)}
                       onDoubleClick={() =>
                         editable &&
+                        !isEditing &&
                         !table.read_only?.includes(c.name) &&
                         setEditing({
                           row: i,
@@ -432,18 +442,26 @@ export function DataGrid({ table, readOnly }: { table: TableInfo; readOnly: bool
                     >
                       {isEditing ? (
                         <div className="flex items-center gap-1">
-                          <Input
-                            autoFocus
-                            value={editing.text}
-                            onChange={(e) => setEditing({ ...editing, text: e.target.value })}
+                          <Textarea
+                            ref={focusEnd}
+                            rows={1}
+                            value={textareaValue(editing.text)}
+                            onChange={(e) =>
+                              setEditing({
+                                ...editing,
+                                text: editedText(editing.text, e.target.value),
+                              })
+                            }
                             onKeyDown={(e) => {
-                              if (e.key === "Enter")
+                              if (e.key === "Enter" && !e.shiftKey) {
+                                e.preventDefault()
                                 void saveEdit(enteredText(editing.wasNull, editing.text))
+                              }
                               if (e.key === "Escape") setEditing(null)
                             }}
                             placeholder={editing.wasNull ? "NULL" : undefined}
                             aria-label={`Edit ${c.name}`}
-                            className="h-7 min-w-40 font-mono text-xs"
+                            className="max-h-60 min-h-7 min-w-40 py-1 font-mono text-xs"
                           />
                           {!c.not_null && (
                             <Button size="xs" variant="outline" onClick={() => void saveEdit(null)}>
@@ -476,7 +494,9 @@ export function DataGrid({ table, readOnly }: { table: TableInfo; readOnly: bool
       </div>
 
       <div className="text-muted-foreground flex items-center gap-2 border-t px-4 py-2 text-sm">
-        {editable && <span>Double-click a cell to edit it.</span>}
+        {editable && (
+          <span>Double-click a cell to edit it. Enter saves, Shift + Enter adds a line.</span>
+        )}
         <span className="ml-auto">
           {total === 0 ? "0 rows" : `${offset + 1}–${offset + rows.length} of ${total}`}
         </span>
