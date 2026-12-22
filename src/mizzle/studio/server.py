@@ -46,7 +46,7 @@ from collections.abc import (
 )
 from contextlib import aclosing, asynccontextmanager, contextmanager
 from dataclasses import dataclass, field
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import ClassVar, Protocol, cast, override
 from urllib.parse import unquote
@@ -68,7 +68,7 @@ from mizzle.dialects.base import Connection, Dialect, Driver
 from mizzle.dialects.postgres.ddl import SERIAL_TYPES, enum_type, literal, quote
 from mizzle.kit.config import Config
 from mizzle.kit.migrate import apply_statements, migration_lock
-from mizzle.kit.sqltext import first_token, split_statements
+from mizzle.kit.sqltext import expression_tokens, first_token, split_statements
 from mizzle.studio.ddl import build_steps, statement_rows
 
 STATIC_DIR = Path(__file__).parent / "static"
@@ -115,7 +115,9 @@ _READ_ONLY_DENIED_CALLS = re.compile(
     r"\b(?:pg_read_file|pg_read_binary_file|pg_ls_\w+|pg_stat_file|pg_terminate_backend"
     r"|pg_cancel_backend|pg_reload_conf|pg_rotate_logfile|pg_switch_wal|pg_promote"
     r"|pg_notify|pg_\w*replication_slot\w*|pg_logical_\w+|pg_log_backend_memory_contexts"
-    r"|lo_import|lo_export|dblink|dblink_exec|pg_file_write|pg_file_rename|pg_file_unlink"
+    # Before PostgreSQL 16 a READ ONLY transaction does not stop large-object writes.
+    r"|lo_(?:import|export|creat|create|from_bytea|put|truncate|truncate64|unlink)|lowrite"
+    r"|dblink|dblink_exec|pg_file_write|pg_file_rename|pg_file_unlink"
     r"|query_to_xml\w*"
     # PostgreSQL 18 statistics and index maintenance write persistently (F41).
     r"|pg_restore_relation_stats|pg_restore_attribute_stats|pg_clear_relation_stats"
@@ -437,8 +439,9 @@ def _array(value: object, what: str) -> list[object]:
 
 # A size or precision modifier, or a quoted name (kept as it is).
 _TYPMOD = re.compile(r'"(?:[^"]|"")*"|\(-?\d+(?:\s*,\s*-?\d+)?\)')
-# Without its modifier, character means character(1) and bit means bit(1).
-_UNBOUNDED = {"character": "bpchar", "bit": "bit varying"}
+# Without its modifier, character means character(1) and bit means bit(1). The quoted name
+# has no such rule, and unlike bit varying it also compares with a bit(n)[].
+_UNBOUNDED = {"character": "bpchar", "bit": 'pg_catalog."bit"'}
 
 
 # The interval type as format_type() prints it: interval, interval(3), interval day to
@@ -573,6 +576,15 @@ def _blob_affinity(base: str) -> bool:
     return "BLOB" in t and not any(s in t for s in ("INT", "CHAR", "CLOB", "TEXT"))
 
 
+def _no_affinity(base: str) -> bool:
+    """Whether a SQLite column stores and compares a text as it is, digits or not."""
+    return base == "" or _blob_affinity(base)
+
+
+def _is_boolean(value: object, base: str) -> bool:
+    return base.startswith("BOOL") and isinstance(value, str) and value.lower() in ("true", "false")
+
+
 class _BadText(bytes):
     """A SQLite text cell that is not valid in the database's encoding, as its bytes."""
 
@@ -594,8 +606,9 @@ _REAL_TYPE = re.compile(
 )
 
 
-# Declared types whose whole numbers must not be rounded (_check_integer).
-_EXACT_TYPE = re.compile(r"INT|^(?:NUMERIC|DEC|NUMBER)", re.IGNORECASE)
+# Declared types whose whole numbers must not be rounded (_exact_integer). Without an INT,
+# CHAR, CLOB, TEXT and BLOB win: such a column keeps the text.
+_EXACT_TYPE = re.compile(r"INT|^(?:NUMERIC|DEC|NUMBER)(?!.*(?:CHAR|CLOB|TEXT|BLOB))", re.IGNORECASE)
 
 
 def _storage(cell: object, base: str) -> str:
@@ -605,11 +618,18 @@ def _storage(cell: object, base: str) -> str:
         return "blob" if _blob_affinity(base) else "real" if _REAL_TYPE.fullmatch(base) else "text"
     if isinstance(cell, bytes) and not isinstance(cell, _BadText):
         return "blob"
-    return "real" if isinstance(cell, float) else "text"
+    return "real" if isinstance(cell, float) else "integer" if isinstance(cell, int) else "text"
 
 
 _NUMBER = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?")
 _INFINITY = re.compile(r"[+-]?inf(?:inity)?", re.IGNORECASE | re.ASCII)
+
+
+def _decimal(text: str) -> Decimal:
+    try:
+        return Decimal(text)
+    except InvalidOperation:  # an exponent past Decimal's own limits
+        return Decimal(float(text))
 
 
 def _number(value: object) -> int | float | None:
@@ -617,22 +637,34 @@ def _number(value: object) -> int | float | None:
     if not isinstance(value, str) or not (_NUMBER.fullmatch(value) or _INFINITY.fullmatch(value)):
         return None
     number = float(value)
-    if value.lstrip("+-").isdigit() and abs(number) <= 2**63:
-        n = int(Decimal(value))  # int() refuses more than 4300 digits, leading zeros too
-        if -(2**63) <= n < 2**63:
+    if abs(number) <= 2**63:
+        exact = _decimal(value)
+        n = int(exact)  # int() of the text refuses more than 4300 digits, leading zeros too
+        if n == exact and -(2**63) <= n < 2**63:
             return n
     return number
 
 
-def _check_integer(value: str) -> None:
-    """SQLite stores a number outside 64 bits as REAL, rounded. One that a REAL holds, or that
-    is how a REAL cell prints, is stored as typed."""
-    value = value.strip(" \t\n\v\f\r")  # as SQLite's affinity does
-    number = _number(value)
-    if not _NUMBER.fullmatch(value) or not isinstance(number, float) or abs(number) < 2**63:
-        return
-    if math.isinf(number) or Decimal(value) not in (Decimal(number), Decimal(repr(number))):
+def _real(value: str) -> float | None:
+    """The REAL that ``value`` gives exactly, or that the grid prints as ``value``."""
+    number = float(value)
+    if math.isinf(number) or _decimal(value) not in (Decimal(number), Decimal(repr(number))):
+        return None
+    return number
+
+
+def _exact_integer(value: str) -> str | int:
+    """SQLite reads 9007199254740993.0 as a REAL, rounded, before it makes it an integer: give
+    it the integer. It stores a number outside 64 bits as REAL: only one that a REAL holds, or
+    that is how a REAL cell prints, is stored as typed."""
+    text = value.strip(" \t\n\v\f\r")  # as SQLite's affinity does
+    number = _number(text)
+    if isinstance(number, int) and abs(number) > _EXACT_INT:
+        return number
+    past = isinstance(number, float) and abs(number) >= 2**63 and _NUMBER.fullmatch(text)
+    if past and _real(text) is None:
         raise StudioError("number out of range: SQLite integers have 64 bits")
+    return value
 
 
 def _param(
@@ -655,16 +687,22 @@ def _param(
                 raise StudioError("enter binary values as hexadecimal with a backslash-x prefix")
             if (value := _hex(value)) is None:
                 raise StudioError("invalid hexadecimal value")
-        if (
-            base.startswith("BOOL")
-            and isinstance(value, str)
-            and value.lower() in ("true", "false")
-        ):
-            value = value.lower() == "true"
+        if _is_boolean(value, base):
+            value = str(value).lower() == "true"
         if storage == "real" and isinstance(value, str) and _INFINITY.fullmatch(value):
             value = float(value)  # the grid shows an infinite REAL as "inf"; affinity keeps text
         if storage is not None and _EXACT_TYPE.search(base) and isinstance(value, str):
-            _check_integer(value)
+            value = _exact_integer(value)
+        if (
+            storage in ("integer", "real")
+            and _no_affinity(base)
+            and isinstance(value, str)
+            and _NUMBER.fullmatch(value)
+        ):  # SQLite converts nothing here: the text of a number made the cell text
+            if storage == "integer":
+                _exact_integer(value)  # refuses one that does not fit
+            real = _real(value) if storage == "real" else None
+            value = _number(value) if real is None else real
         params.append(value)
         return f"?{len(params)}"
     if not _JSON_TYPE.fullmatch(base) and isinstance(value, dict | list):
@@ -796,25 +834,30 @@ def _sqlite_compare(
 ) -> str:
     """``ref <operator> value``. A ``\\x`` hex value is compared as its bytes with a blob cell
     and as text with any other: the grid shows a blob as hex, and text may look the same.
-    ``from_filter``: ``value`` is a filter's text, so it also matches a number cell by the number
-    it reads as. A column without numeric or text affinity does not convert it, and none
-    converts "inf"."""
+    ``from_filter``: ``value`` is a filter's text, so it also matches a cell of another storage
+    class that the grid shows as that text."""
     text = _param(params, base, value, base, True)
-    if (blob := _hex(value)) is None:
-        number = _number(value)
-        untyped = from_filter and (base == "" or _blob_affinity(base))
-        if number is None or not (untyped or math.isinf(number)):
-            return f"{ref} {operator} {text}"
-        params.append(number)
-        return (
-            f"CASE WHEN typeof({ref}) IN ('integer', 'real') THEN {ref} {operator} ?{len(params)}"
-            f" ELSE {ref} {operator} {text} END"
-        )
-    params.append(blob)
-    return (
-        f"CASE WHEN typeof({ref}) = 'blob' THEN {ref} {operator} ?{len(params)}"
-        f" ELSE {ref} {operator} {text} END"
-    )
+    cases: dict[str, object] = {}  # storage class -> what its cells are compared with
+    if (blob := _hex(value)) is not None:
+        cases["blob"] = blob
+    elif isinstance(value, str) and (number := _number(value)) is not None:
+        # The grid shows the REAL 1234567890123456768 as 1234567890123456800.
+        real = number if (shown := _real(value)) is None else shown
+        # SQLite converts "inf" for no column, and reads 9007199254740993.0 as a REAL, rounded.
+        rounded = abs(number) > _EXACT_INT and not value.lstrip("+-").isdigit()
+        if math.isinf(number) or (
+            from_filter and (_no_affinity(base) or real != number or rounded)
+        ):
+            cases["integer"], cases["real"] = number, real
+    elif from_filter and _is_boolean(value, base):
+        cases["text"] = value
+    if not cases:
+        return f"{ref} {operator} {text}"
+    whens: list[str] = []
+    for storage, operand in cases.items():
+        params.append(operand)
+        whens.append(f"WHEN '{storage}' THEN {ref} {operator} ?{len(params)}")
+    return f"CASE typeof({ref}) {' '.join(whens)} ELSE {ref} {operator} {text} END"
 
 
 _GLOB_LITERAL = {"*": "[*]", "?": "[?]", "[": "[[]"}
@@ -1082,6 +1125,7 @@ def _row_json(text: str) -> JSON:
 async def _body(request: Request) -> dict[str, object]:
     try:
         data = cast(object, await request.json())
+        json.dumps(data, ensure_ascii=False).encode()  # half of a surrogate pair is not text
     except ValueError as exc:
         raise StudioError("request body must be JSON") from exc
     return _object(data, "request body")
@@ -1098,7 +1142,7 @@ async def _table(
     """The table named in ``/api/tables/<schema>/<table>/<action>``. Read from the raw
     path: the decoded one turns a "/" inside a name (sent as %2F) into a separator (S5)."""
     raw = request.scope.get("raw_path")
-    path = raw.decode("ascii") if isinstance(raw, bytes) else str(request.url.path)
+    path = raw.decode("ascii") if isinstance(raw, bytes) else cast(str, request.scope["path"])
     parts = path.split("/")
     if len(parts) < 6:
         raise StudioError("expected /api/tables/<schema>/<table>/...", 404)
@@ -1385,6 +1429,9 @@ async def update_row(studio: Studio, request: Request) -> Response:
                     )
                 sets.append(f"{name} = {name}")
                 continue
+            if isinstance(cell, str) and value == cell:  # not the text 'true' made a 1
+                sets.append(f"{name} = {name}")
+                continue
             param = _param(params, c["type"], value, b, studio.sqlite, _storage(cell, b))
             sets.append(f"{name} = {param}")
         sql = f"UPDATE {target} SET {', '.join(sets)} WHERE {match} RETURNING {returning}"
@@ -1463,6 +1510,27 @@ def _reject_read_only(statements: Sequence[str]) -> None:
             raise StudioError(f"{match.group(0).upper()} is not allowed in read-only mode", 403)
         if (call := _READ_ONLY_DENIED_CALLS.search(body)) is not None:
             raise StudioError(f"{call.group(0)} is not allowed in read-only mode", 403)
+
+
+_COPY = re.compile(r"COPY\b", re.IGNORECASE)
+
+
+def _reject_client_copy(statements: Sequence[str]) -> None:
+    """Refuse COPY from or to the client: the console has no data to send, and the server
+    waited for it for ever."""
+    for statement in statements:
+        if not _COPY.match(statement, first_token(statement)):
+            continue
+        depth, prev = 0, ""
+        for token in expression_tokens(statement):
+            depth += (token == "(") - (token == ")")
+            # PostgreSQL takes either word in either direction.
+            if depth == 0 and prev in ("from", "to") and token in ("stdin", "stdout"):
+                raise StudioError(
+                    f"COPY {prev.upper()} {token.upper()} does not work in the SQL console: "
+                    "use psql, or COPY with a file on the server"
+                )
+            prev = token
 
 
 # F42: a plain query's rows as PostgreSQL's own text, as the grid reads them. The driver's
@@ -1603,6 +1671,8 @@ async def run_sql(studio: Studio, request: Request) -> Response:
 
     if studio.read_only:
         _reject_read_only(statements)
+    if not studio.sqlite:
+        _reject_client_copy(statements)
 
     async def first_rows(conn: Connection, statement: str) -> _Shown:
         """At most MAX_SQL_ROWS + 1 rows, with the statement run to its end. A huge result
@@ -1862,12 +1932,18 @@ def _api(
         except DatabaseError as exc:
             # S9: the driver hides class-22 messages (they quote the value); here the user
             # typed that value, so show the server's message (never its DETAIL).
+            # It hides every message of SQLite's.
+            if studio.sqlite and exc.original is not None:
+                sql = "" if exc.sql is None else f"\nSQL: {exc.sql}"
+                return JSONResponse({"error": f"{exc.original}{sql}"}, status_code=400)
             message = getattr(exc.original, "message", None)
             if (exc.sqlstate or "").startswith("22") and isinstance(message, str):
                 return JSONResponse({"error": message}, status_code=400)
             return JSONResponse({"error": str(exc)}, status_code=400)
         except MizzleError as exc:
             return JSONResponse({"error": str(exc)}, status_code=400)
+        except RecursionError:  # in the request, or in a value of the database's
+            return JSONResponse({"error": "the JSON is nested too deeply"}, status_code=400)
 
     return wrapped
 
@@ -2020,17 +2096,20 @@ class _Guard(BaseHTTPMiddleware):
 
     @override
     async def dispatch(self, request: Request, call_next: RequestResponseEndpoint) -> Response:
+        # The path the router matches. An older Starlette built request.url from the Host
+        # header, so "Host: x/y?" gave it another path and skipped the login.
+        api = cast(str, request.scope["path"]).startswith("/api/")
         if (
             self.allowed_hosts is not None
             and request.headers.get("host", "") not in self.allowed_hosts
         ):
             return self._error("forbidden host", 403)
-        if request.url.path.startswith("/api/") and self._cross_site(request):
+        if api and self._cross_site(request):
             # Before the throttle and the credential check, and not counted as a failure: on a
             # loopback bind every client is 127.0.0.1, so a web page driving the browser could
             # otherwise trip the throttle and lock the real user out (B35).
             return self._error("cross-site request refused", 403)
-        if request.url.path.startswith("/api/"):
+        if api:
             # The throttle comes before the credential check: if a throttled client's correct
             # guess still got through, the throttle would not slow guessing at all (B34). It
             # is per client address, so only the guessing client waits, not the real user.
@@ -2041,12 +2120,12 @@ class _Guard(BaseHTTPMiddleware):
                 return self._error(
                     "too many failed attempts; try again shortly", 429, {"Retry-After": str(wait)}
                 )
-        if request.url.path.startswith("/api/") and not self._authorized(request):
+        if api and not self._authorized(request):
             client = request.client.host if request.client else ""
             self._record_failure(client, request.headers.get("authorization", "").encode())
             headers = {"WWW-Authenticate": 'Basic realm="mizzle studio"'} if self.basic else None
             return self._error("missing or wrong credentials", 401, headers)
-        if request.url.path.startswith("/api/") and not _writes_json(request):
+        if api and not _writes_json(request):
             return self._error("Content-Type must be application/json", 415)
         response = await call_next(request)
         response.headers.update(_SECURITY_HEADERS)

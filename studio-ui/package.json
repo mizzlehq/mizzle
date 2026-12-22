@@ -8,7 +8,7 @@
     "dev": "vite",
     "build": "tsc -b && vite build",
     "typecheck": "tsc --noEmit",
-    "test": "node --test src/lib/*.test.ts",
+    "test": "node --test src/lib/*.test.ts src/components/*.test.ts",
     "preview": "vite preview",
     "lint": "biome lint .",
     "format": "biome format --write .",

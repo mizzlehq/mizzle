@@ -222,6 +222,8 @@ plain select. A `transaction_timeout` on a single query is a `QueryTimeout`.
 - The "contains" filter matches a value's PostgreSQL text and the form the grid shows. The
   whole text of a composite, or of an array with integers past 2^53, may not match: search
   for a part of it, or use `=`.
+- "Contains" on a floating-point number searches the text the database makes of it, which can
+  differ from the grid (SQLite writes `0.30000000000000004` as `0.3`): use `=`.
 - In the SQL console, rows from `FETCH` on your own cursor are read by the driver, not as
   PostgreSQL text: `infinity` dates and month intervals show as Python values. Select
   such columns `::text` in the cursor's query.

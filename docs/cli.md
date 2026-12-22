@@ -319,10 +319,16 @@ statements that rewrite or lock tables (`CLUSTER`, `REINDEX`, `ANALYZE`, `VACUUM
 server-side functions (`pg_read_file`, `pg_notify`, replication slot functions, ...). That
 list is not the security control and cannot be complete; the role is.
 
+Before PostgreSQL 16, a `READ ONLY` transaction does not stop writes to large objects.
+Read-only Studio refuses `lo_unlink`, `lo_put` and the other functions that write them, but it
+cannot see a call inside a function of your own.
+
 The SQL console keeps a query history and saved queries in `.mizzle/studio.json` in the
 project folder. The history holds the SQL as you typed it, so a statement with a password
 lands there: the file is readable only by you, and `.mizzle/` ignores itself in git. Clear
 the history from the console, or delete the file.
+
+The console cannot run `COPY ... FROM STDIN` or `COPY ... TO STDOUT`: use `psql` for those.
 
 CSV export prefixes a text cell starting with `=`, `+`, `-` or `@` (also after leading
 whitespace) with an apostrophe, so a spreadsheet treats it as text rather than a formula.

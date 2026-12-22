@@ -35,7 +35,7 @@ from mizzle.kit.diff import StrictRenames, diff
 from mizzle.kit.journal import BREAKPOINT, Migration, MigrationsDir, format_sql, parse_sql
 from mizzle.kit.migrate import pending_migrations
 from mizzle.kit.snapshot import build_snapshot
-from mizzle.kit.sqltext import transaction_control
+from mizzle.kit.sqltext import split_statements, transaction_control
 from mizzle.pg import serial
 from tests.models import Posts, Users
 
@@ -490,6 +490,41 @@ def test_schema_file(tmp_path: Path) -> None:
 )
 def test_transaction_control_reads_atomic_bodies(sql: str, expected: str | None) -> None:
     assert transaction_control(sql) == expected
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "CREATE FUNCTION f() RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT 1; SELECT 2; END",
+        "create /* x */ or replace procedure p() begin -- y;\n atomic; select 1; end",
+        "CREATE FUNCTION f(x int) RETURNS int BEGIN ATOMIC\n"
+        "  SELECT CASE WHEN x > 0 THEN CASE x WHEN 1 THEN 1 END END; SELECT 2; END",
+        "CREATE FUNCTION f() RETURNS int BEGIN ATOMIC SELECT 1 AS end; SELECT t.end FROM t; END",
+        "CREATE RULE r AS ON INSERT TO t DO ALSO (DELETE FROM a; DELETE FROM b)",
+    ],
+)
+def test_split_statements_keeps_a_body_whole(statement: str) -> None:
+    assert split_statements(f"SELECT 0; {statement}; COMMIT") == ["SELECT 0", statement, "COMMIT"]
+    assert transaction_control(f"{statement}; COMMIT") == "COMMIT"
+    assert transaction_control(statement) is None
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        # Only CREATE FUNCTION and PROCEDURE have such a body: elsewhere these are names, and
+        # must not hide the COMMIT from read-only Studio.
+        "SELECT begin atomic FROM t",
+        "BEGIN ATOMIC",
+        "CREATE TABLE function (begin atomic)",
+        "CREATE FUNCTION f(begin atomic) RETURNS int LANGUAGE sql AS 'SELECT 1'",
+        "CREATE VIEW v AS SELECT begin atomic FROM t",
+        "SELECT (1",
+        "CREATE FUNCTION f() RETURNS int BEGIN ATOMIC SELECT 1; END",
+    ],
+)
+def test_split_statements_ends_at_the_semicolon(statement: str) -> None:
+    assert split_statements(f"{statement}; COMMIT; SELECT 1") == [statement, "COMMIT", "SELECT 1"]
 
 
 def test_migration_hash_ignores_crlf(tmp_path: Path) -> None:

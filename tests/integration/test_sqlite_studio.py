@@ -714,3 +714,147 @@ def test_sqlite_grid_keys_with_text_that_does_not_decode(tmp_path: Path) -> None
         assert [r.status_code for r in saved] == [200, 200]
         assert c.request("DELETE", ROWS, json={"keys": keys[:1]}).json() == {"deleted": 1}
         assert c.get(ROWS).json()["keys"] == keys[1:]
+
+
+def stored(path: Path, sql: str) -> list[tuple[object, ...]]:
+    with sqlite3.connect(path) as db:
+        found = db.execute(sql).fetchall()
+    db.close()
+    return found
+
+
+@pytest.mark.parametrize(
+    "columns", ["u, b BLOB, r REAL)", "u ANY, b ANY, r REAL) STRICT"], ids=["untyped", "strict"]
+)
+def test_sqlite_grid_keeps_a_number_cell_a_number(tmp_path: Path, columns: str) -> None:
+    c, path = grid(
+        tmp_path,
+        f"CREATE TABLE items(id INTEGER PRIMARY KEY, {columns};"
+        "INSERT INTO items VALUES (1, 5, 5, 5), (2, 5.0, 5.0, 5), (3, '5', '5', 5),"
+        " (4, 9007199254740993, 9007199254740993, 5), (5, 0.1 + 0.2, 1e300, 5),"
+        " (6, 1234567890123456768.0, 1234567890123456768.0, 5), (7, 'x', NULL, 5);",
+    )
+    query = "SELECT id, typeof(u), u, typeof(b), b FROM items ORDER BY id"
+    before = stored(path, query)
+    with c:
+        for row in c.get(ROWS, params={"order": "id"}).json()["rows"]:
+            for column in ("u", "b"):
+                value = row[column]
+                if value == 1234567890123456768:  # as a browser prints it
+                    value = "1234567890123456800"
+                elif isinstance(value, float) and value.is_integer() and value < 2**53:
+                    value = str(int(value))
+                elif value is not None:
+                    value = str(value)
+                assert save(c, row["id"], **{column: value}) == 200
+        assert stored(path, query) == before
+        assert save(c, 1, u="7.5") == 200
+        assert save(c, 2, u="8") == 200
+        assert save(c, 4, u="ten") == 200
+        assert save(c, 1, b="99999999999999999999") == 400  # it does not fit an integer
+        assert save(c, 6, u="9007199254740993") == 200  # a REAL would lose the last digit
+        changed = "SELECT typeof(u), u FROM items WHERE id IN (1, 2, 4, 6) ORDER BY id"
+        assert stored(path, changed) == [
+            ("real", 7.5),
+            ("real", 8.0),
+            ("text", "ten"),
+            ("integer", 9007199254740993),
+        ]
+
+
+def test_sqlite_filter_finds_a_big_real_as_shown(tmp_path: Path) -> None:
+    c, _ = grid(
+        tmp_path,
+        "CREATE TABLE items(id INTEGER PRIMARY KEY, r REAL, u, n NUMERIC);"
+        "INSERT INTO items VALUES (1, 1234567890123456768, 1234567890123456768.0, 1),"
+        " (2, 9007199254740992, 9007199254740993, 9007199254740993), (3, 5, '5', 5),"
+        " (4, -1234567890123456768, 1234567890123456800, 9007199254740992);",
+    )
+    with c:
+        assert matching(c, "r", "eq", "1234567890123456800") == [1]
+        assert matching(c, "r", "eq", "-1234567890123456800") == [4]
+        assert matching(c, "r", "eq", "1234567890123456768") == [1]
+        assert matching(c, "r", "ne", "1234567890123456800") == [2, 3, 4]
+        assert matching(c, "r", "gte", "1234567890123456800") == [1]
+        assert matching(c, "r", "lt", "1234567890123456800") == [2, 3, 4]
+        assert matching(c, "u", "eq", "1234567890123456800") == [1, 4]
+        # Not a number the grid shows for a REAL: compared exactly.
+        assert matching(c, "r", "eq", "9007199254740993") == []
+        assert matching(c, "r", "eq", "1234567890123456801") == []
+        for text in ("9007199254740993", "9007199254740993.0", "9007199254740993e0"):
+            assert matching(c, "n", "eq", text) == [2], text
+        assert matching(c, "r", "eq", "0e99999999999999999999999") == []  # not a 500
+
+
+def test_sqlite_grid_stores_whole_numbers_exactly(tmp_path: Path) -> None:
+    c, path = grid(
+        tmp_path,
+        "CREATE TABLE items(id INTEGER PRIMARY KEY, i INTEGER, n NUMERIC, d DECIMAL(20, 2),"
+        " t NUMBER_TEXT); INSERT INTO items(id) VALUES (1);",
+    )
+    with c:
+        for text, number in (
+            ("9007199254740993.0", 9007199254740993),
+            ("9007199254740993e0", 9007199254740993),
+            (" -900719925474099300e-2 ", -9007199254740993),
+            ("9223372036854775807.00", 2**63 - 1),
+        ):
+            assert save(c, 1, i=text, n=text, d=text, t=text) == 200
+            assert stored(path, "SELECT i, n, d, t FROM items") == [(number, number, number, text)]
+        for text in ("9223372036854775809.0", "1e9999999999999999999999"):
+            assert save(c, 1, i=text) == 400
+
+
+def test_sqlite_grid_keeps_boolean_text(tmp_path: Path) -> None:
+    c, path = grid(
+        tmp_path,
+        "CREATE TABLE items(id INTEGER PRIMARY KEY, b BOOLEAN);"
+        "INSERT INTO items VALUES (1, 'true'), (2, 1), (3, 'yes'), (4, 0), (5, 'FALSE');",
+    )
+    with c:
+        assert matching(c, "b", "eq", "true") == [1, 2]
+        assert matching(c, "b", "ne", "true") == [3, 4, 5]
+        for row, text in ((1, "true"), (2, "true"), (3, "true"), (4, "0"), (5, "FALSE")):
+            assert save(c, row, b=text) == 200
+    assert stored(path, "SELECT b FROM items ORDER BY id") == [
+        ("true",),
+        (1,),
+        (1,),
+        (0,),
+        ("FALSE",),
+    ]
+
+
+def test_sqlite_errors_say_what_is_wrong(tmp_path: Path) -> None:
+    c, _ = grid(
+        tmp_path,
+        "CREATE TABLE items(id INTEGER PRIMARY KEY, n INT NOT NULL CHECK (n > 0));"
+        "INSERT INTO items VALUES (1, 1);",
+    )
+
+    def error(sql: str) -> str:
+        response = c.post("/api/sql", json={"sql": sql})
+        assert response.status_code == 400
+        return str(response.json()["error"])
+
+    with c:
+        assert error("select * from missing") == (
+            "no such table: missing\nSQL: select * from missing"
+        )
+        assert 'near "selec": syntax error' in error("selec 1")
+        assert "NOT NULL constraint failed: items.n" in error("insert into items values (2, null)")
+        refused = c.patch(ROWS, json={"key": {"id": 1}, "values": {"n": "-1"}})
+        assert "CHECK constraint failed: n > 0" in refused.json()["error"]
+
+
+def test_sqlite_bad_json_is_a_clear_error(tmp_path: Path) -> None:
+    c, _ = grid(tmp_path, "CREATE TABLE items(id INTEGER PRIMARY KEY);")
+    headers = {"Content-Type": "application/json"}
+    with c:
+        nested = "[" * 200_000 + "]" * 200_000
+        response = c.post("/api/sql", content=nested, headers=headers)
+        assert response.status_code == 400
+        assert response.json()["error"] == "the JSON is nested too deeply"
+        response = c.post("/api/sql", content=r'{"sql": "select \ud800"}', headers=headers)
+        assert response.status_code == 400
+        assert response.json()["error"] == "request body must be JSON"

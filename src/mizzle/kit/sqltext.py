@@ -111,19 +111,63 @@ def standalone_comments(text: str) -> Iterator[tuple[int, int]]:
         i = end
 
 
-def split_statements(text: str) -> list[str]:
-    """Split SQL on top-level semicolons, honouring single/double quotes, dollar-quoted
-    bodies and comments, so the console can run several statements in one go."""
-    parts: list[str] = []
-    start, i, n = 0, 0, len(text)
+# Statements whose body holds semicolons outside any quotes (by the words before the name).
+_WITH_BODY = re.compile(r"CREATE (?:OR REPLACE )?(FUNCTION|PROCEDURE|RULE)")
+
+
+def _statement_ends(text: str) -> Iterator[int]:
+    """Offsets of the semicolons that end a statement, as psql finds them: not one inside the
+    ``BEGIN ATOMIC ... END`` body of a function, or the ``DO (a; b)`` of a rule. Words are
+    read only outside quotes and comments (K3), and a ``CASE ... END`` inside the body does
+    not close it (K2)."""
+    words: list[str] = []  # the statement's first four, which name what it creates
+    prev, body = "", ""  # the last word or character, and what _WITH_BODY found
+    parens = 0
+    depth: int | None = None  # CASE nesting inside a BEGIN ATOMIC body; None outside one
+    i, n = 0, len(text)
     while i < n:
         if (end := _skip(text, i)) is not None:
             i = end
-        elif text[i] == ";":
-            parts.append(text[start:i])
-            start = i = i + 1
-        else:
+            continue
+        ch = text[i]
+        if not _is_ident_char(text, i):
+            if ch == ";" and depth is None and not (parens and body == "RULE"):
+                yield i
+                words, body, parens = [], "", 0
+            parens = max(0, parens + (ch == "(") - (ch == ")"))
+            if not ch.isspace():
+                prev = ch
             i += 1
+            continue
+        j = i
+        while j < n and _is_ident_char(text, j):
+            j += 1
+        word = text[i:j].upper()
+        if len(words) < 4:
+            words.append(word)
+            if (match := _WITH_BODY.fullmatch(" ".join(words))) is not None:
+                body = match.group(1)
+        if prev in ("AS", "."):  # a column label or name: "AS end", "t.case"
+            pass
+        elif depth is not None:
+            if word == "CASE":
+                depth += 1
+            elif word == "END":
+                depth = None if depth == 0 else depth - 1
+        elif word == "ATOMIC" and prev == "BEGIN" and body and not parens:
+            depth = 0
+        prev, i = word, j
+
+
+def split_statements(text: str) -> list[str]:
+    """Split SQL on top-level semicolons, honouring single/double quotes, dollar-quoted
+    bodies, ``BEGIN ATOMIC`` bodies and comments, so the console can run several statements
+    in one go."""
+    parts: list[str] = []
+    start = 0
+    for end in _statement_ends(text):
+        parts.append(text[start:end])
+        start = end + 1
     parts.append(text[start:])
     return [p.strip() for p in parts if first_token(p) < len(p)]
 
@@ -146,40 +190,10 @@ _TRANSACTION_CONTROL = re.compile(
 
 
 def transaction_control(text: str) -> str | None:
-    """The first transaction-control statement in ``text`` (``COMMIT``...), or None.
-
-    A SQL-standard function body (``BEGIN ATOMIC ... END``) holds semicolons outside any
-    quotes, so its statements and closing ``END`` are skipped, not read as control. Words
-    are read only outside quotes and comments (K3), and a ``CASE ... END`` inside the body
-    does not close it (K2)."""
-    depth: int | None = None  # CASE nesting inside a BEGIN ATOMIC body; None outside one
-    start, prev, i, n = True, "", 0, len(text)
-    while i < n:
-        if (end := _skip(text, i)) is not None:
-            i = end
-            continue
-        ch = text[i]
-        if not _is_ident_char(text, i):
-            if ch == ";" and depth is None:
-                start = True
-            elif not ch.isspace():
-                start = False
-            i += 1
-            continue
-        j = i
-        while j < n and _is_ident_char(text, j):
-            j += 1
-        word = text[i:j].upper()
-        if depth is not None:
-            if word == "CASE":
-                depth += 1
-            elif word == "END":
-                depth = None if depth == 0 else depth - 1
-        elif start and (match := _TRANSACTION_CONTROL.match(text, i)) is not None:
+    """The first transaction-control statement in ``text`` (``COMMIT``...), or None."""
+    for statement in split_statements(text):
+        if match := _TRANSACTION_CONTROL.match(statement, first_token(statement)):
             return match.group(0).upper()
-        elif word == "ATOMIC" and prev == "BEGIN":
-            depth = 0
-        start, prev, i = False, word, j
     return None
 
 

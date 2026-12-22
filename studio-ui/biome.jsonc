@@ -30,10 +30,10 @@
     "rules": {
       "preset": "recommended",
       "a11y": {
-        // <label> wraps the shadcn <Input> (a styled <input>) in row-dialog.tsx.
+        // <label> wraps the shadcn <Textarea> in row-dialog.tsx.
         "noLabelWithoutControl": {
           "level": "error",
-          "options": { "inputComponents": ["Input"] }
+          "options": { "inputComponents": ["Input", "Textarea"] }
         }
       },
       "suspicious": {
