@@ -66,6 +66,7 @@ from mizzle.dialects.base import (
     ResetMode,
 )
 from mizzle.dialects.postgres import PostgresDialect
+from mizzle.dialects.postgres.driver import PostgresDriver
 from mizzle.dialects.postgres.types import CustomColumn
 from mizzle.tracing import Tracer
 
@@ -1358,12 +1359,13 @@ class Database(Session):
         ``tracer`` (see ``mizzle.tracing``) opens a span around each statement and
         transaction. ``on_connect`` runs on each new connection (e.g. ``SET search_path`` or
         session settings), and again after a connection is reset (see ``reset_connections``),
-        because a reset undoes what the hook set; ``server_settings`` sets PostgreSQL GUCs for
-        every connection. ``connect_retries`` (with ``connect_backoff`` seconds, doubling each
-        time) retries a failed connection, to survive a database that is not up yet.
-        ``connect_timeout`` limits how long opening one connection may take, and
-        ``acquire_timeout`` how long a query waits for a free pooled connection (None: no
-        limit); both raise ``ConnectionError``.
+        because a reset undoes what the hook set; it has 30 seconds each time.
+        ``server_settings`` sets PostgreSQL GUCs for every connection. ``connect_retries`` (with
+        ``connect_backoff`` seconds, doubling each time) retries a failed connection, to survive a
+        database that is not up yet. ``connect_timeout`` limits how long opening one connection may
+        take (for each host, if the URL has several; without the ``on_connect`` hook), and
+        ``acquire_timeout`` how long a query waits for a free pooled connection (None: no limit);
+        both raise ``ConnectionError``.
 
         ``reset_connections="auto"`` (the default) resets a connection's session state when
         it goes back to the pool only after a statement that may have changed it: raw
@@ -1503,6 +1505,9 @@ class Database(Session):
         # Start every pool's shutdown before waiting. A cancelled caller can
         # then rejoin the same shutdown even after the drivers are detached (P04).
         if self._shutdown is None:
+            for driver in (self._driver, *self._replicas):
+                if isinstance(driver, PostgresDriver):
+                    driver.check_loop()  # raises while the pools can still be closed
             drivers = self._swap_drivers(None)
             self._shutdown = asyncio.gather(*(driver.close() for driver in drivers))
         await asyncio.shield(self._shutdown)

@@ -27,14 +27,16 @@ from collections.abc import (
 )
 from contextlib import asynccontextmanager, suppress
 from decimal import Decimal
+from functools import partial
 from numbers import Integral, Real
 from traceback import walk_tb
 from typing import BinaryIO, NamedTuple, Self, cast, final, override
-from urllib.parse import parse_qsl, unquote_plus, urlsplit
+from urllib.parse import parse_qsl, unquote, unquote_plus, urlsplit
 
 import asyncpg
 from asyncpg import exceptions as pg
 from asyncpg.prepared_stmt import PreparedStatement
+from asyncpg.protocol import NO_TIMEOUT
 
 from mizzle.core.errors import (
     CheckViolation,
@@ -474,6 +476,29 @@ def _outdated(exc: BaseException | None) -> bool:
     )
 
 
+def _refuse_client_copy(sql: str) -> None:
+    """Refuse a COPY from or to the client, which only asyncpg's own COPY calls can speak:
+    sent as a plain statement, FROM STDIN waited for rows for ever, with its table locked,
+    and TO STDOUT dropped its rows."""
+    lowered = sql.lower()
+    if "copy" not in lowered or "std" not in lowered:
+        return
+    from mizzle.kit.sqltext import expression_tokens  # mizzle.kit imports the dialects
+
+    copying, depth, before = False, 0, ";"
+    for token in expression_tokens(sql):
+        if before == ";":
+            copying, depth = token == "copy", 0
+        elif copying and not depth and before in ("from", "to") and token in ("stdin", "stdout"):
+            use = "copy_into()" if before == "from" else "copy_to()"
+            raise QueryError(
+                f"COPY {before.upper()} {token.upper()} cannot run as a plain statement: use "
+                f"db.{use}. A COPY with a server file or PROGRAM can"
+            )
+        depth += (token == "(") - (token == ")")
+        before = token
+
+
 async def _finish(conn: asyncpg.Connection, sql: str) -> None:
     """Run a statement that needs no work: a savepoint, a ROLLBACK, a reset. It has
     ``ANSWER_TIMEOUT`` whatever the query timeout is: without a limit, a frozen server kept
@@ -488,6 +513,59 @@ async def _finish(conn: asyncpg.Connection, sql: str) -> None:
         raise pg.ConnectionDoesNotExistError(
             f"the server did not answer within {ANSWER_TIMEOUT:g}s; the connection was closed"
         ) from None
+
+
+def _is_cancelling(conn: asyncpg.Connection) -> bool:
+    """Whether asyncpg waits for the server to confirm a cancel."""
+    return not conn.is_closed() and cast(bool, conn._protocol._is_cancelling())  # type: ignore[attr-defined]
+
+
+def _answered(conn: asyncpg.Connection) -> bool:
+    """Whether the statement being sent is over: the server refused it, or was lost. A
+    cancel would then wait for an answer that never comes."""
+    try:
+        # Does nothing while asyncpg waits for an answer; there is no public way to ask.
+        conn._protocol._on_timeout(None)  # type: ignore[attr-defined]
+    except AttributeError:  # nothing is waited for
+        return True
+    return False
+
+
+@final
+class _Feed:
+    """The rows of a COPY FROM or an executemany(). To end one early, it is asyncpg's loop
+    over the rows that has to fail: only then does asyncpg tell the server that no more
+    rows come, so the connection (and a transaction around a savepoint) can go on."""
+
+    def __init__(self, conn: asyncpg.Connection, rows: Iterable[object], *, copy: bool) -> None:
+        self._conn = conn
+        self._rows = rows
+        self._copy = copy
+        self.sending = False  # asyncpg is in its loop over the rows
+        self.stopped = False  # set to end that loop at the next row
+        self.error: Exception | None = None  # what the rows themselves raised
+
+    def __iter__(self) -> Iterator[object]:
+        self.sending = True
+        try:
+            for row in self._rows:
+                if self.stopped:
+                    break
+                yield row
+            else:
+                return
+        except Exception as exc:
+            self.error = exc
+        finally:
+            self.sending = False
+        if self._copy:
+            if _answered(self._conn):
+                return  # asyncpg goes on to raise the server's error
+            if not _is_cancelling(self._conn):
+                raise self.error or asyncio.CancelledError
+        # What asyncpg's own limit raises: executemany() then ends what it sent, and COPY
+        # does not ask for a second cancel.
+        raise TimeoutError
 
 
 class PostgresConnection:
@@ -520,11 +598,21 @@ class PostgresConnection:
         except AttributeError:  # asyncpg's own, once the connection was terminated
             raise asyncpg.InterfaceError("the connection is closed") from None
 
-    async def _sending[R](self, run: Coroutine[object, object, R]) -> R:
-        """``run``, a statement that sends a lot (COPY FROM, executemany). While the send
-        buffer is full, asyncpg waits for room: for ever once the connection is lost, and
-        its executemany() ignores a cancel there. So it runs in a task that both can end."""
+    def _limit(self, timeout: float | None) -> float | None:
+        """``timeout``, or the pool's ``query_timeout``."""
+        if timeout is not None:
+            return timeout
+        return cast(_PoolConnection, self._conn)._config.command_timeout  # pyright: ignore[reportPrivateUsage]
+
+    async def _sending[R](
+        self, run: Coroutine[object, object, R], feed: _Feed, timeout: float | None
+    ) -> R:
+        """``run``, a statement that sends the rows of ``feed``. While the send buffer is
+        full, asyncpg waits for room: for ever once the connection is lost or the server
+        frozen, and its executemany() ignores a cancel there. So it runs in a task that a
+        lost connection, the timeout and a cancel can end."""
         conn = self._conn
+        protocol = cast(asyncio.Protocol | None, getattr(conn, "_protocol", None))
         lost: asyncio.Future[None] = asyncio.get_running_loop().create_future()
 
         def on_lost(_: object) -> None:
@@ -535,11 +623,20 @@ class PostgresConnection:
         task = asyncio.ensure_future(run)
         cancel: asyncio.CancelledError | None = None
         try:
-            await asyncio.wait((task, lost), return_when=asyncio.FIRST_COMPLETED)
+            await asyncio.wait(
+                (task, lost), timeout=self._limit(timeout), return_when=asyncio.FIRST_COMPLETED
+            )
         except asyncio.CancelledError as exc:
             cancel = exc
+        timed_out = not lost.done()
+        feed.stopped = True
+        steps = 0
         while not task.done():
-            task.cancel()
+            if feed.sending and protocol is not None and steps < 10:
+                protocol.resume_writing()  # to the next row, which ends it
+            else:
+                task.cancel()
+            steps += 1
             try:
                 await asyncio.sleep(0)
             except asyncio.CancelledError as exc:
@@ -551,6 +648,8 @@ class PostgresConnection:
                 task.exception()  # seen: asyncio would log it
             raise cancel
         if task.cancelled():
+            if timed_out:
+                raise TimeoutError
             conn.terminate()
             raise pg.ConnectionDoesNotExistError(_LOST)
         return task.result()
@@ -615,7 +714,9 @@ class PostgresConnection:
         *,
         session_safe: bool = False,
     ) -> list[Row]:
-        self.dirty |= not session_safe
+        if not session_safe:  # raw SQL
+            _refuse_client_copy(sql)
+            self.dirty = True
         values = _checked_all(params)
         try:
             return list(
@@ -627,6 +728,7 @@ class PostgresConnection:
     async def fetch_dicts(
         self, sql: str, params: Sequence[object], timeout: float | None = None
     ) -> list[dict[str, object]]:
+        _refuse_client_copy(sql)
         self.dirty = True
         values = _checked_all(params)
         try:
@@ -643,7 +745,9 @@ class PostgresConnection:
         *,
         session_safe: bool = False,
     ) -> int:
-        self.dirty |= not session_safe
+        if not session_safe:  # raw SQL
+            _refuse_client_copy(sql)
+            self.dirty = True
         values = _checked_all(params)
         try:
             status = await self._fresh(
@@ -656,15 +760,22 @@ class PostgresConnection:
     async def executemany(
         self, sql: str, params: Sequence[Sequence[object]], timeout: float | None = None
     ) -> int:
+        _refuse_client_copy(sql)
         self.dirty = True
         # A list, not a generator: asyncpg reads it again when it prepares anew. One that is
         # not a sequence is left to asyncpg, which names it in its error.
         sets = [_checked_all(p) if hasattr(p, "__len__") else p for p in params]
+
+        def run() -> Coroutine[object, object, None]:
+            feed = _Feed(self._conn, sets, copy=False)
+            many = self._conn.executemany(
+                sql, cast(list[Sequence[object]], cast(object, feed)), timeout=timeout
+            )
+            return self._sending(many, feed, timeout)
+
         try:
             # asyncpg pipelines these in as few round trips as it can.
-            await self._fresh(
-                sql, lambda: self._sending(self._conn.executemany(sql, sets, timeout=timeout))
-            )
+            await self._fresh(sql, run)
         except Exception as exc:
             raise self._translate(exc, sql, params) from None
         return len(params)
@@ -735,8 +846,10 @@ class PostgresConnection:
                 # The rollback after the body's error failed: the body's error is the one
                 # that matters; the failed rollback is a note on it (C13).
                 body_error.add_note(f"{phase} also failed: {type(exc).__name__}: {exc}")
-                raise body_error from None
-            raise _translate(exc, phase) from None
+            else:
+                raise _translate(exc, phase) from None
+        if body_error is not None:
+            raise body_error  # out here, so that its own __cause__ and __context__ stay
 
     async def cursor(
         self,
@@ -748,7 +861,9 @@ class PostgresConnection:
         session_safe: bool = False,
     ) -> AsyncGenerator[list[Row]]:
         # A protocol-level portal: it ends with the transaction, so it needs no reset.
-        self.dirty |= not session_safe
+        if not session_safe:  # raw SQL
+            _refuse_client_copy(sql)
+            self.dirty = True
         values = _checked_all(params)
         try:
             # Prepared anew, unnamed: a cached statement (asyncpg's, or PgBouncer's for a
@@ -813,7 +928,7 @@ class PostgresConnection:
             except BaseException as exc:
                 copy_error = exc
                 # Not after a cancel: Pool.release() ends that and closes the connection.
-                if not self._conn.is_closed() and not self._conn._protocol._is_cancelling():  # type: ignore[attr-defined]
+                if not self._conn.is_closed() and not _is_cancelling(self._conn):
                     with suppress(Exception):  # the COPY's error is the one that matters
                         await _finish(self._conn, "ROLLBACK")
                 raise
@@ -842,15 +957,8 @@ class PostgresConnection:
         # Errors of the rows themselves (a file read that fails, a row the checks reject) are
         # raised as they are, as in copy_out (G01): mapped, an OSError looked like a lost
         # connection and a ValueError like a value asyncpg could not encode.
-        input_errors: list[Exception] = []
-
-        def read() -> Iterator[Sequence[object]]:
-            try:
-                for record in records:
-                    yield _checked_all(record)
-            except Exception as exc:
-                input_errors.append(exc)
-                raise
+        feed = _Feed(self._conn, map(_checked_all, records), copy=True)
+        rows = cast(Iterable[Sequence[object]], feed)
 
         # The lookup asyncpg caches, in its exact words. Its types were kept after an ALTER
         # TABLE, and COPY stored the bytes of the old type: 1500 became 7.4e-321.
@@ -860,22 +968,25 @@ class PostgresConnection:
             await self._reload_if_stale(lookup, timeout)
             status = await self._sending(
                 self._conn.copy_records_to_table(
-                    table, records=read(), columns=columns, schema_name=schema, timeout=timeout
-                )
+                    table, records=rows, columns=columns, schema_name=schema, timeout=timeout
+                ),
+                feed,
+                timeout,
             )
+            return _rowcount(status)
         except Exception as exc:
-            if input_errors:
-                raise input_errors[0] from None
-            if isinstance(exc, ValueError | TypeError | OverflowError):
-                # asyncpg encodes COPY values in Python; its messages can quote the value.
-                raise DatabaseError(
-                    f"{type(exc).__name__}: a COPY value has the wrong type or cannot be "
-                    "encoded (value hidden)",
-                    sql=sql,
-                    original=exc,
-                ) from None
-            raise self._translate(exc, sql) from None
-        return _rowcount(status)
+            failed = exc
+        if feed.error is not None:
+            raise feed.error
+        if isinstance(failed, ValueError | TypeError | OverflowError):
+            # asyncpg encodes COPY values in Python; its messages can quote the value.
+            raise DatabaseError(
+                f"{type(failed).__name__}: a COPY value has the wrong type or cannot be "
+                "encoded (value hidden)",
+                sql=sql,
+                original=failed,
+            )
+        raise self._translate(failed, sql)
 
     async def copy_out(
         self,
@@ -890,7 +1001,8 @@ class PostgresConnection:
     ) -> int:
         self.dirty |= not session_safe  # raw SQL may set session state (B06)
         # Errors of the output (disk full, a callback that raises) are raised as they are:
-        # mapped like socket errors they would look like a lost connection.
+        # mapped like socket errors they would look like a lost connection. The rest of the
+        # rows is skipped until the COPY ends.
         output_errors: list[Exception | asyncio.CancelledError] = []
         file: BinaryIO | None = None
         sink: BinaryIO | Callable[[bytes], Awaitable[None]]
@@ -900,11 +1012,15 @@ class PostgresConnection:
         else:
             sink = output
 
-        limit = asyncio.timeout(None)
+        stopped = False
+        written = asyncio.Event()  # not set while the output has a chunk
+        written.set()
+        broken: asyncio.Future[None] = asyncio.get_running_loop().create_future()
 
         async def write(chunk: bytes) -> None:
-            if output_errors:
+            if stopped or output_errors:
                 return
+            written.clear()
             try:
                 if callable(sink):
                     await sink(chunk)
@@ -912,21 +1028,12 @@ class PostgresConnection:
                     await asyncio.to_thread(sink.write, chunk)
             except (Exception, asyncio.CancelledError) as exc:
                 output_errors.append(exc)
-                # Not raised here: asyncpg then waits for an answer that a COPY which had
-                # sent everything never gives. The rest is skipped until the COPY ends.
-                loop = asyncio.get_running_loop()
-                wait = ANSWER_TIMEOUT if isinstance(exc, Exception) else CANCEL_WAIT
-                limit.reschedule(loop.time() + wait)
-                sent: asyncio.Future[None] = loop.create_future()
-                cancel = cast(
-                    Callable[[asyncio.Future[None]], None],
-                    self._conn._cancel_current_command,  # type: ignore[attr-defined]  # pyright: ignore[reportAttributeAccessIssue]
-                )
-                cancel(sent)
-                await sent
+                if not broken.done():
+                    broken.set_result(None)
+            finally:
+                written.set()
 
-        failed: Exception | None = None
-        status = ""
+        ended: Exception | asyncio.CancelledError | None = None  # a timeout or a cancel
         try:
             # COPY takes no bind parameters, so their values are written into the SQL here
             # (asyncpg's own version also replaced "$1" inside quoted text).
@@ -936,25 +1043,97 @@ class PostgresConnection:
                     query = await self._fresh(sql, lambda: self._inline(sql, values))
             else:
                 query = sql
-            async with limit:
-                status = await self._conn.copy_from_query(
-                    query, output=write, format=format, header=header or None, timeout=timeout
+            nested = self._in_transaction()
+            # In a task, so that a timeout or a cancel stops the output and not asyncpg, and
+            # without asyncpg's limit: see _stop_copy().
+            copying = asyncio.ensure_future(
+                self._conn.copy_from_query(
+                    query,
+                    output=write,
+                    format=format,
+                    header=header or None,
+                    timeout=cast(float, cast(object, NO_TIMEOUT)),
                 )
+            )
+            try:
+                async with asyncio.timeout(self._limit(timeout)):
+                    await asyncio.wait((copying, broken), return_when=asyncio.FIRST_COMPLETED)
+            except (TimeoutError, asyncio.CancelledError) as exc:
+                ended = exc
+            if not copying.done():
+                stopped = True
+                ended = await self._stop_copy(copying, written, nested) or ended
+            if isinstance(ended, asyncio.CancelledError):
+                raise ended
+            if output_errors and (ended is None or isinstance(output_errors[0], Exception)):
+                raise output_errors[0]
+            if stopped and ended is not None:
+                raise ended
+            return _rowcount(copying.result())
         except MizzleError:
             raise  # SQL copy_to() will not write values into
         except Exception as exc:
-            failed = exc
+            if output_errors and exc is output_errors[0]:
+                raise
+            raise self._translate(exc, sql, params) from None
         finally:
             if file is not None:
                 file.close()
-        if output_errors:
-            task = asyncio.current_task()
-            if isinstance(output_errors[0], Exception) or (task and task.cancelling()):
-                raise output_errors[0]
-            failed = TimeoutError()  # not the caller's cancel: the timeout, which asyncpg ends
-        if failed is not None:
-            raise self._translate(failed, sql, params) from None
-        return _rowcount(status)
+
+    async def _stop_copy(
+        self, copying: asyncio.Task[str], written: asyncio.Event, nested: bool
+    ) -> asyncio.CancelledError | None:
+        """End a COPY TO whose output failed, or that timed out or was cancelled, and keep the
+        connection. The server is asked to cancel it, while asyncpg reads on to its end.
+        asyncpg's own cancel does nothing if the next chunk is already there, and waits for
+        an answer that never comes if the server has sent everything. Returns a cancel of
+        the caller meanwhile."""
+        conn, loop = self._conn, asyncio.get_running_loop()
+        cancel: asyncio.CancelledError | None = None
+        if not written.is_set():
+            copying.cancel()  # reaches the output, which may take its time to clean up
+        while not written.is_set():
+            try:
+                await written.wait()
+            except asyncio.CancelledError as exc:
+                cancel = exc
+                if not written.is_set():  # else it would reach asyncpg
+                    copying.cancel()
+
+        ask = cast(
+            Callable[[asyncio.Future[None]], None],
+            conn._cancel_current_command,  # type: ignore[attr-defined]  # pyright: ignore[reportAttributeAccessIssue]
+        )
+        sent: asyncio.Future[None] = loop.create_future()
+        ask(sent)
+        # In a transaction nothing else can end it, so the server gets all its time.
+        end = loop.time() + (ANSWER_TIMEOUT if nested else CANCEL_WAIT)
+        while waiting := [future for future in (copying, sent) if not future.done()]:
+            if (left := end - loop.time()) <= 0:
+                break
+            if sent.done():  # it may have come before the COPY did
+                sent = loop.create_future()
+                ask(sent)
+                waiting.append(sent)
+            try:
+                await asyncio.wait(waiting, timeout=min(left, CANCEL_WAIT))
+            except asyncio.CancelledError as exc:
+                cancel = exc
+        # Until the request was sent, it could still hit the next statement.
+        clean = copying.done() and sent.done()
+        if nested and not clean:
+            conn.terminate()
+        while not copying.done():  # asyncpg's cancel: Pool.release() waits for its answer
+            copying.cancel()
+            try:
+                await asyncio.sleep(0)
+            except asyncio.CancelledError as exc:
+                cancel = exc
+        if not copying.cancelled():
+            copying.exception()  # seen: asyncio would log it
+        if not clean and not _is_closed(conn) and not _is_cancelling(conn):
+            conn.terminate()
+        return cancel
 
 
 class _Config(NamedTuple):
@@ -963,9 +1142,24 @@ class _Config(NamedTuple):
     command_timeout: float | None
 
 
-# For on_connect after a reset. It is the user's code, so more than ANSWER_TIMEOUT: as much as
-# acquire_timeout gives it on a new connection by default.
+# For on_connect, on a new connection and after a reset. It is the user's code, and may be slow
+# and right, so more than ANSWER_TIMEOUT and connect_timeout: the default acquire_timeout.
 _HOOK_TIMEOUT = 30.0
+
+
+async def _run_hook(
+    hook: Callable[[PostgresConnection], Awaitable[None]], conn: asyncpg.Connection
+) -> None:
+    limit = asyncio.timeout(_HOOK_TIMEOUT)
+    try:
+        async with limit:
+            await hook(PostgresConnection(conn))
+    except TimeoutError:
+        if not limit.expired():
+            raise  # the hook's own
+        raise DbConnectionError(
+            f"the on_connect hook did not finish within {_HOOK_TIMEOUT:g}s"
+        ) from None
 
 
 @final
@@ -1055,8 +1249,7 @@ class _PoolConnection(asyncpg.Connection):
             await _finish(self, f"{self.get_reset_query()}\n{more}")
         hook = self._mizzle_on_connect
         if hook is not None and reset:
-            async with asyncio.timeout(_HOOK_TIMEOUT):
-                await hook(PostgresConnection(self))
+            await _run_hook(hook, self)
 
 
 async def _reset_connection(conn: asyncpg.Connection) -> None:
@@ -1391,6 +1584,107 @@ def _is_closed(conn: asyncpg.Connection) -> bool:
         return True
 
 
+def _system_roots(url: str) -> bool:
+    """Check the certificate files the URL names, and whether ``sslrootcert=system`` asks for
+    the system's trust store. asyncpg's own errors blame the password or name no file."""
+    try:
+        options = dict(parse_qsl(urlsplit(url).query))
+    except ValueError:
+        return False  # asyncpg raises the error
+    root = options.get("sslrootcert") or os.getenv("PGSSLROOTCERT")
+    given = options.get("sslmode") or os.getenv("PGSSLMODE")
+    # As in libpq: "system" is the default of no other mode, and refuses any weaker one.
+    mode = (given or ("verify-full" if root == "system" else "prefer")).replace("_", "-")
+    if root == "system":
+        if mode != "verify-full":
+            raise _bad_tls("sslrootcert=system needs sslmode=verify-full")
+        for option in ("sslcert", "sslkey", "sslcrl"):
+            if options.get(option):
+                raise _bad_tls(f"sslrootcert=system cannot be used with {option}: give a file")
+        for option in ("ssl_min_protocol_version", "ssl_max_protocol_version"):
+            if options.get(option):
+                raise _bad_tls(f"sslrootcert=system cannot be used with {option}")
+        return True
+    if mode not in ("require", "verify-ca", "verify-full"):
+        return False
+    files = {key: options.get(key) for key in ("sslcrl", "sslcert", "sslkey")}
+    files["sslrootcert"] = root
+    for option, path in files.items():
+        if path and not (os.path.isfile(path) and os.access(path, os.R_OK)):
+            raise _bad_tls(f"the {option} file {path!r} does not exist or cannot be read")
+    if not root and mode != "require":
+        default = os.path.expanduser("~/.postgresql/root.crt")
+        if not os.path.isfile(default):
+            raise _bad_tls(
+                f"sslmode={mode} needs the certificate of the server's authority: add "
+                "sslrootcert=/path/to/ca.crt, or sslrootcert=system with sslmode=verify-full "
+                f"for a public one ({default!r} does not exist)"
+            )
+    return False
+
+
+def _bad_tls(detail: str) -> DbConnectionError:
+    error = DbConnectionError(f"could not connect: {detail}")
+    error.retryable = False
+    return error
+
+
+def _host_list(url: str) -> list[tuple[str, int]]:
+    """The hosts of a URL that names several, read as asyncpg does; else empty."""
+    base, _, query = url.partition("#")[0].partition("?")
+    options = dict(parse_qsl(query))
+    names = base.partition("://")[2].partition("/")[0].rpartition("@")[2]
+    ports: list[str] = []
+    if names:
+        names = unquote(names)
+    else:
+        names, ports = options.get("host", ""), options.get("port", "").split(",")
+    hosts = names.split(",")
+    if len(hosts) == 1:
+        return []
+    if not any(ports):
+        ports = []
+    defaults = ports or os.getenv("PGPORT", "5432").split(",")
+    if len(defaults) == 1:
+        defaults *= len(hosts)
+    if len(defaults) != len(hosts):
+        return []  # asyncpg raises the error
+    found: list[tuple[str, int]] = []
+    for name, default in zip(hosts, defaults, strict=True):
+        split = re.fullmatch(r"(/.*|\[[^\]]+\]|[^:]*)(?::(\d*))?", name)
+        port = default if ports or split is None or not split[2] else split[2]
+        if split is None or not split[1] or not _port_ok(port):
+            return []
+        found.append((split[1].strip("[]"), int(port)))
+    return found
+
+
+async def _connect_any(
+    url: str, connect: Callable[..., Awaitable[asyncpg.Connection]]
+) -> asyncpg.Connection:
+    """``connect(url)``, one host at a time if there are several: each has the whole
+    connect_timeout, as in libpq. asyncpg has one limit for all, so a first host that did
+    not answer used it up and the second was never tried."""
+    hosts = _host_list(url)
+    if not hosts:
+        return await connect(url)
+    wanted = dict(parse_qsl(urlsplit(url).query)).get("target_session_attrs") or os.getenv(
+        "PGTARGETSESSIONATTRS"
+    )
+    # asyncpg takes any single host for "prefer-standby": a standby first, then any.
+    rounds = ("standby", "any") if wanted == "prefer-standby" else (wanted,)
+    failed: Exception | None = None
+    for attrs in rounds:
+        for host, port in hosts:
+            try:
+                return await connect(url, host=[host], port=[port], target_session_attrs=attrs)
+            except (OSError, pg.CannotConnectNowError, pg.TargetServerAttributeNotMatched) as exc:
+                if failed is None or not isinstance(exc, pg.TargetServerAttributeNotMatched):
+                    failed = exc
+    assert failed is not None
+    raise failed
+
+
 async def _connect(
     url: str,
     *,
@@ -1402,29 +1696,32 @@ async def _connect(
 ) -> asyncpg.Connection:
     """``asyncpg.connect()`` with its errors translated here, around nothing else: an
     ``on_connect`` hook can raise the same types, and its error must reach the user."""
+    connect = partial(
+        asyncpg.connect,
+        # asyncpg's default waits 60 s on a hung server (R7). None: no limit.
+        timeout=cast(float, timeout),
+        command_timeout=command_timeout,
+        statement_cache_size=statement_cache_size,
+        # asyncpg refuses a number here: {"statement_timeout": 5000}
+        server_settings={k: str(v) for k, v in (server_settings or {}).items()},
+        connection_class=connection_class,
+        ssl=_system_roots(url) or None,
+    )
     try:
-        return await asyncpg.connect(
-            url,
-            # asyncpg's default waits 60 s on a hung server (R7). None: no limit.
-            timeout=cast(float, timeout),
-            command_timeout=command_timeout,
-            statement_cache_size=statement_cache_size,
-            # asyncpg refuses a number here: {"statement_timeout": 5000}
-            server_settings={k: str(v) for k, v in (server_settings or {}).items()},
-            connection_class=connection_class,
-        )
-    except (asyncpg.ClientConfigurationError, ValueError) as exc:
+        return await _connect_any(url, connect)
+    except (OSError, asyncpg.PostgresError, asyncpg.InterfaceError, ValueError) as exc:
+        # A refused certificate is a ValueError too, but no fault of the URL.
+        if isinstance(exc, OSError) or not isinstance(exc, ValueError):
+            # The URL is left out on purpose: it may contain a password.
+            error = DbConnectionError(f"could not connect: {type(exc).__name__}: {exc}")
+            # A wrong password or a missing database does not fix itself: the caller's
+            # retry loop must not sleep and try again (R4).
+            error.retryable = _retryable(exc)
+            raise error from exc
         # A bad option (sslmode), or asyncpg's own URL parser ("bad query field") with
         # pieces of the URL in its message (R7-2): raised below, outside this block, so
         # the parser's error is not kept as __context__ either.
         malformed = _malformed(url, exc)
-    except (OSError, asyncpg.PostgresError, asyncpg.InterfaceError, TimeoutError) as exc:
-        # The URL is left out on purpose: it may contain a password.
-        error = DbConnectionError(f"could not connect: {type(exc).__name__}: {exc}")
-        # A wrong password or a missing database does not fix itself: the caller's
-        # retry loop must not sleep and try again (R4).
-        error.retryable = _retryable(exc)
-        raise error from exc
     raise malformed
 
 
@@ -1451,7 +1748,7 @@ class _Listener[T]:
 
     def __init__(
         self,
-        open_connection: Callable[[], Awaitable[asyncpg.Connection]],
+        open_connection: Callable[[], Awaitable[tuple[asyncpg.Connection, float | None]]],
         channels: Sequence[str],
         decode: Callable[[str], T],
         max_queue: int,
@@ -1475,13 +1772,16 @@ class _Listener[T]:
         self._conn = await self._listen()
 
     async def _listen(self) -> asyncpg.Connection:
-        conn = self._starting = await self._open_connection()
+        conn, limit = await self._open_connection()  # its connect_timeout holds here too
+        self._starting = conn
         try:
-            for channel in self._channels:  # asyncpg quotes the channel name
-                await conn.add_listener(channel, self._on_notify)
-            conn.add_termination_listener(self._on_lost)
-            if await _behind_pooler(conn):
-                await self._check_delivery(conn)
+            async with asyncio.timeout(limit):
+                for channel in self._channels:  # asyncpg quotes the channel name
+                    await conn.add_listener(channel, self._on_notify)
+                conn.add_termination_listener(self._on_lost)
+                pooled = await _behind_pooler(conn)
+            if pooled:
+                await self._check_delivery(conn, limit)
         except BaseException as exc:
             conn.terminate()
             # What it was sent goes with it: kept, it filled the queue of the next one, whose
@@ -1490,12 +1790,14 @@ class _Listener[T]:
             self._overflow = False
             if isinstance(exc, MizzleError) or not isinstance(exc, Exception):
                 raise
+            if isinstance(exc, TimeoutError):  # a lost connection: _reconnect() tries again
+                raise DbConnectionError("the server did not answer LISTEN in time") from None
             raise _translate(exc, "LISTEN") from None
         finally:
             self._starting = None
         return conn
 
-    async def _check_delivery(self, conn: asyncpg.Connection) -> None:
+    async def _check_delivery(self, conn: asyncpg.Connection, limit: float | None) -> None:
         """Through a pooler, check that a notification sent from another connection
         arrives. PgBouncer in transaction mode drops them: the server session that ran
         LISTEN goes back to its pool, and notifications to an idle one are discarded."""
@@ -1505,13 +1807,14 @@ class _Listener[T]:
         def on_probe(*_: object) -> None:
             arrived.set()
 
-        await conn.add_listener(channel, on_probe)
+        sender, _ = await self._open_connection()
         try:
-            sender = await self._open_connection()
-            try:
+            async with asyncio.timeout(limit):
+                await conn.add_listener(channel, on_probe)
                 await sender.execute("SELECT pg_catalog.pg_notify($1, '')", channel)
-            finally:
-                await sender.close()
+        finally:
+            sender.terminate()
+        try:
             async with asyncio.timeout(_PROBE_TIMEOUT):
                 await arrived.wait()
         except TimeoutError:
@@ -1521,7 +1824,7 @@ class _Listener[T]:
                 "transaction mode drops them). Pass listen(url=...) with a URL straight to "
                 "PostgreSQL, or to the pooler in session mode"
             ) from None
-        finally:
+        async with asyncio.timeout(limit):  # after an error, _listen() closes the connection
             await conn.remove_listener(channel, on_probe)
 
     def _on_notify(self, conn: object, pid: int, channel: str, payload: object, /) -> None:
@@ -1613,13 +1916,14 @@ class PostgresDriver:
     _pool: Pool
     acquire_timeout: float | None
     last_acquire_ms: float
-    _connect_one: Callable[[str | None], Awaitable[asyncpg.Connection]] | None
+    _connect_one: Callable[[str | None], Awaitable[tuple[asyncpg.Connection, float | None]]] | None
 
     def __init__(
         self,
         pool: Pool,
         acquire_timeout: float | None = 30.0,
-        connect_one: Callable[[str | None], Awaitable[asyncpg.Connection]] | None = None,
+        connect_one: Callable[[str | None], Awaitable[tuple[asyncpg.Connection, float | None]]]
+        | None = None,
     ) -> None:
         self._pool = pool
         self.acquire_timeout = acquire_timeout
@@ -1653,7 +1957,7 @@ class PostgresDriver:
                 conn.set_on_connect(on_connect)
                 conn.set_reset_mode(reset_connections)
             if on_connect is not None:
-                await on_connect(PostgresConnection(conn))
+                await _run_hook(on_connect, conn)
 
         async def open_pooled() -> asyncpg.Connection:
             conn = await _connect(
@@ -1683,8 +1987,9 @@ class PostgresDriver:
         )
         await pool.start()
 
-        async def connect_one(target: str | None) -> asyncpg.Connection:
-            """One connection outside the pool, set up as the pool's are."""
+        async def connect_one(target: str | None) -> tuple[asyncpg.Connection, float | None]:
+            """One connection outside the pool, set up as the pool's are, and its
+            ``connect_timeout``."""
             link, limit = url, open_timeout
             if target:  # listen(url=...)
                 link, limit = _prepare_url(target, connect_timeout)
@@ -1697,11 +2002,11 @@ class PostgresDriver:
             try:
                 await _init_connection(conn)
                 if on_connect is not None:
-                    await on_connect(PostgresConnection(conn))
+                    await _run_hook(on_connect, conn)
             except BaseException:
                 conn.terminate()
                 raise
-            return conn
+            return conn, limit
 
         return cls(pool, acquire_timeout, connect_one)
 
@@ -1719,6 +2024,13 @@ class PostgresDriver:
             min_size=self._pool.min_size,
             wait_ms=self.last_acquire_ms,
         )
+
+    def check_loop(self) -> None:
+        """Raise the error of ``close()`` in the wrong event loop, before anything changes."""
+        try:
+            self._pool.check_loop()
+        except asyncpg.InterfaceError as exc:
+            raise DbConnectionError(f"could not close the pool: {exc}") from exc
 
     async def close(self) -> None:
         try:

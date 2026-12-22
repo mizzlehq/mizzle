@@ -1,9 +1,16 @@
 """What the PostgreSQL driver makes of a database URL before asyncpg reads it."""
 
+from pathlib import Path
+
 import pytest
 
 from mizzle import ConnectionError
-from mizzle.dialects.postgres.driver import _prepare_url
+from mizzle.dialects.postgres.driver import (
+    PostgresDriver,
+    _host_list,
+    _prepare_url,
+    _system_roots,
+)
 
 
 @pytest.mark.parametrize(
@@ -95,3 +102,54 @@ def test_protection_asyncpg_cannot_give_is_an_error(option: str) -> None:
     with pytest.raises(ConnectionError, match=option.partition("=")[0]) as bad:
         _prepare_url(f"postgresql://u:p@h/db?sslmode=require&{option}", 10.0)
     assert not bad.value.retryable and "verify-full" in str(bad.value)
+
+
+@pytest.mark.parametrize(
+    ("query", "message"),
+    [
+        ("sslmode=verify-full&sslrootcert=/no/ca.crt", "sslrootcert file '/no/ca.crt'"),
+        ("sslmode=require&sslrootcert=/no/ca.crt", "sslrootcert file '/no/ca.crt'"),
+        ("sslmode=require&sslcert=/no/me.crt", "sslcert file ./no/me.crt"),
+        ("sslmode=verify-full", "add sslrootcert=/path/to/ca.crt, or sslrootcert=system"),
+        ("sslmode=verify-ca", "add sslrootcert=/path/to/ca.crt"),
+        ("sslmode=require&sslrootcert=system", "needs sslmode=verify-full"),
+        ("sslcert=/me.crt&sslrootcert=system", "cannot be used with sslcert"),
+    ],
+)
+async def test_a_missing_certificate_is_named(
+    query: str, message: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # It was "percent-encode special characters", or FileNotFoundError without a name.
+    monkeypatch.setenv("HOME", str(tmp_path))
+    for name in ("PGSSLMODE", "PGSSLROOTCERT"):
+        monkeypatch.delenv(name, raising=False)
+    with pytest.raises(ConnectionError, match=message) as bad:
+        await PostgresDriver.connect(f"postgresql://u:p@127.0.0.1:1/db?{query}")
+    assert not bad.value.retryable
+
+
+def test_no_certificate_is_needed_without_a_check(monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in ("PGSSLMODE", "PGSSLROOTCERT"):
+        monkeypatch.delenv(name, raising=False)
+    for query in ("", "?sslmode=require", "?sslmode=disable&sslrootcert=/no/ca.crt"):
+        assert _system_roots(f"postgresql://u:p@h/db{query}") is False
+
+
+@pytest.mark.parametrize(
+    ("url", "hosts"),
+    [
+        ("postgresql://u:p@h1:1,h2:2/db", [("h1", 1), ("h2", 2)]),
+        ("postgresql://u:p@h1,h2:2/db?port=9", [("h1", 5432), ("h2", 2)]),
+        ("postgresql://u:p@/db?host=h1:1,[::1]:2,[::2]", [("h1", 1), ("::1", 2), ("::2", 5432)]),
+        ("postgresql:///db?host=/run/pg,h2&port=1,2", [("/run/pg", 1), ("h2", 2)]),
+        ("postgresql:///db?host=h1,h2&port=7", [("h1", 7), ("h2", 7)]),
+        ("postgresql://u:p@h1:1/db", []),
+        ("postgresql:///db", []),
+        ("postgresql:///db?host=h1,h2,h3&port=1,2", []),  # asyncpg names the mistake
+    ],
+)
+def test_the_hosts_of_a_list(
+    url: str, hosts: list[tuple[str, int]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("PGPORT", raising=False)
+    assert _host_list(url) == hosts

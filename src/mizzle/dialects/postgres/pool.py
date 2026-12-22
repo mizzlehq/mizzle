@@ -171,7 +171,10 @@ class Pool:
         if loop is not self._loop:
             if self._size:
                 raise asyncpg.InterfaceError(_OTHER_LOOP)
-            self._loop = loop  # nothing was opened in the other one
+            self._loop = loop  # nothing is open in the other one
+            if self._idle_timer is not None:  # it would never run here
+                self._idle_timer.cancel()
+                self._idle_timer = None
         taken = self.take()
         if taken is not None:
             return taken
@@ -341,11 +344,17 @@ class Pool:
         if self._released is not None and self._in_use == 0:
             self._released.set()
 
+    def check_loop(self) -> None:
+        """Raise if ``close()`` cannot work here: the connections belong to another event loop
+        that still runs."""
+        other = asyncio.get_running_loop() is not self._loop
+        if other and self._size and self._loop.is_running():
+            raise asyncpg.InterfaceError(_OTHER_LOOP)
+
     async def close(self) -> None:
         """Wait for the connections in use to come back, then close them all."""
+        self.check_loop()
         if asyncio.get_running_loop() is not self._loop and self._size:
-            if self._loop.is_running():
-                raise asyncpg.InterfaceError(_OTHER_LOOP)
             # Their loop has ended: nothing will come back, and nothing can be waited for.
             self._closing = True
             self._size = self._in_use = 0

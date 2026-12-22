@@ -35,7 +35,7 @@ class FakeConnection:
 
 
 def fake_pool(
-    *, max_size: int = 1, reset_gate: asyncio.Event | None = None
+    *, max_size: int = 1, reset_gate: asyncio.Event | None = None, max_idle: float = 0
 ) -> tuple[Pool, list[FakeConnection]]:
     opened: list[FakeConnection] = []
 
@@ -48,7 +48,7 @@ def fake_pool(
         if reset_gate is not None:
             await reset_gate.wait()
 
-    return Pool(connect, reset, min_size=0, max_size=max_size, max_idle=0), opened
+    return Pool(connect, reset, min_size=0, max_size=max_size, max_idle=max_idle), opened
 
 
 async def test_close_waits_for_a_reset_in_progress() -> None:
@@ -106,3 +106,22 @@ async def test_cancelled_close_can_be_awaited_again() -> None:
     await pool.release(*held)
     await pool.close()
     assert pool.size() == 0 and all(c.closed for c in opened)
+
+
+def test_idle_connections_are_closed_in_the_next_loop_too() -> None:
+    # The timer of the first loop was kept, so none was ever set in the second.
+    async def use(pool: Pool | None) -> Pool:
+        if pool is None:
+            pool, _ = fake_pool(max_idle=0.05)
+        await pool.release(*await pool.acquire(None))
+        return pool
+
+    async def again(pool: Pool) -> None:
+        await use(pool)
+        async with asyncio.timeout(5):
+            while pool.size():
+                await asyncio.sleep(0.01)
+
+    pool = asyncio.run(use(None))
+    pool.expire()  # empty, with the timer set
+    asyncio.run(again(pool))
