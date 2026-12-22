@@ -83,7 +83,7 @@ export function ResultTable({ result }: { result: SqlStatementResult }) {
 }
 
 export function SqlConsole({ readOnly, onRan }: { readOnly: boolean; onRan: () => void }) {
-  const [text, setText] = useState("select now()")
+  const [text, setText] = useState("select 1")
   const [results, setResults] = useState<SqlStatementResult[]>([])
   const [error, setError] = useState<string | null>(null)
   const [running, setRunning] = useState(false)

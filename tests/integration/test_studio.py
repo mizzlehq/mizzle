@@ -1237,6 +1237,85 @@ def test_a_state_file_that_cannot_be_saved_loses_no_queries(
     assert {q["name"] for q in saved} == {"old", "new"}
 
 
+def test_a_save_after_a_failed_one_keeps_what_another_studio_saved(
+    pg_url: str, driver: PostgresDriver, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state = tmp_path / "studio.json"
+
+    def put(client: TestClient, name: str) -> None:
+        client.put(f"/api/queries/saved/{name}", json={"sql": "select 1"}, headers=AUTH)
+
+    def full(*_: object) -> None:
+        raise OSError("No space left on device")
+
+    with make_client(pg_url, state_path=state) as one, make_client(pg_url, state_path=state) as two:
+        put(one, "a")
+        put(one, "gone")
+        with monkeypatch.context() as patch:
+            patch.setattr(Path, "replace", full)
+            put(one, "b")
+            one.request("DELETE", "/api/queries/saved/gone", headers=AUTH)
+            assert not [p for p in tmp_path.iterdir() if p.name.startswith("studio.json.")]
+        put(two, "c")
+        put(one, "d")
+    assert set(json.loads(state.read_text())["saved"]) == {"a", "b", "c", "d"}
+
+
+def test_a_state_file_that_cannot_be_read_is_kept(
+    pg_url: str, driver: PostgresDriver, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real, state = tmp_path / "real.json", tmp_path / "studio.json"
+    state.symlink_to(real)
+    real.write_text(json.dumps({"saved": {"keep": "select 1"}}))
+    read = Path.read_text
+
+    def denied(self: Path, *args: Any, **kwargs: Any) -> str:
+        if self == state:
+            raise PermissionError(13, "Permission denied")
+        return read(self, *args, **kwargs)
+
+    def save(name: str) -> None:
+        with make_client(pg_url, state_path=state) as client:
+            client.put(f"/api/queries/saved/{name}", json={"sql": "select 2"}, headers=AUTH)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "read_text", denied)
+        save("lost")
+    assert json.loads(real.read_text())["saved"] == {"keep": "select 1"}
+    save("new")
+    assert set(json.loads(real.read_text())["saved"]) == {"keep", "new"}
+    assert state.is_symlink()
+    typo = '{"saved": {"keep": "select 1"},}'  # a mistake in an edit by hand
+    state.write_text(typo)
+    save("next")
+    assert (tmp_path / "studio.json.bad").read_text() == typo
+
+
+def test_contains_after_a_collation_changed_outside_studio(pg_url: str, client: TestClient) -> None:
+    def run(statement: str) -> None:
+        assert client.post("/api/sql", json={"sql": statement}, headers=AUTH).status_code == 200
+
+    async def outside(url: str) -> None:
+        async with await Database.connect(url) as db:
+            await db.execute(raw_sql("ALTER TABLE st_late ALTER v TYPE text COLLATE st_late_ci"))
+
+    run("drop table if exists st_late; drop collation if exists st_late_ci")
+    run(
+        "create collation st_late_ci (provider = icu, locale = 'und-u-ks-level2', "
+        "deterministic = false); create table st_late (id int primary key, v text);"
+        "insert into st_late values (1, 'Hello')"
+    )
+    try:
+        path = "/api/tables/public/st_late/rows"
+        filters = '[{"column":"v","op":"ilike","value":"%ELL%"}]'
+        assert client.get(path, headers=AUTH).status_code == 200
+        asyncio.run(outside(pg_url))
+        got = client.get(path, params={"filters": filters}, headers=AUTH).json()
+        assert [r["id"] for r in got["rows"]] == [1], got
+    finally:
+        run("drop table st_late; drop collation st_late_ci")
+
+
 def test_studio_state_file_is_private(pg_url: str, driver: PostgresDriver, tmp_path: Path) -> None:
     # C6: the history (passwords included) was written world-readable, and not ignored.
     state = tmp_path / ".mizzle" / "studio.json"
@@ -2683,6 +2762,8 @@ async def test_filters_match_the_value_the_grid_shows(pg_url: str, driver: Postg
         assert ids("c", "eq", '{"a":1,"b":"x"}') == [1]
         assert ids("c", "eq", "(1,x)") == [1]
         assert ids("cs", "eq", '[{"a":1,"b":"x"}]') == [1]
+    async with driver.acquire() as conn:
+        await conn.execute("DROP TABLE shown; DROP TYPE shown_pair", [])
 
 
 def test_read_only_refuses_large_object_writes(ro_url: str) -> None:

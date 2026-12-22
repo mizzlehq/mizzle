@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import csv
 import datetime
 import enum
@@ -235,7 +236,8 @@ class Studio:
     ops: dict[tuple[str, str], dict[str, Ops]] = field(default_factory=dict)
     history: list[dict[str, object]] = field(default_factory=list)
     saved: dict[str, str] = field(default_factory=dict)
-    unsaved: bool = False  # the last write of the state file failed
+    # Changes of the state that are not in its file, because a write failed.
+    unsaved: list[Callable[[], object]] = field(default_factory=list)
     # Columns with a nondeterministic collation.
     loose: dict[tuple[str, str], list[str]] = field(default_factory=dict)
     state_path: Path | None = None
@@ -338,7 +340,10 @@ class Studio:
         table, base = await self.table(schema, name)
         async with self.pool().acquire() as conn, conn.transaction(readonly=True):
             rows = await conn.fetch_dicts(f"{_BASE_TYPES} AND c.relname {_EQ} $2", [[schema], name])
-        if {str(r["name"]): str(r["base"]) for r in rows} != self.bases.get((schema, name), {}):
+        k = (schema, name)
+        if {str(r["name"]): str(r["base"]) for r in rows} != self.bases.get(k, {}) or {
+            str(r["name"]) for r in rows if r["loose"]
+        } != set(self.loose.get(k, [])):
             return await self.table(schema, name, fresh=True)
         return table, base
 
@@ -357,16 +362,29 @@ class Studio:
 
     # -- query history and saved queries ----------------------------------------------
 
-    def load_state(self) -> None:
-        if self.state_path is None or not self.state_path.is_file():
-            return
+    def load_state(self) -> bool | None:
+        """Whether the state came from the file, or None when it cannot be read."""
+        if self.state_path is None:
+            return False
         try:
             data = cast(object, json.loads(self.state_path.read_text(encoding="utf-8")))
-        except (OSError, ValueError):
+            if not isinstance(data, dict):
+                raise ValueError("not an object")
+        except FileNotFoundError:
+            return False
+        except OSError:
+            log.warning("could not read Studio state %s", self.state_path)
+            return None
+        except ValueError:
+            # A mistake in an edit by hand: the next save must not delete the queries in it.
             log.warning("ignoring unreadable Studio state %s", self.state_path)
-            return
-        if not isinstance(data, dict):
-            return
+            if self.read_only:
+                return False
+            try:
+                self.state_path.replace(self.state_path.with_name(f"{self.state_path.name}.bad"))
+            except OSError:
+                return None
+            return False
         state = cast(dict[str, object], data)
         history = state.get("history")
         # S15: a read-only Studio does not see the read-write history (it keeps its own,
@@ -379,10 +397,13 @@ class Studio:
             self.saved = {
                 k: v for k, v in cast(dict[str, object], saved).items() if isinstance(v, str)
             }
+        return True
 
-    def save_state(self) -> None:
-        if self.state_path is None or self.read_only:  # S15: read-only never writes the file
-            return
+    def write_state(self) -> bool:
+        if self.state_path is None:
+            return True
+        target = self.state_path.resolve()  # a symlink stays one
+        part = target.with_name(f"{target.name}.{os.getpid()}")
         try:
             # The history holds whatever SQL was run, passwords included (C6): keep the file
             # private to this user, and the folder out of version control.
@@ -393,45 +414,52 @@ class Studio:
                 ignore.write_text("# mizzle Studio state: query history may hold secrets\n*\n")
             payload = json.dumps({"history": self.history, "saved": self.saved}, indent=2)
             # Through a file of its own, so that another Studio never reads half of it.
-            part = self.state_path.with_name(f"{self.state_path.name}.{os.getpid()}")
             flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
             with os.fdopen(os.open(part, flags, 0o600), "w", encoding="utf-8") as f:
                 f.write(payload + "\n")
-            part.replace(self.state_path)
-            self.unsaved = False
+            part.replace(target)
         except OSError:
-            self.unsaved = True
             log.warning("could not write Studio state %s", self.state_path)
+            with contextlib.suppress(OSError):
+                part.unlink(missing_ok=True)
+            return False
+        return True
 
-    def refresh_state(self) -> None:
-        """Before a change: another Studio of this project may have written the file. Not
-        after a write that failed: what is only in memory would be lost."""
-        if not self.read_only and not self.unsaved:
-            self.load_state()
+    def change_state(self, change: Callable[[], object]) -> None:
+        """Make ``change`` in memory and in the file. Another Studio of this project may have
+        written the file, so it is read first. A change that could not be saved is made again
+        on what the file holds by then."""
+        if self.read_only:  # S15: read-only never writes the file
+            change()
+            return
+        loaded = self.load_state()
+        for earlier in self.unsaved if loaded else ():
+            earlier()
+        change()
+        self.unsaved.append(change)
+        # A file that cannot be read is not replaced: its queries would be lost.
+        if loaded is not None and self.write_state():
+            self.unsaved.clear()
 
     def record_history(self, sql: str, *, ok: bool) -> None:
-        self.refresh_state()
-        self.history.append(
-            {
-                "sql": sql,
-                "at": datetime.datetime.now(datetime.UTC).isoformat(timespec="seconds"),
-                "ok": ok,
-            }
-        )
-        del self.history[:-MAX_HISTORY]
-        self.save_state()
+        at = datetime.datetime.now(datetime.UTC).isoformat(timespec="seconds")
+
+        def change() -> None:
+            self.history.append({"sql": sql, "at": at, "ok": ok})
+            del self.history[:-MAX_HISTORY]
+
+        self.change_state(change)
+
+    def clear_history(self) -> None:
+        self.change_state(lambda: self.history.clear())
 
     def save_query(self, name: str, sql: str) -> None:
-        self.refresh_state()
-        self.saved[name] = sql
-        self.save_state()
+        self.change_state(lambda: self.saved.update({name: sql}))
 
     def delete_query(self, name: str) -> bool:
-        self.refresh_state()
-        existed = self.saved.pop(name, None) is not None
-        if existed:
-            self.save_state()
-        return existed
+        existed: list[bool] = []
+        self.change_state(lambda: existed.append(self.saved.pop(name, None) is not None))
+        return existed[0]
 
 
 # -- SQL helpers ----------------------------------------------------------------------
@@ -1823,9 +1851,7 @@ async def get_history(studio: Studio, _request: Request) -> Response:
 
 
 async def clear_history(studio: Studio, _request: Request) -> Response:
-    studio.refresh_state()
-    studio.history = []
-    studio.save_state()
+    studio.clear_history()
     return JSONResponse({"cleared": True})
 
 
@@ -2303,6 +2329,12 @@ async def privileged_roles(dialect: Dialect, url: str) -> list[str]:
         await driver.close()
 
 
+def _loopback_hosts(port: int) -> set[str]:
+    names = ("127.0.0.1", "localhost", "[::1]")
+    # A browser leaves out the default port.
+    return {f"{n}:{port}" for n in names} | ({*names} if port == 80 else set())
+
+
 def _server_origins(host: str, port: int) -> set[str] | None:
     """The origins a same-site browser request can carry.
 
@@ -2312,7 +2344,7 @@ def _server_origins(host: str, port: int) -> set[str] | None:
     carrying an ``Origin`` header must match the ``Host`` it was sent to. Guessing
     ``http://<bind address>`` broke every write behind ``--host 0.0.0.0`` (B72)."""
     if host in {"127.0.0.1", "localhost", "::1"}:
-        return {f"http://127.0.0.1:{port}", f"http://localhost:{port}", f"http://[::1]:{port}"}
+        return {f"http://{name}" for name in _loopback_hosts(port)}
     extra = os.environ.get("MIZZLE_STUDIO_ORIGIN", "")
     origins = {o.strip().rstrip("/") for o in extra.split(",") if o.strip()}
     return origins or None
@@ -2363,9 +2395,7 @@ def serve(
         token=token_value,
         # A remote client reaches the server by an address it cannot know, so the Host check
         # only makes sense on loopback (Basic auth covers the difference).
-        allowed_hosts=(
-            {f"127.0.0.1:{port}", f"localhost:{port}", f"[::1]:{port}"} if loopback else None
-        ),
+        allowed_hosts=_loopback_hosts(port) if loopback else None,
         # The UI is served from the same origin, so the loopback URLs are the only origins a
         # browser request can legitimately carry. A remote bind is behind a proxy: its
         # origin is unknown here, so it is passed in (see MIZZLE_STUDIO_ORIGIN).

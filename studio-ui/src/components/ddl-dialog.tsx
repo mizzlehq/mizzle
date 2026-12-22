@@ -173,6 +173,7 @@ export function DdlDialog({
         <Input
           value={value.name}
           onChange={(e) => onChange({ name: e.target.value })}
+          disabled={kind === "alter_column"} // the column to change: this dialog does not rename
           placeholder="column_name"
           className="font-mono text-xs"
         />

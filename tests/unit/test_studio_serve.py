@@ -182,6 +182,13 @@ def test_origins_are_the_loopback_urls(config: Config) -> None:
     }
 
 
+def test_a_browser_leaves_out_port_80(config: Config) -> None:
+    origins = studio_server._server_origins("127.0.0.1", 80)
+    assert origins is not None and {"http://localhost", "http://localhost:80"} <= origins
+    assert {"127.0.0.1", "127.0.0.1:80"} <= studio_server._loopback_hosts(80)
+    assert "127.0.0.1" not in studio_server._loopback_hosts(4983)
+
+
 def test_origins_for_a_remote_bind_come_from_the_environment(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
