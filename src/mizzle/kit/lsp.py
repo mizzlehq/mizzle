@@ -243,7 +243,7 @@ class _Outline(NamedTuple):
 
     @property
     def default_schema(self) -> str:
-        return "main" if self.dialect == "sqlite" else "public"
+        return {"sqlite": "main", "mysql": "default"}.get(self.dialect, "public")
 
     def key(self, parts: list[str]) -> _Key:
         return tuple(parts[1:] if len(parts) == 2 and parts[0] == self.default_schema else parts)
@@ -421,6 +421,13 @@ def _types(dialect: str = "postgresql") -> tuple[str, ...]:
             "timestamptz",
             "untyped",
         )
+    if dialect == "mysql":
+        from mizzle import mysql
+        from mizzle.kit.dsl import _MYSQL_TYPES  # pyright: ignore[reportPrivateUsage]
+
+        names = {*mysql.__all__, *_ALIASES, "timestamptz"}
+        built = (n for n in names if _builtin(n, [], None, mysql) is not None)
+        return tuple(sorted({*built, *_MYSQL_TYPES}))
     names = {*pg.__all__, *_ALIASES, "timestamptz", "timetz"}
     return tuple(sorted(n for n in names if _builtin(n, [], None) is not None))
 
@@ -487,16 +494,18 @@ def _completions(text: str, line: int, character: int) -> list[Json]:
     if comment:
         return []
     sqlite = outline.dialect == "sqlite"
+    own = outline.dialect in ("sqlite", "mysql")
+    keywords = {"sqlite": ("table",), "mysql": ("table", "enum")}.get(outline.dialect, _KEYWORDS)
     if not header and not toks:
-        return _items(_KEYWORDS[:1] if sqlite else _KEYWORDS, _KEYWORD)
+        return _items(keywords, _KEYWORD)
     statement = (header or toks)[0][1]
-    if statement not in (("table",) if sqlite else _KEYWORDS):
+    if statement not in keywords:
         return []
 
     # The @@ rules of this table or view, and the @ attributes that may stand here.
     rules: Iterable[str] = ()
     if header and statement == "table":
-        rules = [r for r in dsl._DIRECTIVES if not (sqlite and r in ("rls", "policy"))]  # pyright: ignore[reportPrivateUsage]
+        rules = [r for r in dsl._DIRECTIVES if not (own and r in ("rls", "policy"))]  # pyright: ignore[reportPrivateUsage]
     elif "@materialized" in "".join(t[1] for t in header):
         rules = dsl._VIEW_DIRECTIVES  # pyright: ignore[reportPrivateUsage]
     rule = toks[1][1] if len(toks) > 1 and toks[0][1] == "@@" else ""
@@ -560,8 +569,8 @@ def _completions(text: str, line: int, character: int) -> list[Json]:
         return columns_of(name) + _items(schema_tables, _CLASS)
     if last == "@@" and len(toks) == 1:
         return _items(rules, _PROPERTY)
-    if last == "@":  # leave out what SQLite refuses in a SQLite project
-        refused = dsl._NOT_SQLITE.get(place, set[str]()) if sqlite else set[str]()  # pyright: ignore[reportPrivateUsage]
+    if last == "@":  # leave out what the database of the project refuses
+        refused = dsl._REFUSED[outline.dialect].get(place, set[str]())  # pyright: ignore[reportPrivateUsage]
         return _items(allowed - refused, _PROPERTY)
     if (
         header

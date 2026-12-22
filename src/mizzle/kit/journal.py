@@ -17,7 +17,7 @@ import shutil
 import tempfile
 import types
 import typing
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from functools import cache
 from pathlib import Path
@@ -200,9 +200,11 @@ class Migration:
                 ),
                 None,
             )
-        find = transaction_control
+        find: Callable[[str], str | None] = transaction_control
         if dialect == "mysql":
-            from mizzle.dialects.mysql.text import transaction_control as find
+            from mizzle.dialects.mysql.text import transaction_control as mysql_control
+
+            find = mysql_control
         return next((w for s in self.statements(dialect) if (w := find(s.sql))), None)
 
     def snapshot(self, dialect: str | None = None) -> Snapshot:

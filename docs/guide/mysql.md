@@ -2,8 +2,8 @@
 
 !!! warning "Experimental"
 
-    MySQL support is new. Queries, relations, transactions, migrations, `push` and `pull`
-    work. `.mizzle` schema files and Studio do not work with MySQL yet.
+    MySQL support is new. Queries, relations, transactions, migrations, `push`, `pull` and
+    `.mizzle` schema files work. Studio does not work with MySQL yet.
 
 Mizzle supports MySQL 8.4 and later. MariaDB is a different database: connecting to it raises
 an error. The driver is an extra:
@@ -133,6 +133,29 @@ its own, or put `-- mizzle:breakpoint` after it. `DELIMITER` is not SQL: leave i
 what Mizzle does not manage: views, triggers, procedures, events, partitions, full-text, spatial,
 prefix and invisible indexes, and checks that are not enforced. It does not read storage engines
 and other table options.
+
+## Schema files
+
+A [`.mizzle` file](schema-language.md) works for MySQL with `dialect = "mysql"` in the project
+config, or `--dialect mysql`:
+
+```mizzle
+enum mood { happy, sad }
+
+table users @storage(collate: "utf8mb4_bin") {
+  id     serial       @id @unsigned
+  email  varchar(255) @unique
+  mood   mood         @default(happy)
+  logins tinyint      @unsigned @default(0)
+  edited timestamp    @default(now()) @on_update_now
+  @@index(mood, email DESC) @name("users_mood")
+}
+```
+
+`@unsigned` and `@on_update_now` are for MySQL only. An `enum` becomes the type of each column
+that uses it. MySQL types without a builder are plain words (`tinyint`, `year`, `float`), or text
+in backticks: `` `set('x','y')` ``. Views, roles, row-level security, partial indexes and `::`
+casts are errors.
 
 ## Inserts
 

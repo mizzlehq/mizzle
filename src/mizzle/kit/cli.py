@@ -1379,13 +1379,13 @@ def _parser() -> argparse.ArgumentParser:
     p.set_defaults(func=cmd_typegen)
 
     p = sub.add_parser("schema", help="write a Python schema module from a .mizzle file")
-    p.add_argument("--dialect", choices=("postgresql", "sqlite"))
+    p.add_argument("--dialect", choices=("postgresql", "sqlite", "mysql"))
     p.add_argument("file", help="the .mizzle file")
     p.add_argument("--out", help="where to write it (default: the same name, .py)")
     p.set_defaults(func=cmd_schema)
 
     p = sub.add_parser("format", help="format .mizzle files")
-    p.add_argument("--dialect", choices=("postgresql", "sqlite"))
+    p.add_argument("--dialect", choices=("postgresql", "sqlite", "mysql"))
     p.add_argument("files", nargs="+", help="the .mizzle files; - reads stdin, writes stdout")
     p.add_argument("--check", action="store_true", help="change nothing; exit 1 if one would")
     p.set_defaults(func=cmd_format)

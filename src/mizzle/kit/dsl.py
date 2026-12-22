@@ -37,6 +37,7 @@ import types
 import unicodedata
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
+from types import ModuleType
 from typing import Literal, cast, final
 
 from mizzle import pg
@@ -73,11 +74,17 @@ from mizzle.core.snapshot import (
     ViewSnap,
     sequence_defaults,
 )
-from mizzle.core.sql.nodes import ExprBase, Node
+from mizzle.core.sql.nodes import ExprBase, Node, OrderBy
+from mizzle.core.sql.operators import desc
 from mizzle.core.sql.raw import sql
+from mizzle.dialects.mysql.text import group_end
 from mizzle.dialects.postgres import PostgresDialect
 from mizzle.dialects.postgres.ddl import BUILTIN_TYPES, enum_type, normalize_type
-from mizzle.kit.codegen import _identifier, render_schema_module  # pyright: ignore[reportPrivateUsage]
+from mizzle.kit.codegen import (
+    _identifier,  # pyright: ignore[reportPrivateUsage]
+    _singular,  # pyright: ignore[reportPrivateUsage]
+    render_schema_module,
+)
 from mizzle.kit.snapshot import (
     SharedNameError,
     _truncate,  # pyright: ignore[reportPrivateUsage]
@@ -137,6 +144,7 @@ _DEFER = ("deferrable", "initially_deferred")
 _COLUMN_ATTRS = {
     *("id", "unique", "default", "identity", "generated", "virtual", "collate", "comment"),
     *("on_delete", "on_update", *_DEFER, "not_valid"),
+    *("unsigned", "on_update_now"),
 }
 _TABLE_ATTRS = {"comment", "unlogged", "storage"}
 _VIEW_ATTRS = {"materialized", "security_invoker", "security_barrier", "check_option"}
@@ -166,6 +174,32 @@ _NOT_SQLITE: dict[str, set[str]] = {
     "foreign_key": {"not_valid"},
     "check": {"not_valid"},
 }
+_NOT_MYSQL: dict[str, set[str]] = {
+    "table": {"unlogged"},
+    "column": {"identity", "not_valid", *_DEFER},
+    "id": set(_DEFER),
+    "unique": {"nulls_not_distinct", *_DEFER},
+    "index": {"using", "ops", "where", "with", "nulls_not_distinct"},
+    "foreign_key": {"not_valid", *_DEFER},
+    "check": {"not_valid"},
+}
+_MYSQL_ONLY = {"unsigned", "on_update_now"}
+# What an attribute list may not carry, for each dialect.
+_REFUSED: dict[str, dict[str, set[str]]] = {
+    "postgresql": {"column": _MYSQL_ONLY},
+    "sqlite": {**_NOT_SQLITE, "column": _NOT_SQLITE["column"] | _MYSQL_ONLY},
+    "mysql": _NOT_MYSQL,
+}
+_DEFAULT_SCHEMAS = {"sqlite": "main", "mysql": "default"}
+_STORAGE = {"sqlite": {"strict", "without_rowid"}, "mysql": {"collate"}}
+# MySQL types that have no builder: as a plain word in a file.
+_MYSQL_TYPES = frozenset(
+    {
+        *("tinyint", "mediumint", "float", "year", "bit", "tinytext", "tinyblob", "mediumblob"),
+        *("geometry", "point", "linestring", "polygon", "geometrycollection"),
+        *("multipoint", "multilinestring", "multipolygon"),
+    }
+)
 
 
 @dataclass
@@ -590,10 +624,12 @@ def _key(schema: str | None, name: str) -> str:
 @final
 class _Builder:
     def __init__(self, path: str, parsed: _Parsed, dialect: str = "postgresql") -> None:
-        if dialect not in ("postgresql", "sqlite"):
+        if dialect not in _REFUSED:
             raise SchemaError(f"unsupported schema dialect {dialect!r}")
+        self.dialect: str = dialect
         self.sqlite: bool = dialect == "sqlite"
-        self.default_schema: str = "main" if self.sqlite else "public"
+        self.mysql: bool = dialect == "mysql"
+        self.default_schema: str = _DEFAULT_SCHEMAS.get(dialect, "public")
         self.path: str = path
         self.parsed: _Parsed = parsed
         self.building: str = ""  # the table whose config() ran last
@@ -605,7 +641,8 @@ class _Builder:
                 enum.StrEnum(_identifier(name), {f"V{i}": v for i, v in enumerate(values)}),
             )
             self.enums[key] = (cls, schema, name)
-            self.objects.append(pg.pg_enum(cls, type_name=name, schema=schema))
+            if not self.mysql:  # an ENUM belongs to its column there
+                self.objects.append(pg.pg_enum(cls, type_name=name, schema=schema))
         for name, attrs, line in parsed.roles:
             self.check_attrs(attrs, _ROLE_ATTRS, line, f"role {name!r}")
             self.objects.append(
@@ -761,6 +798,65 @@ class _Builder:
                     refuse_sql(d.keys, d.line, f"@@{d.kind}")
                 refuse_sql(d.attrs.get("where"), d.line, "@where")
 
+    def check_mysql(self) -> None:
+        """What MySQL does not have, refused at its line."""
+        for schema, name, _values, line in self.parsed.enums.values():
+            if schema is not None:
+                raise self.error(line, f"enum {name!r}: a MySQL enum has no schema")
+        for name, _attrs, line in self.parsed.roles:
+            raise self.error(line, f"role {name!r}: mizzle does not manage MySQL roles")
+
+        def refuse(attrs: _Attrs, kind: str, line: int) -> None:
+            if bad := [a for a in attrs if a in _NOT_MYSQL.get(kind, ())]:
+                raise self.error(line, f"@{bad[0]} is not for MySQL")
+            if "set_default" in (attrs.get("on_delete"), attrs.get("on_update")):
+                raise self.error(line, "MySQL has no set_default action")
+
+        def refuse_sql(text: str | None, line: int) -> None:
+            if any(t.text == "::" for t in _code(text or "", self.path, line)):
+                raise self.error(line, "MySQL has no :: casts, use CAST(value AS type)")
+
+        for key, spec in self.specs.items():
+            if spec.kind == "view":
+                raise self.error(spec.line, "MySQL schema creation does not support views yet")
+            if spec.name == "__mizzle_migrations":
+                raise self.error(spec.line, "mizzle keeps its migrations under this name")
+            refuse(spec.attrs, "table", spec.line)
+            seen: dict[str, str] = {}
+            for c in spec.columns:
+                if (same := seen.setdefault(c.name.lower(), c.name)) != c.name:
+                    message = f"the same name as {same!r} (MySQL ignores case)"
+                    raise self.error(c.line, f"{key}: column {c.name!r}: {message}")
+                if c.array:
+                    raise self.error(c.line, f"column {c.name!r}: MySQL has no array types")
+                refuse(c.attrs, "column", c.line)
+                for kind in ("id", "unique"):
+                    refuse(dict(_items(c.attrs.get(kind), self.path, c.line)), kind, c.line)
+                refuse_sql(c.attrs.get("default"), c.line)
+                refuse_sql(c.attrs.get("generated"), c.line)
+            for d in spec.directives:
+                if d.kind in ("rls", "policy"):
+                    raise self.error(d.line, f"@@{d.kind}: MySQL has no row-level security")
+                refuse(d.attrs, d.kind, d.line)
+                if d.kind in ("check", "index"):
+                    refuse_sql(d.keys, d.line)
+
+    def check_mysql_tables(self, snapshot: Snapshot) -> None:
+        """What MySQL's CREATE TABLE refuses, at the line of its table or column."""
+        from mizzle.dialects.mysql.ddl import column_sql, create_table
+
+        for key, spec in self.specs.items():
+            table = snapshot["tables"][f"{spec.schema or self.default_schema}.{spec.name}"]
+            for c in spec.columns:
+                try:
+                    column_sql(table["columns"][c.name])
+                except SchemaError as exc:
+                    raise self.error(c.line, f"{key}.{c.name}: {exc}") from exc
+            try:
+                create_table(table)
+            except SchemaError as exc:
+                raise self.error(spec.line, f"table {key!r}: {exc}") from exc
+
     def check_sqlite_tables(self, snapshot: Snapshot) -> None:
         """What SQLite's CREATE TABLE refuses, at its table or column line: the same
         checks in dialects/sqlite/ddl.py name neither."""
@@ -826,6 +922,8 @@ class _Builder:
     def build(self) -> tuple[list[type[Table]], list[SchemaObject]]:
         if self.sqlite:
             self.check_sqlite()
+        if self.mysql:
+            self.check_mysql()
         for key, spec in self.specs.items():
             taken: set[str] = set()
             attrs: dict[str, str] = {}
@@ -911,8 +1009,10 @@ class _Builder:
                 at = spec.at["storage"]
                 kwargs["storage"] = storage = self.storage(spec.attrs["storage"], at)
                 # Each dialect's own options only: WITH (strict=true) fails on PostgreSQL (L5).
-                if bad := [k for k in storage if (k in ("strict", "without_rowid")) != self.sqlite]:
-                    db = "SQLite" if self.sqlite else "PostgreSQL"
+                own = _STORAGE.get(self.dialect)
+                others = set[str]().union(*_STORAGE.values())
+                if bad := [k for k in storage if (k not in own if own else k in others)]:
+                    db = {"sqlite": "SQLite", "mysql": "MySQL"}.get(self.dialect, "PostgreSQL")
                     raise self.error(at, f"@storage({bad[0]}): not a {db} storage option")
             base: type[Table] = Table
         else:
@@ -989,6 +1089,13 @@ class _Builder:
         col = self.typed(c, name)
         attrs = dict(c.attrs)
         self.check_attrs(attrs, _COLUMN_ATTRS, c.line, f"column {c.name!r}")
+        if not self.mysql and (bad := [a for a in attrs if a in _MYSQL_ONLY]):
+            raise self.error(c.line, f"@{bad[0]} is for MySQL only")
+        attrs.pop("unsigned", None)  # in typed()
+        if self.flag(attrs, "on_update_now", c.line):
+            if c.type not in ("timestamp", "timestamptz"):
+                raise self.error(c.line, "@on_update_now goes with timestamp or timestamptz")
+            col = col.on_update_now()
         if "collate" in attrs:
             col = col.collate(_string(attrs.pop("collate"), self.path, c.line, "@collate"))
         if "comment" in attrs:
@@ -1082,7 +1189,38 @@ class _Builder:
         )
         return make(**options)
 
+    def mysql_type(self, c: _Column, name: str | None) -> Column[object]:
+        from mizzle import mysql
+
+        unsigned = self.flag(c.attrs, "unsigned", c.line)
+        if c.enum_key in self.enums:
+            if c.args or unsigned:
+                raise self.error(c.line, f"enum {c.type!r} takes no size or @unsigned")
+            return cast(Column[object], mysql.mysql_enum(self.enums[c.enum_key][0], name))
+        if c.quoted_type:
+            return mysql.custom(c.type + (" unsigned" if unsigned else ""), name)
+        kind = _ALIASES.get(c.type, c.type)
+        if unsigned and kind in ("smallint", "integer", "bigint", "serial", "bigserial"):
+            if c.args:
+                raise self.error(c.line, f"{c.type} takes no size")
+            make = cast(Callable[..., Column[object]], getattr(mysql, kind))
+            return make(name, unsigned=True)
+        col = _builtin(c.type, c.args, name, mysql)
+        if isinstance(col, str):
+            raise self.error(c.line, col)
+        if col is not None and not unsigned:
+            return col
+        if col is None and c.type not in _MYSQL_TYPES:
+            raise self.error(c.line, f"unsupported MySQL type {c.type!r}")
+        if unsigned and c.type not in ("tinyint", "mediumint", "float", "double", "numeric"):
+            raise self.error(c.line, f"{c.type} takes no @unsigned")
+        size = f"({','.join(map(str, c.args))})" if c.args else ""
+        word = "decimal" if c.type == "numeric" else c.type
+        return mysql.custom(word + size + (" unsigned" if unsigned else ""), name)
+
     def typed(self, c: _Column, name: str | None) -> Column[object]:
+        if self.mysql:
+            return self.mysql_type(c, name)
         if self.sqlite:
             from mizzle import sqlite
 
@@ -1159,7 +1297,17 @@ class _Builder:
                 raise self.error(c.line, f"{value!r} is not a value of enum {c.type!r}")
             return cls(value)
         if re.fullmatch(_TEXT, raw):  # not "a" || "b" (G10)
-            return sql(_sql_string(_unquote(raw, self.path, c.line)))
+            value = _unquote(raw, self.path, c.line)
+            if self.mysql:
+                from mizzle.dialects.mysql.types import quoted
+
+                return sql(quoted(value))
+            return sql(_sql_string(value))
+        if self.mysql and _is_now(raw, self.path, c.line):
+            # With the digits of the column, as MySQL wants it.
+            digits = str(c.args[0]) if c.args else "6"
+            words = {"date": "(curdate())", "time": f"(curtime({digits}))"}
+            return sql(words.get(c.type, "now()" if digits == "0" else f"now({digits})"))
         if self.sqlite and _is_now(raw, self.path, c.line):
             # SQLite has no now(). date() stores YYYY-MM-DD, without the time.
             return sql("CURRENT_DATE" if c.type == "date" else "CURRENT_TIMESTAMP")
@@ -1189,14 +1337,19 @@ def _made_name(name: str) -> str:
     return _truncate(name, _DIALECT)
 
 
-def _builtin(type_name: str, args: list[int], name: str | None) -> Column[object] | str | None:
-    """The mizzle.pg column for a type name and its sizes; None when it names none, or what
-    is wrong with the sizes."""
+def _builtin(
+    type_name: str, args: list[int], name: str | None, module: ModuleType = pg
+) -> Column[object] | str | None:
+    """The column of mizzle.pg, or mizzle.mysql, for a type name and its sizes; None when it
+    names none, or what is wrong with the sizes."""
     tz = type_name in ("timestamptz", "timetz")
     kind = {"timestamptz": "timestamp", "timetz": "time"}.get(type_name, type_name)
     kind = _ALIASES.get(kind, kind)
-    builder = cast(object, getattr(pg, kind, None)) if kind in pg.__all__ else None
-    if builder is None or kind in ("array", "custom", "pg_enum") or not callable(builder):
+    names = cast(list[str], module.__all__)
+    builder = cast(object, getattr(module, kind, None)) if kind in names else None
+    if builder is None or not callable(builder):
+        return None
+    if kind in ("array", "custom", "pg_enum", "mysql_enum"):
         return None
     make = cast(Callable[..., Column[object]], builder)
     if "name" not in inspect.signature(make).parameters:
@@ -1204,8 +1357,11 @@ def _builtin(type_name: str, args: list[int], name: str | None) -> Column[object
     if kind in ("timestamp", "time"):
         if len(args) > 1:
             return f"{type_name} takes one size (the precision)"
+        if type_name == "timetz" and module is not pg:
+            return None
+        zone = {"tz": tz} if kind == "timestamp" or module is pg else {}
         try:
-            return make(name, tz=tz, precision=args[0] if args else None)
+            return make(name, precision=args[0] if args else None, **zone)
         except SchemaError as exc:
             return str(exc)
     sizes = [
@@ -1372,6 +1528,8 @@ class _Maker:
             item = item.using(method, opclass)
         if self.columns:
             item = item.on(*cols(self.columns))
+        elif b.mysql:
+            item = item.on(*self.mysql_keys(cols))
         elif opclass is None:
             item = item.on(sql(d.keys))
         else:  # expressions: each key its operator class, before ASC/DESC/NULLS (L2)
@@ -1387,6 +1545,24 @@ class _Maker:
         if where := d.attrs.get("where"):
             item = item.where(sql(where))
         return item
+
+    def mysql_keys(
+        self, cols: Callable[[Sequence[str]], list[ColumnBase]]
+    ) -> Iterator[ExprBase | OrderBy]:
+        """MySQL tells a column from an expression: ``a DESC, lower(b)``."""
+        known = {c.name for c in self.spec.columns}
+        for key in _index_keys(self.d.keys, self.builder.path, self.d.at[""]):
+            m = re.fullmatch(r"(.*?)(?:\s+(ASC|DESC))?", key, re.IGNORECASE | re.DOTALL)
+            assert m is not None
+            text = m[1]
+            word = _unquote(text) if re.fullmatch(_ONE, text) and text[0] == "`" else text
+            if word in known:
+                item: ExprBase = cols([word])[0]
+            else:
+                while text.startswith("(") and group_end(text, 0) == len(text):
+                    text = text[1:-1].strip()
+                item = sql(text)
+            yield desc(item) if (m[2] or "").upper() == "DESC" else item
 
     def policy(self) -> Constraint:
         d, b = self.d, self.builder
@@ -1434,6 +1610,12 @@ def to_snapshot(text: str, path: str = "schema.mizzle", *, dialect: str = "postg
             builder.check_sqlite_tables(snapshot)
             create_statements(snapshot)
             return snapshot
+        if builder.mysql:
+            from mizzle.dialects.mysql import MySQLDialect
+
+            snapshot = build_snapshot(tables, MySQLDialect(), objects=objects)
+            builder.check_mysql_tables(snapshot)
+            return snapshot
         return build_snapshot(tables, PostgresDialect(), objects=objects)
     except SchemaError as exc:
         raise builder.located(exc) from exc
@@ -1449,9 +1631,14 @@ def to_python(
     """A Python schema module for a ``.mizzle`` file, for a config with this ``casing``: the
     columns keep the names the file gives them."""
     source = path.replace("\\", "/").rsplit("/", 1)[-1]
-    return render_schema_module(
-        to_snapshot(text, path, dialect=dialect), f"`mizzle schema` from {source}", casing
-    )
+    snapshot = to_snapshot(text, path, dialect=dialect)
+    names: dict[str, str] = {}
+    if dialect == "mysql":
+        from mizzle.dialects.mysql.types import quoted
+
+        for _schema, name, values, _line in _Parser(text, path).parse().enums.values():
+            names[f"enum({','.join(map(quoted, values))})"] = name
+    return render_schema_module(snapshot, f"`mizzle schema` from {source}", casing, names)
 
 
 # -- writing a .mizzle file -------------------------------------------------------------
@@ -1513,7 +1700,8 @@ class _Writer:
         self.missing: list[str] = []
         self.out: list[str] = []
         self.enum_types: dict[str, str] = {}  # type as SQL prints it -> .mizzle name
-        self.default_schema: str = "main" if snapshot["dialect"] == "sqlite" else "public"
+        self.default_schema: str = _DEFAULT_SCHEMAS.get(snapshot["dialect"], "public")
+        self.mysql: bool = snapshot["dialect"] == "mysql"
 
     def key(self, schema: str | None, name: str) -> str:
         return _key_text(schema, name, self.default_schema)
@@ -1528,6 +1716,8 @@ class _Writer:
             self.role(r)
         for e in self.snapshot.get("enums", {}).values():
             self.enum(e)
+        if self.mysql:
+            self.mysql_enums()
         for t in self.snapshot["tables"].values():
             self.table(t)
         for v in self.snapshot.get("views", {}).values():
@@ -1559,6 +1749,64 @@ class _Writer:
         self.enum_types[printed] = name
         values = ", ".join(v if _PLAIN.fullmatch(v) else _text(v) for v in e["values"])
         self.out += [f"enum {name} {{ {values} }}" if values else f"enum {name} {{ }}", ""]
+
+    def mysql_enums(self) -> None:
+        """An enum for each list of ENUM labels. MySQL has no name for it: the first column
+        that uses it gives one."""
+        from mizzle.dialects.mysql.migrations import enum_labels
+
+        for t in self.snapshot["tables"].values():
+            for c in t["columns"].values():
+                labels = enum_labels(c["type"])
+                if c["type"] in self.enum_types or not labels:
+                    continue
+                if not all(map(_safe_text, labels)):
+                    continue  # written as the type itself
+                base = re.sub(r"\W", "_", f"{_singular(t['name'])}_{c['name']}")
+                name, n = base, 2
+                while name in self.enum_names():
+                    name, n = f"{base}{n}", n + 1
+                self.enum_types[c["type"]] = name
+                values = ", ".join(v if _PLAIN.fullmatch(v) else _text(v) for v in labels)
+                self.out += [f"enum {_name(name)} {{ {values} }}", ""]
+
+    def mysql_type(self, sql_type: str) -> tuple[str, bool]:
+        """The type in a file, and whether it is @unsigned."""
+        from mizzle.dialects.mysql.types import builder
+
+        if sql_type in self.enum_types:
+            return _name(self.enum_types[sql_type]), False
+        kind, args = builder(sql_type)
+        if kind == "custom":
+            if not _safe_text(sql_type):
+                self.missing.append(f"type {sql_type!r}")
+            return "`" + sql_type.replace("`", "``") + "`", False
+        zoned = "tz=True" in args
+        sizes = [a.removeprefix("precision=") for a in args if "=True" not in a]
+        kind = "timestamptz" if zoned else {"double_precision": "double"}.get(kind, kind)
+        return kind + (f"({', '.join(sizes)})" if sizes else ""), "unsigned=True" in args
+
+    def mysql_default(self, c: ColumnSnap, where: str) -> str:
+        """@default(...) with the plainest text that reads back as the same."""
+        from mizzle.dialects.mysql import text as mysql
+        from mizzle.dialects.mysql.ddl import NOW, precision
+
+        default, kind = c["default"] or "", c["type"]
+        if default == NOW + precision(kind):
+            return "@default(now())"
+        text = mysql.one_form(default)
+        if text.startswith("'") and mysql.skip(text, 0) == len(text):
+            value = mysql.unquote(text)
+            if kind == "tinyint(1)" and value in ("0", "1"):
+                return f"@default({'true' if value == '1' else 'false'})"
+            number = re.match(r"(small|big)?int|decimal|double", kind)
+            if number and re.fullmatch(r"-?\d+(\.\d+)?", value):
+                return f"@default({value})"
+            if kind in self.enum_types and _PLAIN.fullmatch(value) and value.upper() != "NULL":
+                return f"@default({value})"
+            if _safe_text(value.translate(_WRITTEN)):
+                return f"@default({_text(value)})"
+        return f"@default({self.sql(text, f'{where}.{c["name"]}: default')})"
 
     def type_name(self, sql_type: str) -> str:
         if self.snapshot["dialect"] == "sqlite":
@@ -1696,8 +1944,12 @@ class _Writer:
         uniques: Mapping[str, object],
         refs: dict[str, str],
     ) -> tuple[str, str, str]:
-        sql_type = self.type_name(c["type"])
         attrs: list[str] = []
+        if self.mysql:
+            sql_type, unsigned = self.mysql_type(c["type"])
+            attrs += ["@unsigned"] if unsigned else []
+        else:
+            sql_type = self.type_name(c["type"])
         identity = c.get("identity")
         if c["name"] == single_pk:
             pk = t["primary_key"]
@@ -1715,7 +1967,11 @@ class _Writer:
         if c["name"] in uniques:
             u = cast(dict[str, object], uniques[c["name"]])
             attrs.append("@unique" + _flags(u, ("nulls_not_distinct", *_DEFER)))
-        if c["default"] is not None:
+        if c.get("on_update"):
+            attrs.append("@on_update_now")
+        if self.mysql and c["default"] is not None:
+            attrs.append(self.mysql_default(c, where))
+        elif c["default"] is not None:
             default = c["default"]
             # A string with a line end does not read back as SQL, but does as "text".
             plain = _STRING.fullmatch(default) if _TEXT_TYPE.fullmatch(c["type"]) else None
@@ -1761,7 +2017,15 @@ class _Writer:
 
     def index(self, table: str, where: str, i: IndexSnap) -> str:
         if "expression" in i:
-            keys = self.sql(i["expression"], f"{where}: index")
+            keys = i["expression"]
+            if self.mysql:
+                from mizzle.dialects.mysql.introspect import index_parts
+
+                keys = ", ".join(
+                    (_name(text) if plain else text) + (" DESC" if down else "")
+                    for text, plain, down in index_parts(keys)
+                )
+            keys = self.sql(keys, f"{where}: index")
             default = None
         else:
             keys = _names(i["columns"])

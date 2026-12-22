@@ -195,6 +195,7 @@ class _SchemaWriter:
             snapshot["dialect"], "public"
         )
         self.pg_imports: set[str] = set()
+        self.given_names: Mapping[str, str] = {}
         self.enum_classes: dict[str, str] = {}  # db type name -> class name
         self.enum_values: dict[str, list[str]] = {}  # db type name -> values
         self.enum_names: dict[str, tuple[str, str]] = {}  # db type name -> (schema, name)
@@ -318,7 +319,8 @@ class _SchemaWriter:
                 if labels is None or sql_type in self.enum_classes:
                     continue
                 owner = _singular(_words(table["name"])[-1])
-                cls = _unique(_class_name(f"{owner}_{column['name']}"), self.taken)
+                name = self.given_names.get(sql_type, f"{owner}_{column['name']}")
+                cls = _unique(_class_name(name), self.taken)
                 self.taken.add(cls)
                 self.enum_classes[sql_type] = cls
                 self.used_enums.add(sql_type)
@@ -811,9 +813,15 @@ def _policy_item(p: PolicySnap) -> str:
 
 
 def render_schema_module(
-    snapshot: Snapshot, source: str = "`mizzle pull`", casing: Casing | None = None
+    snapshot: Snapshot,
+    source: str = "`mizzle pull`",
+    casing: Casing | None = None,
+    enum_names: Mapping[str, str] | None = None,
 ) -> str:
-    return _SchemaWriter(snapshot, source, casing).render()
+    """``enum_names``: the names of MySQL's ENUM types, which the database does not keep."""
+    writer = _SchemaWriter(snapshot, source, casing)
+    writer.given_names = enum_names or {}
+    return writer.render()
 
 
 # -- typegen --------------------------------------------------------------------------

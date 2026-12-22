@@ -18,7 +18,8 @@ from mizzle.core.schema.constraints import Constraint
 from mizzle.core.snapshot import Snapshot, empty_snapshot
 from mizzle.kit.codegen import render_schema_module
 from mizzle.kit.diff import diff
-from mizzle.kit.journal import parse_sql
+from mizzle.kit.dsl import to_mizzle
+from mizzle.kit.journal import MigrationsDir, parse_sql
 from mizzle.kit.migrate import apply_statements
 from mizzle.kit.snapshot import build_snapshot
 
@@ -175,6 +176,13 @@ def test_pull_of_a_foreign_database(project: Path) -> None:
     # The pulled module says the same as the database, and as the recorded snapshot.
     assert "No schema changes" in cli(project, "generate")
     assert "up to date" in cli(project, "push", "--force")
+    # So does a .mizzle file of the snapshot.
+    snapshot = MigrationsDir(project / "m", "mysql").migrations()[0].snapshot("mysql")
+    (project / "app.mizzle").write_text(to_mizzle(snapshot))
+    python = (project / "schema.py").read_text()
+    cli(project, "schema", "app.mizzle", "--out", "schema.py")
+    assert "No schema changes" in cli(project, "generate")
+    (project / "schema.py").write_text(python)
     assert "Up to date" in cli(project, "pull", "--update")
     cli(project, "migrate")
     cli(project, "doctor")

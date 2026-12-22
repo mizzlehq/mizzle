@@ -2,9 +2,9 @@
 
 A `.mizzle` file is a short way to write a schema. `mizzle schema` turns it into a normal
 Python schema module, so your queries stay typed. You can still write the schema in
-Python. The examples below use PostgreSQL. For [SQLite](sqlite.md), set
-`dialect = "sqlite"` in your project config or pass `--dialect sqlite` to
-`mizzle schema` and `mizzle format`.
+Python. The examples below use PostgreSQL. For [SQLite](sqlite.md) or
+[MySQL](mysql.md#schema-files), set `dialect = "sqlite"` or `"mysql"` in your project config, or
+pass `--dialect` to `mizzle schema` and `mizzle format`.
 
 ```mizzle
 enum role { admin, member }

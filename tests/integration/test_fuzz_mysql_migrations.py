@@ -34,7 +34,9 @@ from mizzle.core.snapshot import Snapshot, empty_snapshot
 from mizzle.core.steps import Statement
 from mizzle.dialects.base import Connection
 from mizzle.dialects.mysql.ddl import quote
+from mizzle.kit.codegen import render_schema_module
 from mizzle.kit.diff import RenameKind, diff
+from mizzle.kit.dsl import to_mizzle, to_snapshot
 from mizzle.kit.snapshot import build_snapshot
 
 URL = os.environ.get("MIZZLE_TEST_MYSQL_URL", "")
@@ -517,6 +519,21 @@ def parts_of(statements: list[Statement]) -> list[list[str]]:
     return [sorted(re.split(r",\s+|\n\s+", s.sql)) for s in statements]
 
 
+async def written_again(conn: Connection, live: Snapshot) -> None:
+    """A pulled schema says the same, as Python and as a .mizzle file."""
+    module: dict[str, object] = {}
+    exec(render_schema_module(live), module)
+    found = [t for t in module.values() if isinstance(t, type) and issubclass(t, Table)]
+    tables = [t for t in found if t is not Table]
+    assert len(tables) == len(live["tables"])
+    text = to_mizzle(live)
+    note(text)
+    for again in (build_snapshot(tables, dialect), to_snapshot(text, dialect="mysql")):
+        assert diff(live, again) == []
+        printed = await dialect.normalize_snapshot(conn, again)
+        assert diff(live, printed) == diff(printed, live) == []
+
+
 async def evolve(s1: Spec, s2: Spec) -> None:
     written1 = build_snapshot(build(s1), dialect)
     written2 = build_snapshot(build(s2), dialect)
@@ -563,6 +580,7 @@ async def evolve(s1: Spec, s2: Spec) -> None:
         if not refused:
             assert await dump(conn, s2, kept(s1, s2, after=True)) == rows
         live = await check_schema(conn, snap2)
+        await written_again(conn, live)
         for statement in dialect.render(diff(EMPTY, snap2, written=written2)):
             await other.execute(statement.sql, [])
         assert diff(live, await dialect.introspect(other, ["default"]), normalized=True) == []
