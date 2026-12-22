@@ -2,8 +2,8 @@
 
 !!! warning "Experimental"
 
-    MySQL support is new. Queries, relations, transactions, migrations, `push`, `pull` and
-    `.mizzle` schema files work. Studio does not work with MySQL yet.
+    MySQL support is new. Queries, relations, transactions, migrations, `push`, `pull`,
+    `.mizzle` schema files and Studio work.
 
 Mizzle supports MySQL 8.4 and later. MariaDB is a different database: connecting to it raises
 an error. The driver is an extra:
@@ -156,6 +156,25 @@ table users @storage(collate: "utf8mb4_bin") {
 that uses it. MySQL types without a builder are plain words (`tinyint`, `year`, `float`), or text
 in backticks: `` `set('x','y')` ``. Views, roles, row-level security, partial indexes and `::`
 casts are errors.
+
+## Studio
+
+`mizzle studio` works as with PostgreSQL (`pip install "mizzle[mysql,studio]"`). Some things are
+MySQL's own:
+
+- A binary value is hexadecimal with a `\x` prefix. So is a point or another shape; to write one
+  you can also type its text, such as `POINT(1 2)`.
+- `=` follows the collation of the column, so `ada` finds `Ada`. "Contains" ignores case, but not
+  accents.
+- A table without a primary key can be read, but its rows can be changed only with SQL.
+- `mizzle studio --read-only` runs only `SELECT`, `WITH`, `TABLE`, `VALUES`, `SHOW`, `DESCRIBE` and
+  `EXPLAIN`. It refuses to start for a user with the `FILE` privilege, such as `root`: that user can
+  read files of the server. Create a plain one:
+
+```sql
+CREATE USER studio_ro IDENTIFIED BY '...';
+GRANT SELECT ON my_database.* TO studio_ro;
+```
 
 ## Inserts
 

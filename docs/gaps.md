@@ -9,8 +9,7 @@ mizzle talks to PostgreSQL 15 to 19 through asyncpg (14 still works, but CI no l
 tests it: its support ended in November 2026). [SQLite](guide/sqlite.md) supports queries,
 migrations, schema push and pull, the schema language and Studio. It manages tables
 and indexes in the main database. Views, triggers and virtual tables need custom SQL.
-[MySQL](guide/mysql.md) is experimental: queries, migrations and `.mizzle` files work, Studio does
-not yet.
+[MySQL](guide/mysql.md) is experimental: queries, migrations, `.mizzle` files and Studio work.
 Synchronous queries are unsupported. From synchronous code, run the query in an event loop.
 
 ```python
@@ -217,6 +216,7 @@ plain select. A `transaction_timeout` on a single query is a `QueryTimeout`.
 - Read-only Studio refuses to start as a role that can read server files, run programs or
   signal other backends (a superuser, `pg_read_server_files`...). Connect it as a plain
   role with `SELECT` rights.
+- On MySQL, read-only Studio refuses to start as a user with the `FILE` privilege.
 - Composite columns are shown read-only.
 - A key or filter on an array of a domain compares as the domain type, so the domain's
   check still runs on the value you filter by.

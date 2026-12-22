@@ -641,9 +641,11 @@ class MySQLConnection:
         timeout: float | None = None,
         *,
         session_safe: bool = False,
+        names: list[str] | None = None,
     ) -> AsyncGenerator[list[Row]]:
-        """Rows as they arrive. asyncmy can only do so for a statement sent as text, so the
-        values go into session variables first, as parameters of a SET."""
+        """Rows as they arrive; the names of their columns go into ``names``. asyncmy can only
+        do so for a statement sent as text, so the values go into session variables first, as
+        parameters of a SET."""
         from asyncmy.cursors import SSCursor
 
         text = sql
@@ -668,6 +670,8 @@ class MySQLConnection:
         try:
             async with asyncio.timeout(seconds):
                 await rows.execute(text)
+            if names is not None:
+                names += [str(c[0]) for c in rows.description or ()]
             while True:
                 async with asyncio.timeout(seconds):
                     batch = await rows.fetchmany(batch_size) if rows.description else []

@@ -109,7 +109,7 @@ export function App() {
             </TabsContent>
             <TabsContent value="structure" className="min-h-0 flex-1 overflow-auto">
               <StructureView
-                sqlite={meta?.dialect === "sqlite"}
+                dialect={meta?.dialect}
                 table={table}
                 readOnly={readOnly}
                 onChanged={reload}
@@ -125,7 +125,7 @@ export function App() {
       {createOpen && (
         <DdlDialog
           kind="create_table"
-          sqlite={meta?.dialect === "sqlite"}
+          dialect={meta?.dialect}
           schema={newTableSchema(meta?.schemas ?? [], table)}
           schemas={meta?.schemas}
           table=""

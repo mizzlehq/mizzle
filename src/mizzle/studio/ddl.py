@@ -30,6 +30,7 @@ from mizzle.core.steps import (
     Step,
 )
 from mizzle.dialects.base import Dialect
+from mizzle.studio import mysql
 
 type Operation = Literal["create_table", "drop_table", "add_column", "alter_column", "drop_column"]
 
@@ -147,7 +148,7 @@ def _type(data: Mapping[str, object], field: str = "type") -> str:
     return value
 
 
-def _default(value: object, dialect: Dialect) -> str | None:
+def _default(value: object, dialect: Dialect, kind: str) -> str | None:
     if value is None:
         return None
     if not isinstance(value, str):
@@ -155,6 +156,8 @@ def _default(value: object, dialect: Dialect) -> str | None:
     text = value.strip()
     if not text:
         return None
+    if dialect.name == "mysql":
+        return mysql.column_default(text, kind)
     if dialect.name == "sqlite":
         if not _SQLITE_DEFAULT.fullmatch(text):
             raise SchemaError(
@@ -183,6 +186,8 @@ def _mapping(value: object, what: str) -> dict[str, object]:
 
 
 def _column_type(data: Mapping[str, object], dialect: Dialect) -> str:
+    if dialect.name == "mysql":
+        return mysql.column_type(_str(data, "type"))
     if dialect.name != "sqlite":
         return _type(data)
     from mizzle.dialects.sqlite.types import declared_type
@@ -191,11 +196,12 @@ def _column_type(data: Mapping[str, object], dialect: Dialect) -> str:
 
 
 def _column(data: Mapping[str, object], dialect: Dialect) -> ColumnSnap:
+    kind = _column_type(data, dialect)
     return ColumnSnap(
         name=_ident(data, "name"),
-        type=_column_type(data, dialect),
+        type=kind,
         not_null=_bool(data, "not_null"),
-        default=_default(data.get("default"), dialect),
+        default=_default(data.get("default"), dialect, kind),
     )
 
 
@@ -213,7 +219,7 @@ def _columns(
             raise SchemaError(f"duplicate column {column['name']!r}")
         columns[column["name"]] = column
         if data.get("primary_key"):
-            if dialect.name == "sqlite":
+            if dialect.name in ("sqlite", "mysql"):
                 column["not_null"] = True
             primary.append(column["name"])
     pk = (
@@ -342,6 +348,8 @@ def _change_column(
             column = _column(raw, dialect)
             if column["name"] != name:
                 raise SchemaError("column.name must match name")
+            if dialect.name == "mysql":
+                return mysql.add_column(current, column, _bool(raw, "primary_key"))
             if not raw.get("primary_key"):
                 return [AddColumn(schema, table, column)]
             # The Primary key box was ignored here (G16).
@@ -352,10 +360,21 @@ def _change_column(
         case "drop_column":
             if before is None:
                 raise SchemaError(f"column {table}.{name} does not exist")
+            if dialect.name == "mysql":
+                return mysql.drop_column(current, name)
             return [DropColumn(schema, table, name)]
         case "alter_column":
             if before is None:
                 raise SchemaError(f"column {table}.{name} does not exist")
+            if dialect.name == "mysql":
+                now = copy.deepcopy(before)
+                if "type" in data:
+                    now["type"] = _column_type(data, dialect)
+                if "not_null" in data:
+                    now["not_null"] = _bool(data, "not_null")
+                if "default" in data:
+                    now["default"] = _default(data["default"], dialect, now["type"])
+                return mysql.change_column(current, before, now)
             steps: list[Step] = []
             old_default = before["default"]
             if "type" in data:
@@ -384,7 +403,9 @@ def _change_column(
                 if not_null != before["not_null"]:
                     steps.append(AlterColumnNullability(schema, table, name, not_null))
             default = (
-                _default(data.get("default"), dialect) if "default" in data else before["default"]
+                _default(data.get("default"), dialect, "")
+                if "default" in data
+                else before["default"]
             )
             if default != old_default:
                 steps.append(AlterColumnDefault(schema, table, name, default))

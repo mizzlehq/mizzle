@@ -22,12 +22,12 @@ type DialogState =
   | null
 
 export function StructureView({
-  sqlite,
+  dialect,
   table,
   readOnly,
   onChanged,
 }: {
-  sqlite: boolean
+  dialect?: string
   table: TableInfo
   readOnly: boolean
   onChanged: () => void
@@ -186,7 +186,7 @@ export function StructureView({
 
       {dialog && (
         <DdlDialog
-          sqlite={sqlite}
+          dialect={dialect}
           key={`${dialog.kind}:${"column" in dialog ? dialog.column.name : table.name}`}
           kind={dialog.kind}
           schema={table.schema}

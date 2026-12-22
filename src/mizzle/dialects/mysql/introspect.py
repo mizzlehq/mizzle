@@ -155,6 +155,8 @@ def parse_table(text: str, schema: str, database: str, defaults: Defaults) -> Fo
             table["columns"][column["name"]] = column
             if "INVISIBLE */" in item and not item.rstrip().endswith("'"):
                 found.skipped.append(f"INVISIBLE of column {name}.{column['name']}")
+            if re.search(r"/\*!\d+ SRID \d+ \*/", item):
+                found.skipped.append(f"SRID of column {name}.{column['name']}")
             continue
         kind = words[0].upper()
         if kind == "PRIMARY":

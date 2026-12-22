@@ -64,12 +64,16 @@ from starlette.types import ASGIApp
 
 from mizzle.core.errors import DatabaseError, MigrationError, MizzleError
 from mizzle.core.query.base import Row
-from mizzle.core.snapshot import ColumnSnap, EnumSnap, TableSnap
+from mizzle.core.snapshot import ColumnSnap, EnumSnap, TableSnap, key
 from mizzle.dialects.base import Connection, Dialect, Driver
+from mizzle.dialects.mysql.ddl import quote as mysql_quote
+from mizzle.dialects.mysql.ddl import table_sql as mysql_table
+from mizzle.dialects.mysql.driver import MySQLConnection
 from mizzle.dialects.postgres.ddl import SERIAL_TYPES, enum_type, literal, quote
 from mizzle.kit.config import Config
 from mizzle.kit.migrate import apply_statements, migration_lock
 from mizzle.kit.sqltext import expression_tokens, first_token, split_statements
+from mizzle.studio import mysql
 from mizzle.studio.ddl import build_steps, statement_rows
 
 STATIC_DIR = Path(__file__).parent / "static"
@@ -77,6 +81,7 @@ MAX_SQL_ROWS = 1000
 MAX_PAGE = 500
 MAX_HISTORY = 100
 # A filter's btree strategy (1-5, as an index into the column's operators); ne is NOT eq.
+_OPERATORS = {"eq": "=", "ne": "<>", "lt": "<", "lte": "<=", "gt": ">", "gte": ">="}
 _COMPARE = {"lt": 0, "lte": 1, "eq": 2, "ne": 2, "gte": 3, "gt": 4}
 # A column's btree operators, OPERATOR(schema.op) for strategies 1-5, and the type both sides
 # are cast to (None when they are all pg_catalog's), from ``_BASE_TYPES`` (S9-1).
@@ -247,12 +252,31 @@ class Studio:
     def sqlite(self) -> bool:
         return self.dialect.name == "sqlite"
 
+    @property
+    def mysql(self) -> bool:
+        return self.dialect.name == "mysql"
+
+    def name(self, name: str) -> str:
+        return mysql_quote(name) if self.mysql else quote(name)
+
+    def relation(self, table: TableSnap) -> str:
+        """Always schema-qualified: ddl.qualified leaves public names bare, and a bare name
+        resolves through search_path, so a "$user" schema's same-named table was used (S5-1)."""
+        if self.mysql:
+            return mysql_table(table["schema"], table["name"])
+        return f"{quote(table['schema'])}.{quote(table['name'])}"
+
     def grid_projection(self, table: TableSnap, base: Mapping[str, str]) -> str:
+        if self.mysql:
+            return ", ".join(mysql.cell(f"t.{self.name(c)}", b) for c, b in base.items())
         if self.sqlite:
             return ", ".join(_sqlite_cell(quote(c)) for c in table["columns"])
         return _row_sql(base, self.text_columns(table))
 
-    def grid_row(self, table: TableSnap, row: Row) -> JSON:
+    def grid_row(self, table: TableSnap, base: Mapping[str, str], row: Row) -> JSON:
+        if self.mysql:
+            pairs = zip(base.items(), row, strict=True)
+            return {name: jsonable(mysql.shown(v, b)) for (name, b), v in pairs}
         if self.sqlite:
             cells = self.sqlite_cells(row)
             return {name: jsonable(v) for name, v in zip(table["columns"], cells, strict=True)}
@@ -285,7 +309,16 @@ class Studio:
                     await self.dialect.introspect(conn, [s], references=self.schemas)
                     for s in self.schemas
                 ]
-                rows = [] if self.sqlite else await conn.fetch_dicts(_BASE_TYPES, [self.schemas])
+                if self.mysql:
+                    rows = [
+                        {**row, "schema": s}
+                        for s in self.schemas
+                        for row in await conn.fetch_dicts(mysql.COLUMN_TYPES, [s, s])
+                    ]
+                elif self.sqlite:
+                    rows = []
+                else:
+                    rows = await conn.fetch_dicts(_BASE_TYPES, [self.schemas])
                 if self.sqlite:
                     self.encoding = str((await conn.fetch("PRAGMA encoding", []))[0][0])
             self.tables = {
@@ -296,6 +329,8 @@ class Studio:
             for row in rows:
                 k, column = (str(row["schema"]), str(row["table"])), str(row["name"])
                 self.bases.setdefault(k, {})[column] = str(row["base"])
+                if self.mysql:
+                    continue
                 if row["composite"]:
                     self.composites.setdefault(k, []).append(column)
                 if row["extension"]:
@@ -338,6 +373,13 @@ class Studio:
         if self.sqlite:
             return await self.table(schema, name, fresh=True)
         table, base = await self.table(schema, name)
+        if self.mysql:
+            async with self.pool().acquire() as conn:
+                sql = f"{mysql.COLUMN_TYPES} AND TABLE_NAME = ?"
+                rows = await conn.fetch_dicts(sql, [schema, schema, name])
+            now = {str(r["name"]): str(r["base"]) for r in rows}
+            same = now == self.bases.get((schema, name), {})
+            return (table, base) if same else await self.table(schema, name, fresh=True)
         async with self.pool().acquire() as conn, conn.transaction(readonly=True):
             rows = await conn.fetch_dicts(f"{_BASE_TYPES} AND c.relname {_EQ} $2", [[schema], name])
         k = (schema, name)
@@ -349,7 +391,7 @@ class Studio:
 
     def read_only_columns(self, table: TableSnap) -> list[str]:
         """Composite columns: the grid shows them, but does not write them (S5-2)."""
-        if self.sqlite:
+        if self.sqlite or self.mysql:
             return [n for n, c in table["columns"].items() if "generated" in c]
         composites = self.composites.get((table["schema"], table["name"]), [])
         return [c for c in table["columns"] if c in composites]
@@ -497,12 +539,6 @@ _UNBOUNDED = {"character": "bpchar", "bit": 'pg_catalog."bit"'}
 # The interval type as format_type() prints it: interval, interval(3), interval day to
 # second(3), and arrays of them. Not a type that merely starts with "interval" (S5-3).
 _INTERVAL = re.compile(r"interval(?:\(\d+\)| [a-z ]+(?:\(\d+\))?)?((?:\[\])*)")
-
-
-def _relation(table: TableSnap) -> str:
-    """Always schema-qualified: ddl.qualified leaves public names bare, and a bare name
-    resolves through search_path, so a "$user" schema's same-named table was used (S5-1)."""
-    return f"{quote(table['schema'])}.{quote(table['name'])}"
 
 
 def _cast_type(type_name: str, base: str) -> str:
@@ -828,16 +864,18 @@ def _where(
     for item in filters:
         f = _object(item, "filter")
         column = _column(table, f.get("column"))
-        ref = f"t.{quote(column['name'])}"
+        ref = f"t.{studio.name(column['name'])}"
         op = f.get("op")
         b = base[column["name"]]
         if isinstance(op, str) and op in _COMPARE:
+            if studio.mysql:
+                parts.append(mysql.compare(params, ref, _OPERATORS[op], f.get("value"), b))
+                continue
             if sqlite:
-                operator = {"eq": "=", "ne": "<>", "lt": "<", "lte": "<=", "gt": ">", "gte": ">="}[
-                    op
-                ]
                 parts.append(
-                    _sqlite_compare(params, ref, operator, f.get("value"), b, from_filter=True)
+                    _sqlite_compare(
+                        params, ref, _OPERATORS[op], f.get("value"), b, from_filter=True
+                    )
                 )
                 continue
             given = f.get("value")
@@ -849,6 +887,9 @@ def _where(
             parts.append(_compare(op, ref, value, column_ops))
         elif op in ("like", "ilike"):
             pattern = _as_text(f.get("value")) or ""
+            if studio.mysql:
+                parts.append(mysql.like(params, ref, b, pattern, op == "like"))
+                continue
             if sqlite:
                 # A blob matches as the grid shows it. LIKE ignores ASCII case; GLOB keeps it.
                 params.append(pattern if op == "ilike" else _glob(pattern))
@@ -969,13 +1010,13 @@ def _sqlite_key_value(value: object) -> object:
 
 
 def _key_match(
+    studio: Studio,
     table: TableSnap,
     base: Mapping[str, str],
     key_values: object,
     params: list[object],
-    ops: Mapping[str, Ops],
-    sqlite: bool = False,
 ) -> str:
+    sqlite, ops = studio.sqlite, studio.operators(table)
     pk = table["primary_key"]
     if pk is None:
         raise StudioError(f"{table['name']} has no primary key; change its rows with SQL")
@@ -985,8 +1026,10 @@ def _key_match(
     parts: list[str] = []
     for c in pk["columns"]:
         to = _compared_type(_column(table, c), base[c])
-        ref = f"t.{quote(c)}"
-        if sqlite and isinstance(values[c], dict):
+        ref = f"t.{studio.name(c)}"
+        if studio.mysql:
+            parts.append(mysql.compare(params, ref, "=", values[c], base[c]))
+        elif sqlite and isinstance(values[c], dict):
             params.append(value := _sqlite_key_value(values[c]))
             param = f"?{len(params)}"
             if isinstance(value, _BadText):
@@ -1008,29 +1051,36 @@ _UNSORTABLE = re.compile(
 )
 
 
-def _unsortable(base: Mapping[str, str]) -> list[str]:
+def _unsortable(studio: Studio, base: Mapping[str, str]) -> list[str]:
+    if studio.mysql:
+        return [name for name, t in base.items() if mysql.unsortable(t)]
     return [name for name, t in base.items() if _UNSORTABLE.fullmatch(t)]
 
 
 def _order_sql(
-    table: TableSnap, base: Mapping[str, str], q: Mapping[str, str], sqlite: bool = False
+    studio: Studio, table: TableSnap, base: Mapping[str, str], q: Mapping[str, str]
 ) -> str:
     order = q.get("order")
     if order:
         column = _column(table, order)
-        if _UNSORTABLE.fullmatch(base[column["name"]]):
+        if column["name"] in _unsortable(studio, base):
             raise StudioError(f"cannot sort by {column['name']}: {column['type']} has no order")
         direction = "DESC" if q.get("dir") == "desc" else "ASC"
-        sort = [f"t.{quote(column['name'])} {direction}"]
+        sort = [f"t.{studio.name(column['name'])} {direction}"]
     else:
         sort = []
+    if studio.mysql and table["primary_key"] is None:
+        # MySQL has no row id. Rows that are equal in all columns may swap places. Without a
+        # sort the rows come in the order of the table.
+        rest = [f"t.{studio.name(c)}" for c in base if sort and c != order]
+        return " ORDER BY " + ", ".join(sort + rest) if sort else ""
     # S13: the key (or ctid) breaks ties, or OFFSET paging repeats and skips rows. A ctid
     # is unique per partition or child table only, so tableoid comes first (S4-7).
     pk = table["primary_key"]
     sort += (
-        [f"t.{quote(c)}" for c in pk["columns"]]
+        [f"t.{studio.name(c)}" for c in pk["columns"]]
         if pk
-        else (["t.rowid"] if sqlite else ["t.tableoid", "t.ctid"])
+        else (["t.rowid"] if studio.sqlite else ["t.tableoid", "t.ctid"])
     )
     return " ORDER BY " + ", ".join(sort)
 
@@ -1225,6 +1275,10 @@ async def tables(studio: Studio, _request: Request) -> Response:
             name: {**col, "base_type": base[name]} if base[name] != col["type"] else col
             for name, col in t["columns"].items()
         }
+        if studio.mysql:
+            for name, col in t["columns"].items():
+                if col["type"].endswith(mysql.AUTO):
+                    columns[name] = {**columns[name], "auto_id": True}
         if studio.sqlite:
             from mizzle.dialects.sqlite.types import rowid_column
 
@@ -1234,7 +1288,7 @@ async def tables(studio: Studio, _request: Request) -> Response:
             {
                 **t,
                 "columns": columns,
-                "unsortable": _unsortable(base),
+                "unsortable": _unsortable(studio, base),
                 "read_only": studio.read_only_columns(t),
             }
         )
@@ -1279,12 +1333,12 @@ async def list_rows(studio: Studio, request: Request) -> Response:
         raise StudioError("limit and offset must be >= 0")
     params: list[object] = []
     where = _where(studio, table, base, filters, params)
-    order_sql = _order_sql(table, base, q, studio.sqlite)
-    source = f"{_relation(table)} AS t"
+    order_sql = _order_sql(studio, table, base, q)
+    source = f"{studio.relation(table)} AS t"
     # S7-1: READ ONLY, also in a read-write Studio. Reading a table runs code of the
     # database's (an RLS policy, a type's output function): it must not be able to write.
     async with studio.pool().acquire() as conn, conn.transaction(readonly=True):
-        count = "count" if studio.sqlite else "pg_catalog.count"
+        count = "count" if studio.sqlite or studio.mysql else "pg_catalog.count"
         [total] = await conn.fetch(f"SELECT {count}(*) FROM {source}{where}", params)
         rows = await conn.fetch(
             f"SELECT {studio.grid_projection(table, base)} FROM {source}{where}{order_sql}"
@@ -1293,7 +1347,7 @@ async def list_rows(studio: Studio, request: Request) -> Response:
         )
     result: dict[str, object] = {
         "total": total[0],
-        "rows": [studio.grid_row(table, r) for r in rows],
+        "rows": [studio.grid_row(table, base, r) for r in rows],
     }
     if studio.sqlite and (pk := table["primary_key"]):
         positions = {name: i for i, name in enumerate(table["columns"]) if name in pk["columns"]}
@@ -1335,10 +1389,12 @@ async def export_rows(studio: Studio, request: Request) -> Response:
         raise StudioError(f"bad query parameters: {exc}") from exc
     params: list[object] = []
     where = _where(studio, table, base, filters, params)
-    order_sql = _order_sql(table, base, q, studio.sqlite)
-    source = f"{_relation(table)} AS t"
+    order_sql = _order_sql(studio, table, base, q)
+    source = f"{studio.relation(table)} AS t"
     row = (
-        studio.grid_projection(table, base) if fmt == "csv" or studio.sqlite else _ROW
+        studio.grid_projection(table, base)
+        if fmt == "csv" or studio.sqlite or studio.mysql
+        else _ROW
     )  # JSON export: the server's own JSON
     sql = f"SELECT {row} FROM {source}{where}{order_sql}"
     headers = {
@@ -1350,7 +1406,14 @@ async def export_rows(studio: Studio, request: Request) -> Response:
     batch_size = 1000
 
     def chunk(batch: Sequence[Row], first: bool) -> bytes:
-        if studio.sqlite:
+        if studio.mysql:
+            shown = [[mysql.shown(v, t) for v, t in zip(r, types, strict=True)] for r in batch]
+            if fmt == "csv":
+                return _csv_chunk(
+                    [_cell(v, t) for v, t in zip(r, types, strict=True)] for r in shown
+                )
+            batch = [(mysql.json_row(base, r),) for r in shown]
+        elif studio.sqlite:
             cells = [studio.sqlite_cells(r) for r in batch]
             if fmt == "csv":  # the value, not its declared type, tells a number from text
                 return _csv_chunk(
@@ -1424,8 +1487,10 @@ async def insert_row(studio: Studio, request: Request) -> Response:
     # S6-3: a new row may give a composite column as its text ("(1,2)"), cast by the server:
     # a NOT NULL one could not be added at all.
     _reject_composites(studio, table, values, text_ok=True)
+    if studio.mysql:
+        return JSONResponse({"row": await _mysql_insert(studio, table, base, values)}, 201)
     params: list[object] = []
-    target = f"{_relation(table)} AS t"
+    target = f"{studio.relation(table)} AS t"
     returning = studio.grid_projection(table, base)
     if values:
         columns = [_column(table, c) for c in values]
@@ -1448,7 +1513,68 @@ async def insert_row(studio: Studio, request: Request) -> Response:
         rows = await conn.fetch(sql, params)
     if not rows:  # S14: a BEFORE trigger returned NULL (or a rule did nothing)
         raise StudioError("no row was inserted: a trigger or rule on the table skipped it", 409)
-    return JSONResponse({"row": studio.grid_row(table, rows[0])}, status_code=201)
+    return JSONResponse({"row": studio.grid_row(table, base, rows[0])}, status_code=201)
+
+
+async def _mysql_insert(
+    studio: Studio, table: TableSnap, base: Mapping[str, str], values: Mapping[str, object]
+) -> JSON:
+    """MySQL has no RETURNING. The new row is read by its key, or null when Studio does not
+    know the key (no primary key, or one from a DEFAULT or a trigger)."""
+    params: list[object] = []
+    names = ", ".join(studio.name(_column(table, c)["name"]) for c in values)
+    marks = ", ".join(mysql.param(params, v, base[c]) for c, v in values.items())
+    sql = f"INSERT INTO {studio.relation(table)} ({names}) VALUES ({marks})"
+    async with studio.pool().acquire() as conn, conn.transaction():
+        assert isinstance(conn, MySQLConnection)
+        answer = await conn.run(sql, params, None, False)
+        return await _mysql_row(
+            studio, conn, table, base, mysql.new_key(table, values, answer.insert_id)
+        )
+
+
+async def _mysql_row(
+    studio: Studio,
+    conn: Connection,
+    table: TableSnap,
+    base: Mapping[str, str],
+    key: Mapping[str, object],
+) -> JSON:
+    pk = table["primary_key"]
+    if pk is None or set(key) != set(pk["columns"]):
+        return None
+    params: list[object] = []
+    match = _key_match(studio, table, base, key, params)
+    source = f"{studio.relation(table)} AS t"
+    rows = await conn.fetch(
+        f"SELECT {studio.grid_projection(table, base)} FROM {source} WHERE {match}", params
+    )
+    return studio.grid_row(table, base, rows[0]) if rows else None
+
+
+async def _mysql_update(
+    studio: Studio,
+    table: TableSnap,
+    base: Mapping[str, str],
+    key: object,
+    values: Mapping[str, object],
+) -> JSON:
+    params: list[object] = []
+    sets = ", ".join(
+        f"{studio.name(_column(table, c)['name'])} = {mysql.param(params, v, base[c])}"
+        for c, v in values.items()
+    )
+    match = _key_match(studio, table, base, key, params)
+    async with studio.pool().acquire() as conn, conn.transaction():
+        count = await conn.execute(
+            f"UPDATE {studio.relation(table)} AS t SET {sets} WHERE {match}", params
+        )
+        _one_row(count)
+        if not count:
+            raise StudioError("row not found", 404)
+        old = _object(key, "key")
+        new = {c: values.get(c, old[c]) for c in old}
+        return await _mysql_row(studio, conn, table, base, new)
 
 
 async def update_row(studio: Studio, request: Request) -> Response:
@@ -1459,11 +1585,14 @@ async def update_row(studio: Studio, request: Request) -> Response:
     if not values:
         raise StudioError("values must not be empty")
     _reject_composites(studio, table, values)
+    if studio.mysql:
+        row = await _mysql_update(studio, table, base, body.get("key"), values)
+        return JSONResponse({"row": row})
     params: list[object] = []
-    match = _key_match(table, base, body.get("key"), params, studio.operators(table), studio.sqlite)
+    match = _key_match(studio, table, base, body.get("key"), params)
     key_params = list(params)  # the key's placeholders come first, so ``match`` reuses them
     columns = [_column(table, name) for name in values]
-    target = f"{_relation(table)} AS t"
+    target = f"{studio.relation(table)} AS t"
     returning = studio.grid_projection(table, base)
     async with studio.pool().acquire() as conn, conn.transaction():
         cells: Sequence[object] = [None] * len(columns)
@@ -1499,7 +1628,7 @@ async def update_row(studio: Studio, request: Request) -> Response:
             raise StudioError("no row was updated: a trigger or rule on the table skipped it", 409)
     if not rows:
         raise StudioError("row not found", 404)
-    return JSONResponse({"row": studio.grid_row(table, rows[0])})
+    return JSONResponse({"row": studio.grid_row(table, base, rows[0])})
 
 
 def _reject_composites(
@@ -1507,6 +1636,8 @@ def _reject_composites(
 ) -> None:
     for c in studio.read_only_columns(table):
         if c in values and not (text_ok and (values[c] is None or isinstance(values[c], str))):
+            if "generated" in table["columns"][c]:
+                raise StudioError(f"{c} is a generated column: the database computes it")
             hint = "give it as text, e.g. (1,2)" if text_ok else "change it with SQL"
             raise StudioError(f"{c} is a composite column: {hint}")
 
@@ -1530,8 +1661,8 @@ async def delete_rows(studio: Studio, request: Request) -> Response:
     async with studio.pool().acquire() as conn, conn.transaction():
         for k in keys:
             params: list[object] = []
-            match = _key_match(table, base, k, params, studio.operators(table), studio.sqlite)
-            sql = f"DELETE FROM {_relation(table)} AS t WHERE {match}"
+            match = _key_match(studio, table, base, k, params)
+            sql = f"DELETE FROM {studio.relation(table)} AS t WHERE {match}"
             count = await conn.execute(sql, params)
             _one_row(count)
             deleted += count
@@ -1721,14 +1852,21 @@ async def run_sql(studio: Studio, request: Request) -> Response:
         from mizzle.dialects.sqlite.migrations import split_sql
 
         statements = split_sql(text)
+    elif studio.mysql:
+        from mizzle.dialects.mysql.text import split_sql as split_mysql
+
+        statements = split_mysql(text)
     else:
         statements = split_statements(text)
     if not statements:
         raise StudioError("sql must be a non-empty string")
 
-    if studio.read_only:
+    if studio.mysql:
+        if studio.read_only and (refused := mysql.refuse_writes(statements)):
+            raise StudioError(refused, 403)
+    elif studio.read_only:
         _reject_read_only(statements)
-    if not studio.sqlite:
+    if not (studio.sqlite or studio.mysql):
         _reject_client_copy(statements)
 
     async def first_rows(conn: Connection, statement: str) -> _Shown:
@@ -1771,6 +1909,9 @@ async def run_sql(studio: Studio, request: Request) -> Response:
         return _text_rows(rows)
 
     async def statement_rows(conn: Connection, statement: str) -> _Shown:
+        if studio.mysql:
+            keys, found = await mysql.query(conn, statement, MAX_SQL_ROWS + 1)
+            return keys, [[jsonable(v) for v in row] for row in found]
         if studio.sqlite:
             from mizzle.dialects.sqlite.driver import SQLiteConnection
 
@@ -1834,8 +1975,9 @@ async def run_sql(studio: Studio, request: Request) -> Response:
                 finally:
                     # S4-2: a transaction the batch left open (BEGIN with no COMMIT, or a
                     # failed statement inside it) is rolled back, never committed.
-                    if not studio.sqlite and any(
-                        _TX_CONTROL.match(s[first_token(s) :]) for s in statements
+                    if studio.mysql or (
+                        not studio.sqlite
+                        and any(_TX_CONTROL.match(s[first_token(s) :]) for s in statements)
                     ):
                         await conn.execute("ROLLBACK", [])
                     # S4-3: the batch may have changed the schema.
@@ -1922,11 +2064,19 @@ async def ddl_apply(studio: Studio, request: Request) -> Response:
     # unlisted it is searched first, and a temporary type left on this pooled connection
     # must not stand in for a real one. The statement calls only pg_catalog functions.
     statements = studio.dialect.render(steps, qualify=True)
-    if studio.sqlite:
+    if studio.sqlite or studio.mysql:
         async with studio.pool().acquire() as conn, migration_lock(conn, studio.dialect, 60):
             live = await studio.dialect.introspect(conn, studio.schemas)
-            if current is not None and live["tables"].get("main." + current["name"]) != current:
+            if (
+                current is not None
+                and live["tables"].get(key(current["schema"], current["name"])) != current
+            ):
                 raise StudioError("the schema changed, refresh and try again", 409)
+            if studio.mysql and current is not None and data["operation"] == "alter_column":
+                column = f" of column {current['name']}.{data['name']}"
+                for what in await studio.dialect.skipped_objects(conn, [current["schema"]]):
+                    if what.endswith(column):  # MODIFY would take it away
+                        raise StudioError(f"mizzle does not keep the {what}: change it with SQL")
             await apply_statements(conn, statements)
         studio.tables = None
         return JSONResponse(
@@ -1992,6 +2142,10 @@ def _api(
             if studio.sqlite and exc.original is not None:
                 sql = "" if exc.sql is None else f"\nSQL: {exc.sql}"
                 return JSONResponse({"error": f"{exc.original}{sql}"}, status_code=400)
+            if studio.mysql and exc.original is not None and len(exc.original.args) > 1:
+                code, text = cast("tuple[object, object]", exc.original.args[:2])
+                sql = f"\nSQL: {exc.sql}" if exc.sql else ""
+                return JSONResponse({"error": f"{text} (MySQL error {code}){sql}"}, 400)
             message = getattr(exc.original, "message", None)
             if (exc.sqlstate or "").startswith("22") and isinstance(message, str):
                 return JSONResponse({"error": message}, status_code=400)
@@ -2250,7 +2404,7 @@ def create_app(
                 url,
                 pool_size=4,
                 statement_cache_size=100,
-                on_connect=None if studio.sqlite else _exact_floats,
+                on_connect=None if studio.sqlite or studio.mysql else _exact_floats,
             )
         try:
             if read_only and not studio.sqlite:
@@ -2308,6 +2462,8 @@ def create_app(
 async def _privileged(conn: Connection) -> list[str]:
     """The roles and function grants that give the current user server-side abilities
     (empty when none)."""
+    if isinstance(conn, MySQLConnection):
+        return await mysql.server_access(conn)
     names: list[str] = []
     for name, superuser, replication in await conn.fetch(_PRIVILEGED_SQL, []):
         suffix = " (superuser)" if superuser else " (replication)" if replication else ""

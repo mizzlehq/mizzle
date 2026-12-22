@@ -36,7 +36,7 @@ type ColumnDraft = {
 export type ColumnInfo = { name: string; type: string; not_null: boolean; default: string | null }
 
 type Props = {
-  sqlite: boolean
+  dialect?: string
   kind: DdlKind
   schema: string
   /** The schemas a new table may go in (H23). */
@@ -75,8 +75,23 @@ const TITLES: Record<DdlKind, string> = {
   drop_column: "Drop column",
 }
 
+const POSTGRES_HINTS = {
+  type: "text, numeric(10,2), timestamp with time zone…",
+  default: "now(), 0, 'x'… (optional)",
+}
+const HINTS: Record<string, typeof POSTGRES_HINTS> = {
+  sqlite: {
+    type: "integer, text, real, blob…",
+    default: "CURRENT_TIMESTAMP, 0, 'x'… (optional)",
+  },
+  mysql: {
+    type: "int auto_increment, varchar(255), datetime(6)…",
+    default: "CURRENT_TIMESTAMP(6), 0, 'x'… (optional)",
+  },
+}
+
 export function DdlDialog({
-  sqlite,
+  dialect,
   kind,
   schema,
   schemas,
@@ -86,6 +101,7 @@ export function DdlDialog({
   onOpenChange,
   onApplied,
 }: Props) {
+  const hints = HINTS[dialect ?? ""] ?? POSTGRES_HINTS
   const [tableName, setTableName] = useState(table)
   const [newSchema, setNewSchema] = useState(schema)
   const [columns, setColumns] = useState<ColumnDraft[]>([emptyColumn()])
@@ -183,9 +199,7 @@ export function DdlDialog({
         <Input
           value={value.type}
           onChange={(e) => onChange({ type: e.target.value })}
-          placeholder={
-            sqlite ? "integer, text, real, blob…" : "text, numeric(10,2), timestamp with time zone…"
-          }
+          placeholder={hints.type}
           className="font-mono text-xs"
         />
       </label>
@@ -194,9 +208,7 @@ export function DdlDialog({
         <Input
           value={value.default}
           onChange={(e) => onChange({ default: e.target.value })}
-          placeholder={
-            sqlite ? "CURRENT_TIMESTAMP, 0, 'x'… (optional)" : "now(), 0, 'x'… (optional)"
-          }
+          placeholder={hints.default}
           className="font-mono text-xs"
         />
       </label>

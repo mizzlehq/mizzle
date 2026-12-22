@@ -3,7 +3,7 @@
 ## Unreleased
 
 - MySQL 8.4 and later, experimental: queries, relations, transactions, migrations, `push`,
-  `pull` and `.mizzle` files. Install `mizzle[mysql]`. Studio does not work with MySQL yet.
+  `pull`, `.mizzle` files and Studio. Install `mizzle[mysql]`.
 - `index().on()` accepts `desc()` for type checkers too.
 - `OpenTelemetryTracer` gives the right database name for SQLite.
 
