@@ -23,6 +23,7 @@ from mizzle.core.query.base import (
     evolve,
     output_rows,
     output_types,
+    unsure_date,
     value_kind,
 )
 from mizzle.core.query.returning import Returning
@@ -53,6 +54,7 @@ from mizzle.core.sql.nodes import (
     Rollup,
     Window,
 )
+from mizzle.dialects.sqlite.functions import in_utc
 from mizzle.dialects.sqlite.types import custom
 
 if TYPE_CHECKING:
@@ -121,10 +123,7 @@ def _scalar(value: object) -> object:
             raise QueryError("SQLite cannot hold NaN")
         case datetime.datetime():
             if value.utcoffset() is not None:
-                try:
-                    value = value.astimezone(datetime.UTC)
-                except OverflowError:
-                    raise QueryError(f"{value} is outside the years 1 to 9999 in UTC") from None
+                value = in_utc(value)
             return value.replace(tzinfo=None).isoformat(" ")
         case datetime.date():
             return value.isoformat()
@@ -197,6 +196,16 @@ def _sort_key(node: Node) -> Node:
     return _json_key(node) if value_kind(node) == "json" else node
 
 
+def _kinds(node: Node) -> set[str | None]:
+    return {"date", "timestamp"} if unsure_date(node) else {value_kind(node)}
+
+
+def _compared_kind(nodes: Sequence[Node]) -> str | None:
+    """The common kind to compare ``nodes`` as: a value that can have a time has one."""
+    kind = common_kind(nodes)
+    return "timestamp" if kind == "date" and any(map(unsure_date, nodes)) else kind
+
+
 def _as_kind(node: Node, kind: str | None) -> Node:
     """A date where the common type is a timestamp: the start of its day. Both are text."""
     if kind in ("timestamp", "timestamptz") and value_kind(node) == "date":
@@ -246,7 +255,8 @@ def _comparable(*nodes: Node) -> tuple[Node, ...]:
     kinds = [value_kind(node) for node in nodes]
     if "json" in kinds:
         return tuple(_json_key(node) for node in nodes)
-    return tuple(_operand(node) for node in _aligned(nodes))
+    kind = _compared_kind(nodes)
+    return tuple(_operand(_as_kind(node, kind)) for node in nodes)
 
 
 def like_glob(pattern: str) -> str:
@@ -529,6 +539,10 @@ class SQLiteCompiler(Compiler):
         if node.column is None and node.type == "jsonb" and (param := _literal(node)) is not None:
             return self.visit(Param(param.value, _JSON))
         source, target = value_kind(node.expr), value_kind(node)
+        if node.column is not None and target in STAMPS and unsure_date(node.expr):
+            if self.inline_literals:
+                raise QueryError("a SQLite schema expression cannot mix dates with raw SQL")
+            return _cast(self.operand(node.expr), target, "" if target != "date" else "date")
         if node.column is not None and source != target:
             # A cast the user wrote. SQLite's CAST reads any value as some number.
             inner = self.operand(node.expr)
@@ -696,13 +710,15 @@ class SQLiteCompiler(Compiler):
         if not self.inline_literals:
             lhs = self.operand_of(node.left, node.right)
             rhs = self.operand_of(node.right, node.left)
-            if all(dates) and node.op == "-":
+            if all(dates) and node.op == "-" and (value_kind(node) or left != right):
                 diff = f"__mizzle_date_diff({lhs}, {rhs})"
                 return f"({diff} / 86400000000)" if left == right == "date" else diff
             if dates[0] and right == "interval" and node.op in ("+", "-"):
                 return f"__mizzle_date_add({lhs}, {'-' if node.op == '-' else ''}{rhs})"
             if left == "interval" and dates[1] and node.op == "+":
                 return f"__mizzle_date_add({rhs}, {lhs})"
+        left = None if unsure_date(node.left) else left
+        right = None if unsure_date(node.right) else right
         raise QueryError(
             f"SQLite cannot compute {left or 'an unknown type'} {node.op} "
             f"{right or 'an unknown type'} here: use a date or timestamp with a timedelta, or "
@@ -716,14 +732,15 @@ class SQLiteCompiler(Compiler):
             value = replace(value, column=column, validate_write=True)
             return super().value(column, value)
         text = super().value(column, value)
-        return _assigned(column, text, {value_kind(value)}) if isinstance(value, Node) else text
+        return _assigned(column, text, _kinds(value)) if isinstance(value, Node) else text
 
     @override
     def _insert_select_text(self, node: Insert[Table], source: SelectBase | CompoundBase) -> str:
         columns = node.source_columns
-        kinds = zip(*([value_kind(n) for n in row] for row in output_rows(source)), strict=True)
+        parts = output_rows(source)
+        kinds = [{k for row in parts for k in _kinds(row[i])} for i in range(len(columns))]
         names = [f"c{i}" for i in range(len(columns))]
-        values = [_assigned(c, n, set(k)) for c, n, k in zip(columns, names, kinds, strict=True)]
+        values = [_assigned(c, n, k) for c, n, k in zip(columns, names, kinds, strict=True)]
         if values != names:
             rows = Fragment(
                 (
@@ -752,7 +769,7 @@ class SQLiteCompiler(Compiler):
                     f"{self.visit(_json_key(node.item))} {op} "
                     f'({source} SELECT __mizzle_json_key(v) FROM "__mizzle_list")'
                 )
-            kind = common_kind((node.item, values))
+            kind = _compared_kind((node.item, values))
             item, aligned = _as_kind(node.item, kind), _as_kind(values, kind)
             if item is not node.item or aligned is not values:
                 left = self.operand_of(item)
@@ -785,6 +802,8 @@ class SQLiteCompiler(Compiler):
         # scalar as JSON text for Python to parse, preserving mixed types
         # in custom columns as well as the exact value of REALs.
         exact = kind == "float" or column is _OPERAND or isinstance(column, custom)
+        # Before 3.45 it also ends a text at a NUL character.
+        exact = exact or (kind == "text" and sqlite3.sqlite_version_info < (3, 45))
 
         def encode(items: object) -> str:
             if not isinstance(items, list | tuple):
@@ -810,6 +829,8 @@ class SQLiteCompiler(Compiler):
             item, left = "__mizzle_json_key(value)", self.visit(_json_key(node.left))
         elif exact:
             item = "__mizzle_list_scalar(value)"
+        if unsure_date(node.left):
+            item, left = _cast(item, "timestamp", ""), _cast(left, "timestamp", "")
         return f"{left} {op} (SELECT {item} FROM json_each({arg}))"
 
     @override
@@ -855,7 +876,9 @@ class SQLiteCompiler(Compiler):
             return f"lower({lhs}) {op} lower({rhs}) ESCAPE '\\'"
         if node.op in _COMPARISONS and not self.inline_literals:
             left, right = _comparable(node.left, node.right)
-            return super().visit_BinaryOp(replace(node, left=left, right=right))
+            # The same in SQLite, also before 3.39.
+            op = {"IS DISTINCT FROM": "IS NOT", "IS NOT DISTINCT FROM": "IS"}.get(node.op, node.op)
+            return super().visit_BinaryOp(replace(node, left=left, op=op, right=right))
         if "json" in (value_kind(node.left), value_kind(node.right)):
             _schema_json(node.left, node.op, node.right)
         if _json_lookup(node.left) and isinstance(node.right, Param):
@@ -1084,6 +1107,10 @@ class SQLiteCompiler(Compiler):
                 f"json({self._child(lk, child, alias)})" for _, lk, child in plan.children
             )
             row = f"json_array({', '.join(values)})"
+            if len(values) > 100:  # older versions take at most 127 arguments
+                groups = (values[i : i + 100] for i in range(0, len(values), 100))
+                texts = (" || ',' || ".join(f"json_quote({v})" for v in g) for g in groups)
+                row = f"'[' || ({") || ',' || (".join(texts)}) || ']'"
             conditions = [
                 f"{a}.{self.column_name(t)} = {self.quote(parent)}.{self.column_name(s)}"
                 for s, t in zip(link.source_columns, link.target_columns, strict=True)

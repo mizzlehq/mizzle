@@ -11,6 +11,8 @@ from datetime import UTC, datetime, timedelta
 from decimal import ROUND_HALF_UP, Context, Decimal
 from typing import Never, cast
 
+from mizzle.core.errors import QueryError
+
 type Value = str | bytes | int | float | None
 
 _MICROSECOND = timedelta(microseconds=1)
@@ -95,6 +97,13 @@ def _parse(text: str, *, compact: bool = False) -> datetime:
     if not re.match(r"\d{4}-\d\d-\d\d" + (r"|\d{8}(?!\d)" if compact else ""), text):
         raise ValueError("expected YYYY-MM-DD")
     return datetime.fromisoformat(text)
+
+
+def in_utc(value: datetime) -> datetime:
+    try:
+        return value.astimezone(UTC)
+    except OverflowError:
+        raise QueryError(f"{value} is outside the years 1 to 9999 in UTC") from None
 
 
 def stored_moment(text: object) -> datetime:

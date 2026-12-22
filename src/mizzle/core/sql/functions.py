@@ -24,6 +24,7 @@ from mizzle.core.errors import QueryError
 from mizzle.core.schema.column import Column, ColumnBase
 from mizzle.core.sql.nodes import (
     Aggregate,
+    AnyAll,
     BinaryOp,
     Cast,
     Condition,
@@ -184,11 +185,24 @@ def declared_datetime(node: object) -> bool:
         node = node.expr if isinstance(node, Nullable) else node.func
     if declared(node, datetime.datetime):
         return True
-    if isinstance(node, CaseBase):
-        return any(map(declared_datetime, (*(v for _, v in node.whens), node.default)))
-    return (
-        isinstance(node, Func) and node.keeps_type and any(map(declared_datetime, type_args(node)))
-    )
+    match node:
+        case CaseBase():
+            return any(map(declared_datetime, (*(v for _, v in node.whens), node.default)))
+        case Func():
+            return node.keeps_type and any(map(declared_datetime, type_args(node)))
+        case CteColumn():
+            return declared_datetime(node.cte.source_expression(node.name))
+        case Operation(op="+" | "-"):  # with an interval
+            return declared_datetime(node.left) or declared_datetime(node.right)
+        case PostfixOp(op="AT TIME ZONE"):
+            return True
+        case Node():
+            from mizzle.core.query.base import output_types  # as in operand_column()
+
+            outputs = output_types(node)  # of a scalar subquery
+            return len(outputs) == 1 and declared_datetime(outputs[0])
+        case _:
+            return False
 
 
 def declared(node: object, kind: type) -> bool:
@@ -244,6 +258,14 @@ def _column_of(node: object) -> ColumnBase | None:
             return column_of(node.func)
         case CteColumn():
             return node.cte.source_column(node.name)
+        case AnyAll(value=Node()):  # one element of the array, or a row of the subquery
+            from mizzle.core.query.base import output_types  # as in operand_column()
+
+            value = _cast("Node", node.value)
+            if len(outputs := output_types(value)) == 1:
+                return column_of(outputs[0])
+            column = column_of(value)
+            return None if column is None else column.item
         case PostfixOp(op="->" | "#>"):
             # A jsonb extraction returns jsonb: the source column carries the type.
             return column_of(node.item)
@@ -439,7 +461,9 @@ def typed_case(node: Node, column: ColumnBase | None) -> Node:
     if own is not None and own.sql_type == column.sql_type:
         return node
     case = _case(type(node), _conditions(node), node.raw, node.default is not None, column)
-    return cast(case, _cast("Column[object]", column))
+    typed = cast(case, _cast("Column[object]", column))
+    typed.__dict__["_case"] = node  # for GROUP BY, which knows only this one
+    return typed
 
 
 @dataclass(frozen=True)

@@ -19,7 +19,7 @@ from mizzle.db import Database
 from mizzle.dialects.sqlite import SQLiteDialect
 from mizzle.dialects.sqlite.compiler import encode_json
 from mizzle.dialects.sqlite.ddl import create_statements
-from mizzle.dialects.sqlite.functions import stored_moment
+from mizzle.dialects.sqlite.functions import in_utc, stored_moment
 from mizzle.dialects.sqlite.types import custom
 from mizzle.kit.snapshot import build_snapshot
 
@@ -147,7 +147,7 @@ def timestamp(name: str | None = None, *, tz: bool = False) -> Column[datetime |
             kind = "an aware" if tz else "a naive"
             raise QueryError(f"SQLite timestamp(tz={tz}) requires {kind} datetime")
         if tz:
-            value = value.astimezone(UTC).replace(tzinfo=None)
+            value = in_utc(value).replace(tzinfo=None)
         return value.isoformat(" ")
 
     def decode(value: object) -> datetime:

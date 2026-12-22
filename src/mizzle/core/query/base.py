@@ -43,6 +43,7 @@ from mizzle.core.sql.nodes import (
     Placeholder,
     Postfix,
     PostfixOp,
+    Raw,
 )
 
 
@@ -147,6 +148,15 @@ def _utc(value: object) -> object:
     return datetime.fromisoformat(value).replace(tzinfo=UTC) if isinstance(value, str) else value
 
 
+def _date(value: object) -> object:
+    if not isinstance(value, str):
+        return value
+    try:
+        return date.fromisoformat(value) if len(value) == 10 else datetime.fromisoformat(value)
+    except ValueError:  # from a part whose type is not known, see unsure_date()
+        return value
+
+
 def _decimal(value: object) -> object:
     # SQLite computes numeric results as REAL.
     return Decimal(repr(value)) if isinstance(value, int | float) else value
@@ -156,7 +166,7 @@ _CONVERTERS: dict[str, Converter] = {
     "bool": bool,
     "numeric": _decimal,
     "float": lambda v: float(v) if isinstance(v, int) else v,  # greatest(integer, real)
-    "date": lambda v: date.fromisoformat(v) if isinstance(v, str) else v,
+    "date": _date,
     "timestamp": lambda v: datetime.fromisoformat(v) if isinstance(v, str) else v,
     "timestamptz": _utc,
     # SQLite computes intervals in microseconds.
@@ -189,9 +199,15 @@ def column_kind(column: ColumnBase) -> str | None:
     return None if column.enum is not None else _kind(column.sql_type)
 
 
+def _is_null(node: Node) -> bool:
+    if isinstance(node, Raw):
+        return len(node.parts) == 1 and str(node.parts[0]).strip().upper() == "NULL"
+    return isinstance(node, Param) and node.value is None
+
+
 def common_kind(nodes: Sequence[Node | None]) -> str | None:
     """The kind of a CASE, COALESCE or arithmetic over ``nodes``; NULLs do not count."""
-    typed = [n for n in nodes if n is not None and not (isinstance(n, Param) and n.value is None)]
+    typed = [n for n in nodes if n is not None and not _is_null(n)]
     kinds = {value_kind(n) for n in typed}
     known = kinds - {None}
     for family in (NUMBERS, STAMPS):
@@ -201,9 +217,37 @@ def common_kind(nodes: Sequence[Node | None]) -> str | None:
                 return None if kind != "float" and None in kinds else kind
             # Next to an unknown expression a date stays a date: without a kind, SQLite
             # compared it as text and PostgreSQL's driver dropped the time of a datetime.
-            timed = kind == "date" and any(map(declared_datetime, typed))
+            unknown = (n for n in typed if value_kind(n) is None)
+            timed = kind == "date" and any(map(declared_datetime, unknown))
             return "timestamp" if timed else kind
     return known.pop() if len(known) == 1 else None
+
+
+def unsure_date(node: Node | None) -> bool:
+    """Whether ``node`` has the kind "date", but a part whose type is not known (raw SQL, a
+    ``custom()`` column) can make it a timestamp."""
+    if node is None or value_kind(node) != "date":
+        return False
+    while isinstance(node, Nullable | Over | CteColumn):
+        if isinstance(node, CteColumn):
+            source = node.cte.source_expression(node.name)
+            if source is None:
+                return False
+            node = source
+        else:
+            node = node.expr if isinstance(node, Nullable) else node.func
+    match node:
+        case CaseBase():
+            parts = [*(value for _, value in node.whens), node.default]
+        case Func(keeps_type=True):
+            parts = list(type_args(node))
+        case Operation():  # with a number of days
+            return unsure_date(node.left) or unsure_date(node.right)
+        case _:
+            outputs = output_types(node)
+            return len(outputs) == 1 and outputs[0] is not node and unsure_date(outputs[0])
+    typed = [p for p in parts if p is not None and not _is_null(p)]
+    return any(value_kind(p) is None or unsure_date(p) for p in typed)
 
 
 def value_kind(node: Node) -> str | None:
@@ -306,7 +350,9 @@ def _operation_kind(node: Operation) -> str | None:
         return "text"
     left, right = value_kind(node.left), value_kind(node.right)
     if left in STAMPS and right in STAMPS and node.op == "-":
-        return "int" if left == right == "date" else "interval"
+        if left == right == "date":
+            return None if unsure_date(node.left) or unsure_date(node.right) else "int"
+        return "interval"
     if "interval" in (left, right) and node.op in ("+", "-"):
         other = right if left == "interval" else left
         if other in STAMPS:
@@ -342,6 +388,8 @@ def _func_kind(node: Func) -> str | None:
             return "float" if kind == "int" else kind if kind in NUMBERS else None
         case "abs" | "mod" | "sum":
             return common_kind(node.args)
+        case "date_trunc" if (kind := common_kind(type_args(node)[-1:])) in STAMPS:
+            return "timestamptz" if kind == "date" else kind
         case "array_agg" | "array_append" | "array_remove" | "array_cat" | "unnest" | "date_trunc":
             column = column_of(node)
             return None if column is None else column_kind(column)
@@ -353,6 +401,8 @@ def _func_kind(node: Func) -> str | None:
 
 def _expression_converter(node: Node) -> Converter | None:
     column = column_of(node)
+    if column is not node and unsure_date(node):  # the date column's would refuse a time
+        return _CONVERTERS["date"]
     if column is not None and (column is node or column.decoder is not None):
         return column.decoder
     # Some drivers return integers and ISO strings for typed expressions.

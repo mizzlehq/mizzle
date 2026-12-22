@@ -16,6 +16,7 @@ from mizzle import (
     Table,
     any_,
     at_time_zone,
+    case_,
     cast,
     coalesce,
     count,
@@ -246,6 +247,43 @@ async def test_a_date_mixed_with_a_nested_datetime(db: Database) -> None:
     for day in (typing.cast(Expr[dt.datetime], Things.day), current_date()):
         mixed = greatest(typing.cast(Expr[dt.datetime], day), at)
         assert await db.select(gt(mixed, dt.datetime(2024, 1, 1, 12))).from_(Things) == [(True,)]
+
+
+async def test_a_date_mixed_with_a_computed_datetime(db: Database) -> None:
+    await db.insert(Things).values(id=1, day=dt.date(2024, 1, 1))
+    noon = dt.datetime(2024, 1, 1, 12)
+    at = func[dt.datetime]("timezone", "UTC", now())
+    later = at + dt.timedelta(hours=1)
+    for e in (
+        date_trunc("hour", current_date()),
+        later,
+        db.select(at).from_(Things),
+        at_time_zone(at, "UTC"),
+    ):
+        mixed = greatest(current_date(), e)  # pyright: ignore[reportArgumentType, reportCallIssue]
+        query = db.select(gt(typing.cast(Expr[dt.datetime], mixed), noon)).from_(Things)
+        assert await query == [(True,)]
+
+
+async def test_any_of_a_date_array_refuses_a_datetime(db: Database) -> None:
+    days = typing.cast(Expr[dt.datetime], any_(db.select(Things.day).from_(Things)))
+    with pytest.raises(QueryError, match="expects date; got datetime"):
+        await db.select(Things.id).from_(Things).where(eq(days, dt.datetime(2024, 1, 1, 12)))
+
+
+async def test_a_case_of_enum_members_by_name_and_grouped(db: Database) -> None:
+    low, high = Rate.LOW, Rate.HIGH
+    await db.insert(Things).values(id=1, rate=low)
+    for q, name in (
+        (db.select(case_().when(eq(Things.id, 1), Things.rate).else_(high)), "case"),
+        (db.select(case_().when(eq(Things.id, 2), high).else_(Things.rate)), "rate"),
+    ):
+        s = q.from_(Things).subquery("s")
+        rate = s.c(name, Rate)
+        assert await db.select(rate).from_(s).where(eq(rate, low)) == [(low,)]
+    e = case_().when(gt(Things.id, 0), low).else_(high)
+    same = db.select(count()).from_(Things).group_by(e).having(eq(max_(Things.rate), e))
+    assert await same == [(1,)]
 
 
 async def test_a_number_mixed_with_a_declared_float(db: Database) -> None:

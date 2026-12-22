@@ -29,7 +29,7 @@ from mizzle.core.query.returning import Returning
 from mizzle.core.schema.column import ColumnBase
 from mizzle.core.schema.table import Table
 from mizzle.core.sql.alias import alias_table, real_table
-from mizzle.core.sql.functions import column_of
+from mizzle.core.sql.functions import CaseBase, column_of
 from mizzle.core.sql.nodes import (
     Cast,
     Condition,
@@ -145,13 +145,23 @@ class Cte(Node):
                 index += 1
                 # CAST retains its input column's name but changes its decoder.
                 source: Node = item
-                while isinstance(source, Nullable | Cast):
-                    source = source.expr
+                case = False
+                while isinstance(source, Nullable | Cast | CaseBase):
+                    if isinstance(source, CaseBase):  # PostgreSQL takes the name of its ELSE
+                        case = True
+                        if source.default is None:
+                            break
+                        source = source.default
+                    else:
+                        source = source.expr
                 if isinstance(source, ColumnBase) and source.db_name(query.runner.casing) == name:
                     return index, item
                 if isinstance(source, Over):
                     source = source.func
-                if isinstance(source, CteColumn | Func) and source.name == name:
+                if isinstance(source, CteColumn | Func):
+                    if source.name == name:
+                        return index, item
+                elif case and name == "case" and not isinstance(source, ColumnBase):
                     return index, item
         return 0, None
 

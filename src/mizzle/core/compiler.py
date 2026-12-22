@@ -1178,6 +1178,9 @@ class Compiler:
 
     def visit_Cast(self, node: Cast) -> str:
         expr = node.expr
+        case = cast("Node | None", node.__dict__.get("_case"))
+        if case is not None and id(case) in self._grouped:  # as typed_case() found it
+            return f"CAST(CAST({self.visit(case)} AS text) AS {node.type})"
         if (
             self.inline_literals
             and node.type in _JSON
