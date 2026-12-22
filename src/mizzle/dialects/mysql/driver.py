@@ -340,6 +340,9 @@ class PooledConnection:
                 # Drops variables, temporary tables, locks and prepared statements.
                 await self.raw._execute_command(_RESET_CONNECTION, b"")  # pyright: ignore[reportPrivateUsage]
                 await self.raw._read_ok_packet()  # pyright: ignore[reportPrivateUsage]
+                # It keeps the database of a USE.
+                database = self.target.place[1].replace("`", "``")
+                await self.raw.query(f"USE `{database}`")
             self._statements.clear()
             await self.prepare_session()
             self.dirty = False

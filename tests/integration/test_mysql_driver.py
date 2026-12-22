@@ -461,3 +461,19 @@ async def test_the_values_of_a_stream_do_not_reach_the_next_user(my_url: str) ->
             assert [tuple(row) for row in left] == [(None, None, None)]
     finally:
         await drv.close()
+
+
+async def test_the_next_user_has_the_database_of_the_url() -> None:
+    url = os.environ.get("MIZZLE_TEST_MYSQL_URL")
+    if not url:
+        pytest.skip("set MIZZLE_TEST_MYSQL_URL to run the MySQL tests")
+    driver = await MySQLDriver.connect(url, pool_size=1, statement_cache_size=10)
+    try:
+        async with driver.acquire() as conn:
+            [(before, thread)] = await conn.fetch("SELECT DATABASE(), CONNECTION_ID()", [])
+            await conn.execute("USE mysql", [])
+        async with driver.acquire() as conn:
+            [(after, same)] = await conn.fetch("SELECT DATABASE(), CONNECTION_ID()", [])
+        assert (after, same) == (before, thread)
+    finally:
+        await driver.close()

@@ -280,6 +280,13 @@ def test_console(c: TestClient) -> None:
     )[1]["rows"] == [[2]]
 
 
+def test_console_session_ends(c: TestClient) -> None:
+    run(c, "CREATE TABLE items (id int PRIMARY KEY)")
+    run(c, "USE mysql; SET @a = 1; SET SESSION sql_mode = ''; LOCK TABLES user READ")
+    assert run(c, "SELECT DATABASE(), @a, @@sql_mode = ''")["rows"] == [[NAME, None, 0]]
+    ok(c.post(ROWS, json={"values": {"id": 1}}), 201)
+
+
 def test_console_transactions(c: TestClient) -> None:
     run(c, "CREATE TABLE items (id int PRIMARY KEY)")
     run(c, "BEGIN; INSERT INTO items VALUES (1); ROLLBACK; INSERT INTO items VALUES (2)")
