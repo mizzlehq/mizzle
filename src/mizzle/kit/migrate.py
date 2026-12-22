@@ -15,7 +15,7 @@ from mizzle.dialects.base import Connection, Dialect, Driver
 from mizzle.dialects.postgres.ddl import EQ
 from mizzle.kit.diff import diff
 from mizzle.kit.journal import BASELINE, Migration, MigrationsDir
-from mizzle.kit.sqltext import expression_tokens
+from mizzle.kit.sqltext import expression_tokens, split_statements
 
 log = logging.getLogger("mizzle")
 
@@ -55,6 +55,7 @@ async def apply_statements(
     after: tuple[str, list[object]] | None = None,
     *,
     custom: bool = False,
+    keep_session: bool = False,
 ) -> None:
     """Run statements; ``after`` (e.g. the history record) runs only once all succeeded.
 
@@ -63,8 +64,9 @@ async def apply_statements(
     the last group, or in its own transaction when a no-transaction statement ends the list,
     so a failed record never leaves the last group committed (H33).
 
-    On PostgreSQL the session's settings and role end up as they were before the statements,
-    and an index one of them names must be valid, or ``after`` does not run.
+    On PostgreSQL the session's settings and role end up as they were before the statements
+    (not with ``keep_session``), and an index one of them names must be valid, or ``after``
+    does not run.
     """
     from mizzle.dialects.sqlite.driver import SQLiteConnection
 
@@ -81,15 +83,13 @@ async def apply_statements(
             await apply_sqlite(conn, statements, after)
         return
     batch: list[Statement] = []
-    settings = await conn.fetch(_SESSION, [])
+    settings = [] if keep_session else await session_settings(conn)
 
-    async def restore() -> None:
-        # A migration's session settings (SET ROLE, session_replication_role, pg_dump's
-        # set_config('search_path', '', false)) must not reach the next one. The advisory
-        # lock is none of them.
-        await conn.execute("RESET SESSION AUTHORIZATION; RESET ROLE; RESET ALL", [])
-        for row in settings:
-            await conn.execute("SELECT pg_catalog.set_config($1, $2, false)", list(row))
+    async def finish() -> None:
+        if after is not None:  # with the search_path the statements had
+            await _refuse_invalid_indexes(conn, statements)
+        if not keep_session:
+            await restore_session(conn, settings)
 
     async def flush() -> None:
         if batch:
@@ -105,13 +105,13 @@ async def apply_statements(
             await flush()
             await conn.execute(s.sql, [])
     if not batch:  # before BEGIN: default_transaction_read_only would refuse the record
-        await restore()
+        await finish()
     async with conn.transaction():
         for s in batch:
             await conn.execute(s.sql, [])
-        await restore()
+        if batch:
+            await finish()
         if after is not None:
-            await _refuse_invalid_indexes(conn, statements)
             await conn.execute(*after)
 
 
@@ -128,11 +128,57 @@ SELECT name, setting FROM (
 ) s ORDER BY part
 """
 
+
+async def session_settings(conn: Connection) -> list[tuple[object, ...]]:
+    """What ``restore_session`` needs to put the session back as it is now."""
+    return [tuple(row) for row in await conn.fetch(_SESSION, [])]
+
+
+async def restore_session(conn: Connection, settings: list[tuple[object, ...]]) -> None:
+    """Undo what SQL changed in the session: SET ROLE, session_replication_role, pg_dump's
+    set_config('search_path', '', false)... The advisory lock is none of them.
+
+    PostgreSQL does not list custom settings (``app.actor``), so on_connect sets them again,
+    as after any other reset."""
+    from mizzle.dialects.postgres.driver import PostgresConnection
+
+    await conn.execute("RESET SESSION AUTHORIZATION; RESET ROLE; RESET ALL", [])
+    if isinstance(conn, PostgresConnection):
+        await conn.run_on_connect()
+    for row in settings:
+        await conn.execute("SELECT pg_catalog.set_config($1, $2, false)", list(row))
+
+
+async def check_constraints_now(conn: Connection) -> None:
+    """Check what deferred constraints still wait to check, as COMMIT does: until then
+    PostgreSQL refuses ALTER TABLE ("pending trigger events"). Then each constraint has its
+    own mode again. By name: SET CONSTRAINTS ALL also changes those made later."""
+    names = [(str(name), bool(deferred)) for name, deferred in await conn.fetch(_DEFERRABLE, [])]
+    if names:
+        await conn.execute(f"SET CONSTRAINTS {', '.join(n for n, _ in names)} IMMEDIATE", [])
+    if deferred := [name for name, deferred in names if deferred]:
+        await conn.execute(f"SET CONSTRAINTS {', '.join(deferred)} DEFERRED", [])
+
+
+# Two tables of one schema can have constraints of one name, and SET CONSTRAINTS means both:
+# deferred again only when both start so (it refuses one that is not deferrable).
+_DEFERRABLE = f"""
+SELECT pg_catalog.concat(pg_catalog.quote_ident(n.nspname::pg_catalog.text), '.',
+                         pg_catalog.quote_ident(c.conname::pg_catalog.text)),
+       pg_catalog.bool_and(c.condeferred)
+FROM pg_catalog.pg_constraint c JOIN pg_catalog.pg_namespace n ON n.oid {EQ} c.connamespace
+WHERE pg_catalog.has_schema_privilege(n.oid, 'USAGE')
+  AND NOT pg_catalog.pg_is_other_temp_schema(n.oid)
+GROUP BY n.nspname, c.conname HAVING pg_catalog.bool_or(c.condeferrable) ORDER BY 1
+"""
+
 _INVALID_INDEXES = f"""
-SELECT ic.relname, c.relname FROM pg_catalog.pg_index i
+SELECT n.nspname, ic.relname, c.relname, pg_catalog.pg_table_is_visible(c.oid)
+FROM pg_catalog.pg_index i
 JOIN pg_catalog.pg_class ic ON ic.oid {EQ} i.indexrelid
 JOIN pg_catalog.pg_class c ON c.oid {EQ} i.indrelid
-WHERE NOT i.indisvalid AND ic.relkind {EQ} 'i' ORDER BY 1, 2
+JOIN pg_catalog.pg_namespace n ON n.oid {EQ} c.relnamespace
+WHERE NOT i.indisvalid AND ic.relkind {EQ} 'i' ORDER BY 1, 2, 3
 """
 
 
@@ -141,8 +187,38 @@ async def _refuse_invalid_indexes(conn: Connection, statements: list[Statement])
     failed and left the index INVALID: recording it left the table without its uniqueness."""
     if not (invalid := await conn.fetch(_INVALID_INDEXES, [])):
         return
-    named = {t.strip('"').replace('""', '"') for s in statements for t in expression_tokens(s.sql)}
-    if bad := [f"{index} on {table}" for index, table in invalid if {index, table} <= named]:
+
+    def name(token: str) -> str:
+        text = token[1:-1].replace('""', '"') if token.startswith('"') else token
+        return text.encode()[:63].decode(errors="ignore")  # as PostgreSQL cuts a long name
+
+    sets_path = any("search_path" in s.sql.lower() for s in statements)
+    parts = [
+        ["", "", *map(name, expression_tokens(part)), ""]
+        for s in statements
+        for part in split_statements(s.sql)
+    ]
+
+    def names(schema: str, index: str, table: str, visible: bool) -> bool:
+        """Whether one statement names the index and its table: with the table's schema, or
+        without one when the search path finds the table (a table in another schema can have
+        the same names)."""
+        visible = visible or sets_path  # it may have found the table when the statement ran
+        for tokens in parts:
+            if index in tokens:
+                for i, token in enumerate(tokens):
+                    if token == table and (
+                        tokens[i - 2] == schema if tokens[i - 1] == "." else visible
+                    ):
+                        return True
+        return False
+
+    bad = [
+        f"{schema}.{index} on {schema}.{table}"
+        for schema, index, table, visible in invalid
+        if names(str(schema), str(index), str(table), bool(visible))
+    ]
+    if bad:
         raise MigrationError(
             f"index {', '.join(bad)} is INVALID (CREATE INDEX CONCURRENTLY failed, or another "
             "session is still building it), so the migration is not recorded as applied. Drop "

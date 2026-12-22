@@ -13,6 +13,12 @@
   time; it is refused now, as next to a date column.
 - Fixed: `date_trunc()` of a date column refused a datetime.
 - Fixed: large SQLite seed files with many semicolons in text were slow.
+- Fixed: `pull` changed the meaning of `ARRAY[a, b]` over array columns, so a pulled view
+  could return wrong rows. If you pulled such a view with 0.4.3, pull it again.
+- Fixed: settings from `on_connect` were lost after the first migration, and a `SET` in one
+  seed file did not reach the next.
+- Fixed: `pull` keeps the schema of an operator class (`ext.gin_trgm_ops`).
+- Fixed: `reset` with deferred foreign keys.
 
 ## 0.4.3
 

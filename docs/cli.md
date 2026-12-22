@@ -229,7 +229,8 @@ mizzle seed
 ```
 
 Runs `seeds/*.sql` in filename order. Each file commits on its own, so a failure in the
-second file keeps the first file's rows; re-running is not idempotent. This is a script
+second file keeps the first file's rows; re-running is not idempotent. All files run in one
+session: a `SET search_path` or `SET ROLE` in `00.sql` also applies to `01.sql`. This is a script
 runner, not a data generator — write the SQL you want.
 
 ## info and doctor

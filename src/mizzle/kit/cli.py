@@ -40,6 +40,7 @@ from mizzle.kit.journal import (
 )
 from mizzle.kit.migrate import (
     apply_statements,
+    check_constraints_now,
     commented_out_message,
     comparable,
     history_complete,
@@ -50,7 +51,9 @@ from mizzle.kit.migrate import (
     refuse_commented_out,
     refuse_partial_squash,
     resolve_target,
+    restore_session,
     run_migrations,
+    session_settings,
     squash_adopted,
     superseded_names,
 )
@@ -599,6 +602,8 @@ def cmd_reset(config: Config, args: Args) -> int:
                     await dialect.ensure_migrations_table(conn, config.migrations_schema)
                     for migration in migrations[:first]:
                         await rerun(migration)
+                        if dialect.name == "postgresql":
+                            await check_constraints_now(conn)
             except DatabaseError as exc:
                 hint = (
                     f" Hand-written SQL in {', '.join(hand)} may create objects reset "
@@ -691,13 +696,19 @@ def cmd_seed(config: Config, _args: Args) -> int:
         print(f"No seed scripts in {folder}.")
         return 0
 
-    async def run(driver: Driver, _dialect: Dialect) -> int:
+    async def run(driver: Driver, dialect: Dialect) -> int:
         async with driver.acquire() as conn:
+            postgres = dialect.name == "postgresql"
+            settings = await session_settings(conn) if postgres else []
             for script in scripts:
                 print(f"Seeding {script.name}")
                 await apply_statements(
-                    conn, parse_sql(decode_sql(script.read_bytes(), script), config.dialect_name)
+                    conn,
+                    parse_sql(decode_sql(script.read_bytes(), script), config.dialect_name),
+                    keep_session=True,  # a SET in 00.sql is for the next files too
                 )
+            if postgres:
+                await restore_session(conn, settings)
         return len(scripts)
 
     count = asyncio.run(_with_driver(config, run))

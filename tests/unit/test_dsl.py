@@ -1501,3 +1501,29 @@ def test_carriage_return_in_a_literal_survives_a_migration_file() -> None:
 
     assert literal("a\r\nb") == "E'a\\r\nb'"
     assert escape_backslashes("CHECK (a <> 'x\r\ny')") == "CHECK (a <> E'x\\r\ny')"
+
+
+@pytest.mark.parametrize("ops", ["ext.gin_trgm_ops", "ext.a_ops, default", "ext.a_ops, b_ops"])
+def test_an_operator_class_can_name_its_schema(ops: str) -> None:
+    source = (
+        f'table t {{\n  a text\n  b text\n  @@index(a, b) @using(gin) @ops({ops}) @name("x")\n}}'
+    )
+    snapshot = to_snapshot(source)
+    names = [None if o == "default" else o for o in ops.split(", ")]
+    index = snapshot["tables"]["public.t"]["indexes"]["x"]
+    assert index.get("opclasses") == (names * 2 if len(names) == 1 else names)
+    written = to_mizzle(snapshot)
+    assert f"@ops({ops})" in written
+    assert to_snapshot(written)["tables"] == snapshot["tables"]
+    assert format_mizzle(written) == written
+
+
+@pytest.mark.parametrize("ops", ["ext.", ".a_ops", "a.b.c", "ext a_ops"])
+def test_a_broken_operator_class_name_is_refused(ops: str) -> None:
+    with pytest.raises(SchemaError):
+        to_snapshot(f"table t {{\n  a text\n  @@index(a) @ops({ops})\n}}")
+
+
+def test_only_operator_classes_take_a_schema() -> None:
+    with pytest.raises(SchemaError):
+        to_snapshot("table t {\n  a text\n  @@rls\n  @@policy(p) @to(a.b) @using(true)\n}")

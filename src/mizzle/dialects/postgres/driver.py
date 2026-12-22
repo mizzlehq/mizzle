@@ -514,6 +514,13 @@ class PostgresConnection:
             error.args = (_hide_values(str(error).removesuffix(tail), sql, params) + tail,)
         return error
 
+    async def run_on_connect(self) -> None:
+        """The pool's ``on_connect`` hook again: a ``RESET ALL`` undid what it had set. Without
+        the temp tables, as in ``reset_session``: the hook can make one."""
+        if isinstance(self._conn, _PoolConnection) and self._conn.has_on_connect():
+            await self.execute("DISCARD TEMP", [])
+            await self._conn.run_on_connect()
+
     def _in_transaction(self) -> bool:
         try:
             return self._conn.is_in_transaction()
@@ -1053,8 +1060,14 @@ class _PoolConnection(asyncpg.Connection):
             # connection (C14). Not DEALLOCATE ALL: asyncpg's statement cache needs its own.
             more = "RESET SESSION AUTHORIZATION; RESET ROLE; DISCARD TEMP"
             await _finish(self, f"{self.get_reset_query()}\n{more}")
-        hook = self._mizzle_on_connect
-        if hook is not None and reset:
+            await self.run_on_connect()
+
+    def has_on_connect(self) -> bool:
+        return self._mizzle_on_connect is not None
+
+    async def run_on_connect(self) -> None:
+        """The ``on_connect`` hook again, after a ``RESET ALL``."""
+        if (hook := self._mizzle_on_connect) is not None:
             async with asyncio.timeout(_HOOK_TIMEOUT):
                 await hook(PostgresConnection(self))
 

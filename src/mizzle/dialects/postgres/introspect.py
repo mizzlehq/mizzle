@@ -7,6 +7,7 @@ import json
 import logging
 import re
 from collections.abc import Callable, Sequence
+from functools import partial
 from typing import Protocol, cast
 
 from mizzle.core.errors import DatabaseError, SchemaError
@@ -220,9 +221,14 @@ SELECT i.indrelid AS table_oid, ic.relname AS name, i.indisunique AS unique,
              ORDER BY k) AS keys,
        am.amname AS method,
        ARRAY(SELECT CASE WHEN oc.opcdefault AND a.attoptions IS NULL THEN NULL
-                         ELSE oc.opcname::pg_catalog.text END
+                         WHEN pg_catalog.pg_opclass_is_visible(oc.oid)
+                         THEN pg_catalog.quote_ident(oc.opcname::pg_catalog.text)
+                         ELSE pg_catalog.concat(pg_catalog.quote_ident(
+                                ocn.nspname::pg_catalog.text), '.',
+                              pg_catalog.quote_ident(oc.opcname::pg_catalog.text)) END
              FROM pg_catalog.unnest(i.indclass::pg_catalog.oid[]) WITH ORDINALITY k(o, ord)
              JOIN pg_catalog.pg_opclass oc ON oc.oid {EQ} k.o
+             JOIN pg_catalog.pg_namespace ocn ON ocn.oid {EQ} oc.opcnamespace
              JOIN pg_catalog.pg_attribute a ON a.attrelid {EQ} i.indexrelid AND a.attnum {EQ} k.ord
              ORDER BY k.ord) AS opclasses,
        -- Operator class parameters per key: gist_trgm_ops(siglen='32').
@@ -336,6 +342,12 @@ SELECT pg_catalog.concat(CASE WHEN c.relispartition THEN 'partition '
 FROM pg_catalog.pg_inherits i JOIN pg_catalog.pg_class c ON c.oid {EQ} i.inhrelid
 JOIN pg_catalog.pg_namespace n ON n.oid {EQ} c.relnamespace
 WHERE {_IN_SCHEMAS} AND c.relkind {_chars("r", "p", "f")}  -- not indexes (K4-10)
+UNION ALL
+-- The table itself is read, as a plain one.
+SELECT pg_catalog.concat('the PARTITION BY of table ', c.oid{_REL})
+FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid {EQ} c.relnamespace
+WHERE c.relkind {EQ} 'p' AND {_IN_SCHEMAS} AND NOT {_unmanaged_relation("c.oid")}
+  AND {_HAS_COLUMNS}
 UNION ALL
 SELECT pg_catalog.concat('table ', c.oid{_REL}, ' (it has no columns)')
 FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid {EQ} c.relnamespace
@@ -500,9 +512,15 @@ def _index(row: _Row, relation: str) -> IndexSnap:
     if row["has_include"]:
         _not_modelled(f"index {index['name']}", "INCLUDE")
     parameters = cast(list[str | None], row["opclass_options"])
-    if row["has_expressions"] or any(orders) or any(collations) or any(parameters):
-        # The key list as SQL: the only form that carries DESC, NULLS, COLLATE (C25) and
-        # operator class parameters.
+    if (
+        row["has_expressions"]
+        or any(orders)
+        or any(collations)
+        or any(parameters)
+        or any('"' in op for op in opclasses if op)
+    ):
+        # The key list as SQL: the only form that carries DESC, NULLS, COLLATE (C25),
+        # operator class parameters and an operator class whose name needs quotes.
         index["columns"] = []
         keys = _strs(row["keys"])
         index["expression"] = ", ".join(
@@ -622,9 +640,12 @@ async def introspect(
             await conn.execute("SET LOCAL standard_conforming_strings = on", [])
             await conn.execute("SET LOCAL quote_all_identifiers = off", [])  # nor all names
             snapshot = await _introspect(conn, schemas, roles, references)
+            # As normalize_snapshot: it may read a view's query again.
+            await conn.execute("SET LOCAL lock_timeout = '2s'", [])
+            version = await _server_version_num(conn)
+            await _settle_array_casts(snapshot, _reader(conn), version)
             rows = await conn.fetch_dicts(_SERVER_KEYWORDS, [])
             _requote_types(snapshot, frozenset(str(r["word"]) for r in rows))
-            _spread_array_casts(snapshot)
             raise _Undo(snapshot)
     except _Undo as undo:
         return cast(Snapshot, undo.args[0])
@@ -642,31 +663,60 @@ def _requote_types(snapshot: Snapshot, server_keywords: frozenset[str]) -> None:
             column["default"] = requote_casts(default, server_keywords)
 
 
-def _spread_array_casts(snapshot: Snapshot) -> None:
-    """Every expression with ``spread_array_casts``: the same text for ``varchar IN (...)``
-    as declared, as pulled, and after a dump and restore."""
-    from mizzle.kit.sqltext import spread_array_casts as spread  # mizzle.kit imports the dialects
+def _table_expressions(table: TableSnap, change: Callable[[str], str]) -> None:
+    """``change`` every expression of a table."""
+    for column in table["columns"].values():
+        if column["default"] is not None:
+            column["default"] = change(column["default"])
+        if (generated := column.get("generated")) is not None:
+            generated["expression"] = change(generated["expression"])
+    for check in table["checks"].values():
+        check["expression"] = change(check["expression"])
+    for policy in table.get("policies", {}).values():
+        if policy["using"] is not None:
+            policy["using"] = change(policy["using"])
+        if policy["with_check"] is not None:
+            policy["with_check"] = change(policy["with_check"])
+    _index_expressions(table["indexes"], change)
 
-    def opt(text: str | None) -> str | None:
-        return None if text is None else spread(text)
 
-    views = snapshot.get("views", {}).values()
-    for table in snapshot["tables"].values():
-        for column in table["columns"].values():
-            column["default"] = opt(column["default"])
-            if (generated := column.get("generated")) is not None:
-                generated["expression"] = spread(generated["expression"])
-        for check in table["checks"].values():
-            check["expression"] = spread(check["expression"])
-        for policy in table.get("policies", {}).values():
-            policy["using"], policy["with_check"] = opt(policy["using"]), opt(policy["with_check"])
-    for view in views:
-        view["definition"] = spread(view["definition"])
-    for relation in [*snapshot["tables"].values(), *views]:
-        for index in relation.get("indexes", {}).values():
-            index["where"] = opt(index["where"])
-            if "expression" in index:
-                index["expression"] = spread(index["expression"])
+def _index_expressions(indexes: dict[str, IndexSnap], change: Callable[[str], str]) -> None:
+    for index in indexes.values():
+        if index["where"] is not None:
+            index["where"] = change(index["where"])
+        if "expression" in index:
+            index["expression"] = change(index["expression"])
+
+
+async def _settle_array_casts(snapshot: Snapshot, read_back: _ReadBack, version: int) -> None:
+    """The same text for ``varchar IN (...)`` as declared, as pulled, and after a dump and
+    restore (``spread_array_casts``). Where the text does not show whether the elements are
+    arrays, PostgreSQL reads and prints it once more: from then on its text stays the same.
+    Without temporary tables that text is kept as it is."""
+    from mizzle.kit.sqltext import (  # mizzle.kit imports the dialects
+        has_array_cast,
+        spread_array_casts,
+    )
+
+    left: set[str] = set()  # the relations with such a text
+
+    def spread(name: str, text: str) -> str:
+        text = spread_array_casts(text)
+        if has_array_cast(text):
+            left.add(name)
+        return text
+
+    views = snapshot.get("views", {})
+    for name, table in snapshot["tables"].items():
+        _table_expressions(table, partial(spread, name))
+    for name, view in views.items():
+        view["definition"] = spread(name, view["definition"])
+        _index_expressions(view.get("indexes", {}), partial(spread, name))
+    if left:  # the same objects, changed in place
+        again = empty_snapshot("postgresql")
+        again["tables"] = {k: t for k, t in snapshot["tables"].items() if k in left}
+        again["views"] = {k: v for k, v in views.items() if k in left}
+        await _normalize(again, read_back, version)
 
 
 async def _introspect(
@@ -892,6 +942,7 @@ async def _normalize_indexes(
         for view in snapshot.get("views", {}).values()
         if "indexes" in view
     ]
+    wider = await _opclass_path(read_back)
     for relation, indexes, body in relations:
         for index in indexes.values():
             if "opclasses" not in index and "expression" not in index and index["where"] is None:
@@ -899,12 +950,16 @@ async def _normalize_indexes(
             temp_index = copy.copy(index)
             temp_index["name"] = f"{_NORM}_index"  # not the table's name
             row = None
-            for name in _names_for(relation, index.get("expression"), index["where"]):
+            names = _names_for(relation, index.get("expression"), index["where"])
+            paths = [("", ""), wider] if wider else [("", "")]
+            for name, (path, own_path) in [(n, p) for p in paths for n in names]:
                 rel = f"pg_catalog.to_regclass({literal(f'pg_temp.{quote(name)}')})"
                 row = row or await read_back(
                     [
                         f"CREATE TEMP TABLE {quote(name)} {body}",
+                        path,
                         create_index("pg_temp", name, temp_index),
+                        own_path,
                     ],
                     _indexes_query(version).replace(
                         "ANY($1::pg_catalog.oid[])", f"ANY(ARRAY[{rel}::pg_catalog.oid])"
@@ -923,8 +978,48 @@ async def _normalize_indexes(
             index["where"] = printed["where"]  # as the database prints it (C24)
 
 
+async def _opclass_path(read_back: _ReadBack) -> tuple[str, str] | None:
+    """Statements that add the schemas of operator classes the search path does not find, and
+    that put the path back; None when it finds them all. A snapshot an older mizzle pulled
+    names such an operator class without its schema."""
+    row = await read_back(
+        [],
+        "SELECT pg_catalog.current_setting('search_path') AS path, "
+        "ARRAY(SELECT DISTINCT pg_catalog.quote_ident(n.nspname::pg_catalog.text) "
+        "FROM pg_catalog.pg_opclass oc JOIN pg_catalog.pg_namespace n "
+        f"ON n.oid {EQ} oc.opcnamespace "
+        "WHERE NOT pg_catalog.pg_opclass_is_visible(oc.oid) ORDER BY 1) AS more",
+    )
+    if row is None or not (more := _strs(row["more"])):
+        return None
+    path = str(row["path"])
+
+    def put(value: str) -> str:
+        return f"SELECT pg_catalog.set_config('search_path', {literal(value)}, true)"
+
+    return put(", ".join([path, *more] if path else more)), put(path)
+
+
 class _ReadBack(Protocol):
     async def __call__(self, statements: list[str], query: str, /) -> _Row | None: ...
+
+
+def _reader(conn: Connection) -> _ReadBack:
+    """Runs statements in a savepoint, reads one row and undoes them; None when one fails."""
+
+    async def read_back(statements: list[str], query: str, /) -> _Row | None:
+        try:
+            async with conn.transaction():
+                for statement in filter(None, statements):
+                    await conn.execute(statement, [])
+                rows = await conn.fetch_dicts(query, [])
+                raise _Undo(rows[0] if rows else None)
+        except _Undo as undo:
+            return cast(_Row | None, undo.args[0])
+        except DatabaseError:
+            return None
+
+    return read_back
 
 
 class _Undo(Exception):
@@ -1084,18 +1179,7 @@ async def normalize_snapshot(
     ``temp=False`` where ``can_normalize`` says no: only what the catalog alone answers."""
     out = copy.deepcopy(snapshot)
     version = await _server_version_num(conn)
-
-    async def read_back(statements: list[str], query: str) -> _Row | None:
-        try:
-            async with conn.transaction():  # a savepoint inside the outer transaction
-                for statement in statements:
-                    await conn.execute(statement, [])
-                rows = await conn.fetch_dicts(query, [])
-                raise _Undo(rows[0] if rows else None)
-        except _Undo as undo:
-            return cast(_Row | None, undo.args[0])
-        except DatabaseError:
-            return None
+    read_back = _reader(conn)
 
     try:
         async with conn.transaction():
@@ -1107,15 +1191,16 @@ async def normalize_snapshot(
             await conn.execute("SET LOCAL lock_timeout = '2s'", [])
             if temp:
                 await _normalize(out, read_back, version)
+                await _settle_array_casts(out, read_back, version)
             else:
                 await _normalize_types(out, read_back, temp=False)
                 for table in out["tables"].values():
                     for column in table["columns"].values():
                         if (column["default"] or "").upper() == "NULL":  # (L2)
                             column["default"] = None
+                await _settle_array_casts(out, read_back, version)
             rows = await conn.fetch_dicts(_SERVER_KEYWORDS, [])  # as introspect prints them
             _requote_types(out, frozenset(str(r["word"]) for r in rows))
-            _spread_array_casts(out)
             raise _Undo
     except _Undo:
         pass
