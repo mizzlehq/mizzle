@@ -125,3 +125,16 @@ def test_idle_connections_are_closed_in_the_next_loop_too() -> None:
     pool = asyncio.run(use(None))
     pool.expire()  # empty, with the timer set
     asyncio.run(again(pool))
+
+
+async def test_a_woken_waiter_takes_an_idle_connection() -> None:
+    # One waiter, woken for the slot of a lost connection, opened a new one although
+    # another connection had come back. With no slot left it waited on.
+    pool, opened = fake_pool(max_size=2, max_idle=60)
+    lost, kept = await pool.acquire(None), await pool.acquire(None)
+    waiting = asyncio.create_task(pool.acquire(1))
+    await asyncio.sleep(0)
+    opened[0].closed = True
+    await asyncio.gather(pool.release(*lost), pool.release(*kept))
+    conn, _ = await waiting
+    assert cast(object, conn) is opened[1] and len(opened) == 2

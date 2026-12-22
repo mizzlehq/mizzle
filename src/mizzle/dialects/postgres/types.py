@@ -200,7 +200,11 @@ def _json_exact(value: object) -> str:
 
 def _json_documents(values: object) -> object:
     # A str is one array element to asyncpg; a list would be another array dimension (Q4-5).
-    return [None if v is None else JsonText(encode_json(v)) for v in cast(Iterable[object], values)]
+    items = cast(Iterable[object], values)
+    try:
+        return [None if v is None else JsonText(encode_json(v)) for v in items]
+    except TypeError as exc:  # "Object of type set is not JSON serializable"
+        raise QueryError(f"cannot encode a value of a jsonb array: {exc}") from None
 
 
 class _JsonColumn[T](Column[T | None]):

@@ -100,8 +100,14 @@ class Connection(Protocol):
         ...
 
     def transaction(
-        self, isolation: IsolationLevel | None = None, readonly: bool = False
-    ) -> AbstractAsyncContextManager[None]: ...
+        self,
+        isolation: IsolationLevel | None = None,
+        readonly: bool = False,
+        timeout: float | None = None,
+    ) -> AbstractAsyncContextManager[None]:
+        """``timeout`` limits BEGIN and COMMIT, each."""
+        ...
+
     def cursor(
         self,
         sql: str,

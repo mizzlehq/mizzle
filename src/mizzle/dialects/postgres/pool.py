@@ -180,6 +180,9 @@ class Pool:
             return taken
         async with asyncio.timeout(timeout):
             while True:
+                # One can be back since this task was woken for the slot of another.
+                if (taken := self.take()) is not None:
+                    return taken
                 if self._size < self.max_size:
                     self._size += 1
                     conn, generation = await self._open()

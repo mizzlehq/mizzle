@@ -314,3 +314,10 @@ async def test_listen_url_is_checked_like_connect(db: Database, url: str) -> Non
             pass
     assert not caught.value.retryable
     assert "secr" not in str(caught.value)
+
+
+async def test_notify_sends_none_as_json_null(db: Database) -> None:
+    async with db.listen("nothing", decode=json.loads) as events:
+        await db.notify("nothing", None)  # was an empty payload, which is no JSON
+        [event] = await take(events, 1)
+    assert isinstance(event, Notification) and event.payload == "null" and event.data is None

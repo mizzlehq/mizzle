@@ -130,7 +130,7 @@ class _BrokenConnection:
     def is_in_transaction(self) -> bool:
         return False
 
-    async def execute(self, *_: object) -> str:
+    async def execute(self, *_: object, **__: object) -> str:
         raise pg.InternalClientError(
             "cannot switch to state 15; another operation (2) is in progress"
         )

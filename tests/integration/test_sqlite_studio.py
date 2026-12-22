@@ -232,6 +232,13 @@ def test_sqlite_console_ignores_comment_tail(tmp_path: Path) -> None:
         assert response.json()["rows"] == [[123]]
 
 
+def test_sqlite_console_runs_vacuum(tmp_path: Path) -> None:
+    with client(tmp_path / "vacuum.db") as c:
+        assert c.post("/api/sql", json={"sql": "vacuum"}).status_code == 200
+        for refused in (f"vacuum into '{tmp_path / 'copy.db'}'", "attach '' as other"):
+            assert c.post("/api/sql", json={"sql": refused}).status_code == 400, refused
+
+
 def test_sqlite_desc_integer_key_is_not_automatic(tmp_path: Path) -> None:
     path = tmp_path / "desc.db"
     with sqlite3.connect(path) as db:

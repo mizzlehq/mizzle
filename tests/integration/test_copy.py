@@ -2,7 +2,7 @@
 
 import asyncio
 import io
-from collections.abc import Iterator
+from collections.abc import Buffer, Iterator
 from pathlib import Path
 from typing import final
 
@@ -24,7 +24,7 @@ from mizzle import (
     sql,
 )
 from mizzle.dialects.postgres.driver import PostgresDriver
-from mizzle.pg import custom, integer, serial, text
+from mizzle.pg import array, custom, integer, jsonb, serial, text
 from tests.integration.test_bulk import Rows, count, db, rows
 from tests.integration.test_fuzz_types import Owners, Things, check, runner, thing_values
 from tests.models import Role, Users
@@ -459,3 +459,31 @@ async def test_copy_into_raises_the_rows_own_error(db: Database, error: Exceptio
     assert raised.value is error
     # Only the cancelled COPY's own connection is replaced; the others stay pooled.
     assert db.pool_stats().idle == 2 and await count(db) == 1
+
+
+class PartWriter(io.BytesIO):
+    """An unbuffered file: a write can take only a part."""
+
+    def write(self, data: Buffer, /) -> int:
+        return super().write(bytes(data)[:7])
+
+
+async def test_copy_to_an_output_that_writes_a_part(db: Database) -> None:
+    out = PartWriter()
+    await db.copy_to(sql("SELECT repeat('x', 20) AS a FROM generate_series(1, 3)"), out)
+    assert out.getvalue().count(b"x" * 20 + b"\n") == 3
+
+
+class Documents(Table, name="copy_documents"):
+    items = array(jsonb())
+
+
+async def test_a_value_that_is_no_json_in_an_array(db: Database) -> None:
+    await db.execute(sql("DROP TABLE IF EXISTS copy_documents"))
+    await db.execute(sql("CREATE TABLE copy_documents (items jsonb[])"))
+    bad: list[dict[str, object]] = [{"items": [{1, 2}]}]
+    with pytest.raises(QueryError, match="jsonb array: Object of type set"):  # was a TypeError
+        await db.copy_into(Documents, bad)
+    with pytest.raises(QueryError, match="jsonb array: Object of type set"):
+        await db.insert_many(Documents, bad)
+    await db.execute(sql("DROP TABLE copy_documents"))

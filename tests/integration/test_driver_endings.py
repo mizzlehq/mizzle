@@ -660,3 +660,76 @@ async def test_a_listener_closed_during_its_check_ends_the_reader(link: Proxy) -
             await asyncio.sleep(0.8)  # the check runs now
         async with asyncio.timeout(5):
             assert await reader != "cancelled"
+
+
+async def test_a_listener_read_with_short_timeouts_reconnects_to_a_distant_server(
+    link: Proxy,
+) -> None:
+    # Each short read cancelled the reconnect and the next one started it again.
+    async with await Database.connect(link.url) as db, db.listen("far", keepalive=0.5) as events:
+        link.late = 0.4
+        for task in link.tasks:
+            task.cancel()
+        async with asyncio.timeout(10):
+            while True:
+                try:
+                    async with asyncio.timeout(0.1):
+                        event = await anext(events)
+                    break
+                except TimeoutError:
+                    pass
+        assert isinstance(event, Reconnected)
+
+
+@pytest.mark.parametrize("how", ["transaction", "stream"])
+async def test_with_timeout_covers_begin(link: Proxy, how: str) -> None:
+    async with await Database.connect(link.url, pool_size=1) as db:
+        await db.ping()
+        link.running.clear()
+        short = db.with_timeout(0.3)
+        async with asyncio.timeout(5):
+            with pytest.raises(QueryTimeout):
+                if how == "transaction":
+                    async with short.transaction():
+                        pass
+                else:
+                    async for _ in short.select().from_(Rows).stream():
+                        pass
+        link.running.set()
+
+
+async def test_with_timeout_covers_a_slow_commit(admin: asyncpg.Connection, pg_url: str) -> None:
+    await admin.execute(
+        "DROP TABLE IF EXISTS de_commit; CREATE TABLE de_commit (id integer); "
+        "CREATE OR REPLACE FUNCTION de_slow() RETURNS trigger LANGUAGE plpgsql AS "
+        "$$ BEGIN PERFORM pg_sleep(0.6); RETURN NULL; END $$; "
+        "CREATE CONSTRAINT TRIGGER slow AFTER INSERT ON de_commit DEFERRABLE INITIALLY DEFERRED "
+        "FOR EACH ROW EXECUTE FUNCTION de_slow()"
+    )
+    async with await Database.connect(pg_url, query_timeout=0.3) as db:
+        async with db.with_timeout(20).transaction() as tx:  # was cut at the pool's 0.3 s
+            await tx.execute(sql("INSERT INTO de_commit VALUES (1)"))
+        assert await db.execute(sql("SELECT id FROM de_commit")) == [{"id": 1}]
+    await admin.execute("DROP TABLE de_commit; DROP FUNCTION de_slow")
+
+
+async def test_a_task_of_an_earlier_copy_to_may_use_the_transaction(db: Database) -> None:
+    async with asyncio.timeout(5), db.transaction() as tx:
+        go = asyncio.Event()
+        tasks: list[asyncio.Task[object]] = []
+
+        async def later() -> object:
+            await go.wait()
+            return await tx.execute(sql("SELECT 1 AS one"))
+
+        async def first(_: bytes) -> None:
+            if not tasks:
+                tasks.append(asyncio.create_task(later()))
+
+        async def second(_: bytes) -> None:
+            go.set()
+            await asyncio.sleep(0.05)
+
+        await tx.copy_to(sql("SELECT 1"), first)
+        await tx.copy_to(sql("SELECT 1"), second)
+        assert await tasks[0] == [{"one": 1}]  # it waited for the second copy

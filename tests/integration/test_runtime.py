@@ -1335,3 +1335,34 @@ async def test_cancel_while_ending_transaction_never_reuses_session(db: Database
     with pytest.raises(QueryError, match="has ended"):
         await tx.execute(sql("SELECT 1"))
     assert await db.select(Users.id).from_(Users).where(eq(Users.email, "cancel-at-end@x")) == []
+
+
+async def test_a_cancel_in_a_hook_runs_the_later_hooks(pg_url: str) -> None:
+    import asyncio
+
+    ran: list[str] = []
+
+    async def slow() -> None:
+        ran.append("slow")
+        await asyncio.sleep(5)
+
+    async def last() -> None:
+        ran.append("last")
+
+    async with await Database.connect(pg_url, schema=[Users, Posts], pool_size=1) as db:
+        with pytest.raises(TimeoutError) as caught:
+            async with (
+                asyncio.timeout(0.3),
+                db.transaction(after_commit=last) as tx,
+                tx.transaction(after_commit=slow),
+            ):
+                pass
+        assert ran == ["slow", "last"]
+        assert "was committed" in str(getattr(caught.value.__cause__, "__notes__", None))
+        ran.clear()
+        with pytest.raises(TimeoutError):
+            async with asyncio.timeout(0.3), db.transaction(after_rollback=last) as tx:
+                async with tx.transaction(after_rollback=slow):
+                    pass
+                raise ValueError("no")
+        assert ran == ["slow", "last"]

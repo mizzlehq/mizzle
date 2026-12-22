@@ -124,8 +124,8 @@ class _Frame:
         self.rollbacks: list[_Hook] = []
 
 
-# The transactions whose copy_to() output runs here, or in a task the output started.
-_COPYING: ContextVar[tuple[_Tx, ...]] = ContextVar("mizzle_copying", default=())
+# The copy_to() calls (see _Tx.copying) whose output runs here, or in a task it started.
+_COPYING: ContextVar[tuple[object, ...]] = ContextVar("mizzle_copying", default=())
 
 
 @final
@@ -137,7 +137,7 @@ class _Tx:
     def __init__(self) -> None:
         self.frames = [_Frame(None)]  # the transaction, then its open savepoints
         self.closed: str | None = None  # why statements are refused
-        self.copying = False  # copy_to() runs
+        self.copying: object = None  # the copy_to() that runs
 
 
 def _count_ok(value: object, minimum: int) -> bool:
@@ -194,13 +194,19 @@ async def _run_commit_hooks(hooks: Sequence[Callable[[], Awaitable[None]]]) -> N
     the cause of the ``AfterCommitError``; later errors are only logged.
     """
     error: BaseException | None = None
+    cancel: asyncio.CancelledError | None = None
     for hook in hooks:
         try:
             await hook()
+        except asyncio.CancelledError as exc:
+            cancel = cancel or exc
         except Exception as exc:
             log.error("mizzle: an after_commit hook failed", exc_info=exc)
             if error is None:
                 error = exc
+    if cancel is not None:
+        cancel.add_note("the transaction was committed before this error")
+        raise cancel
     if error is not None:
         raise AfterCommitError(
             "an after_commit hook failed after the transaction committed; the data is saved. "
@@ -218,13 +224,18 @@ async def _run_rollback_hooks(
     it (``raise X from Y`` sets ``__suppress_context__``, B40), a note is added instead.
     """
     error: BaseException | None = None
+    cancel: asyncio.CancelledError | None = None
     for hook in hooks:
         try:
             await hook()
+        except asyncio.CancelledError as exc:
+            cancel = cancel or exc
         except Exception as exc:
             log.error("mizzle: an after_rollback hook failed", exc_info=exc)
             if error is None:
                 error = exc
+    if cancel is not None:
+        raise cancel
     if error is None:
         return
     if error.__context__ is original:
@@ -357,7 +368,7 @@ class Session(QueryBuilder):
                 # when the loop ends, breaks or is cancelled.
                 async with (
                     self._connection(read_only and query.pure_read) as conn,
-                    conn.transaction(),
+                    conn.transaction(timeout=self._timeout),
                 ):
                     cursor = conn.cursor(
                         query.sql, query.params, batch_size, self._timeout, session_safe=safe
@@ -454,6 +465,8 @@ class Session(QueryBuilder):
         if self._dialect.name == "sqlite":
             raise QueryError("SQLite does not support NOTIFY")
         _check_channel(channel)
+        if payload is None:  # as a parameter it is NULL, and pg_notify() sends '' for it
+            payload = "null"
         if isinstance(payload, str):
             if len(payload.encode()) >= _MAX_PAYLOAD:
                 raise QueryError(f"a NOTIFY payload must be under {_MAX_PAYLOAD} bytes")
@@ -543,9 +556,10 @@ class Session(QueryBuilder):
         with self._logged(compiled):
             try:
                 async with self._connection(read_only) as conn:
+                    this = object()
                     if self._conn is not None:
-                        self._tx.copying = True
-                    copying = _COPYING.set((*_COPYING.get(), self._tx))
+                        self._tx.copying = this
+                    copying = _COPYING.set((*_COPYING.get(), this))
                     try:
                         return await conn.copy_out(
                             compiled.sql,
@@ -558,7 +572,7 @@ class Session(QueryBuilder):
                         )
                     finally:
                         _COPYING.reset(copying)
-                        self._tx.copying = False
+                        self._tx.copying = None
             except DbConnectionError as lost:
                 await self._after_lost_connection(compiled, False, lost)
                 raise
@@ -822,7 +836,7 @@ class Session(QueryBuilder):
                     tx._timeout = self._timeout
                     deferred = tx._tx.frames[0].commits
                     rollbacks = tx._tx.frames[0].rollbacks
-                    block = conn.transaction(isolation, readonly)
+                    block = conn.transaction(isolation, readonly, self._timeout)
                     await block.__aenter__()
                     started = True
                     error = None
@@ -1006,7 +1020,7 @@ class Session(QueryBuilder):
         tx = self._tx
         if tx.closed is not None:
             raise QueryError(tx.closed)
-        if tx.copying and tx in _COPYING.get():
+        if tx.copying is not None and tx.copying in _COPYING.get():
             raise QueryError(_IN_OUTPUT)
         owner = tx.frames[-1].owner
         if owner is not None and owner is not asyncio.current_task():

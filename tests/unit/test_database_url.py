@@ -155,6 +155,18 @@ def test_a_host_and_an_option_for_it(option: str) -> None:
 
 
 @pytest.mark.parametrize(
+    "url",
+    [
+        "postgresql://u:p@localhost:5433/db?host=",
+        "postgresql://u:p@localhost:5433/db?port=5433",
+        "postgresql://u:p@[::1],localhost/db?port=5433",
+    ],
+)
+def test_an_option_that_changes_no_host(url: str) -> None:
+    _prepare_url(url, 5)  # was refused
+
+
+@pytest.mark.parametrize(
     ("url", "hosts"),
     [
         ("postgresql://u:p@h1:1,h2:2/db", [("h1", 1), ("h2", 2)]),

@@ -391,7 +391,10 @@ class SQLiteConnection:
 
     @asynccontextmanager
     async def transaction(
-        self, isolation: IsolationLevel | None = None, readonly: bool = False
+        self,
+        isolation: IsolationLevel | None = None,
+        readonly: bool = False,
+        timeout: float | None = None,
     ) -> AsyncGenerator[None]:
         if isolation not in (None, "serializable"):
             raise QueryError("SQLite supports serializable transactions")
@@ -418,14 +421,15 @@ class SQLiteConnection:
             if enable_readonly:
                 await self._control("PRAGMA query_only = ON")
             try:
-                await self._run(f"SAVEPOINT {name}" if nested else "BEGIN", begin, internal=True)
+                start = f"SAVEPOINT {name}" if nested else "BEGIN"
+                await self._run(start, begin, timeout, internal=True)
                 self._depth += 1
                 entered = True
                 yield
                 if nested:  # never waits for a lock
                     await self._finish(f"RELEASE {name}", end)
                 else:
-                    await self._run("COMMIT", end, internal=True)
+                    await self._run("COMMIT", end, timeout, internal=True)
             except BaseException as exc:
                 if active and self._db.in_transaction:
                     undo = (f"ROLLBACK TO {name}", f"RELEASE {name}") if nested else ("ROLLBACK",)
@@ -467,7 +471,9 @@ class SQLiteConnection:
             action: int, arg: str | None, value: str | None, _db: str | None, _source: str | None
         ) -> int:
             if action in (sqlite3.SQLITE_ATTACH, sqlite3.SQLITE_DETACH):
-                return sqlite3.SQLITE_DENY
+                # VACUUM attaches a temporary file, without a name (VACUUM INTO has one).
+                vacuum = not readonly and arg == "" and sql.lstrip()[:6].lower() == "vacuum"
+                return sqlite3.SQLITE_OK if vacuum else sqlite3.SQLITE_DENY
             if action == sqlite3.SQLITE_PRAGMA:
                 allowed = {
                     "table_info",

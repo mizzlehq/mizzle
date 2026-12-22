@@ -822,7 +822,10 @@ class PostgresConnection:
 
     @asynccontextmanager
     async def transaction(
-        self, isolation: IsolationLevel | None = None, readonly: bool = False
+        self,
+        isolation: IsolationLevel | None = None,
+        readonly: bool = False,
+        timeout: float | None = None,
     ) -> AsyncGenerator[None]:
         # BEGIN / COMMIT are sent here, not through asyncpg's Transaction, to read the
         # COMMIT tag: PostgreSQL answers COMMIT on an aborted transaction with the tag
@@ -841,7 +844,8 @@ class PostgresConnection:
                 begin = "BEGIN"
                 if isolation is not None:
                     begin += f" ISOLATION LEVEL {_ISOLATION[isolation]}"
-                await self._conn.execute(begin + " READ ONLY" if readonly else begin)
+                begin += " READ ONLY" if readonly else ""
+                await self._conn.execute(begin, timeout=cast(float, timeout))
             try:
                 yield
             except BaseException as exc:
@@ -869,7 +873,7 @@ class PostgresConnection:
                         self._conn, f"ROLLBACK TO SAVEPOINT {name}; RELEASE SAVEPOINT {name}"
                     )
                     raise _aborted(phase) from None
-            elif await self._conn.execute("COMMIT") != "COMMIT":
+            elif await self._conn.execute("COMMIT", timeout=cast(float, timeout)) != "COMMIT":
                 raise _aborted(phase)
         # BEGIN / COMMIT failures (body errors are mapped), and a connection lost before
         # ROLLBACK (asyncpg's InterfaceError: "the underlying connection is closed").
@@ -1102,7 +1106,7 @@ class PostgresConnection:
                             if callable(sink):
                                 await sink(chunk)
                             else:
-                                await asyncio.to_thread(sink.write, chunk)
+                                await asyncio.to_thread(_write_all, sink, chunk)
                         except BaseException as exc:
                             output_error = exc
                             raise
@@ -1519,6 +1523,12 @@ def _port_ok(port: str) -> bool:
     return port.isascii() and port.isdigit() and len(port) <= 5 and 0 < int(port) < 65536
 
 
+def _write_all(sink: BinaryIO, chunk: bytes) -> None:
+    """An unbuffered file can write a part, for example when the disk is almost full."""
+    while (written := cast("int | None", sink.write(chunk))) is not None and written < len(chunk):
+        chunk = chunk[written:]
+
+
 def _prepare_url(url: str, connect_timeout: float) -> tuple[str, float | None]:
     """The URL without the libpq options asyncpg does not know, and the time limit for
     connecting: the URL's own (0: none), else ``connect_timeout``. Raises for what asyncpg
@@ -1560,7 +1570,13 @@ def _prepare_url(url: str, connect_timeout: float) -> tuple[str, float | None]:
             limit = int(value) or None
         elif key == "port" and not all(map(_port_ok, value.split(","))):
             raise _bad_url("invalid port option")
-        elif key in ("host", "port") and hosts:  # asyncpg ignored it: a wrong server
+        elif (
+            key in ("host", "port")
+            and hosts
+            and value  # an empty one, or the port the URL has, changes nothing
+            and not (key == "port" and all(name.endswith(f":{value}") for name in names))
+            and not (key == "port" and "[" in hosts and len(names) > 1)  # host= below reads it
+        ):  # asyncpg ignored it: a wrong server
             raise _bad_url(f"it has a {key} option next to a host: write one host:port")
         elif key in _SECURITY_OPTIONS:
             if value not in _SECURITY_OPTIONS[key]:
@@ -1828,6 +1844,7 @@ class _Listener[T]:
         self._closed = False
         self._heard = 0.0  # when the server last gave a sign of life
         self._probing: asyncio.Task[None] | None = None
+        self._reconnecting: asyncio.Task[None] | None = None
 
     async def start(self) -> None:
         self._conn = await self._listen()
@@ -1912,6 +1929,14 @@ class _Listener[T]:
         while True:
             if self._closed:  # read after the block: it would wait forever (H13-4)
                 raise _listener_closed()
+            if self._reconnecting is not None:
+                # A task: it goes on while a caller reads with short timeouts.
+                await asyncio.wait([self._reconnecting])  # close() may cancel it
+                if self._closed:
+                    continue
+                done, self._reconnecting = self._reconnecting, None
+                done.result()
+                return Reconnected()
             if self._queue:
                 channel, payload, pid = self._queue.popleft()
                 return Notification(channel, payload, self._decode(payload), pid)
@@ -1921,8 +1946,8 @@ class _Listener[T]:
                     "later ones were not kept"
                 )
             if self._lost:
-                await self._reconnect()
-                return Reconnected()
+                self._reconnecting = asyncio.create_task(self._reconnect())
+                continue
             self._wake.clear()
             # The quiet time and the check go on while a caller reads with short timeouts.
             quiet = time.monotonic() - self._heard
@@ -1974,8 +1999,11 @@ class _Listener[T]:
     async def close(self) -> None:
         self._closed = True
         self._wake.set()
-        if self._probing is not None:
-            self._probing.cancel()
+        for task in (self._probing, self._reconnecting):
+            if task is not None:
+                task.cancel()
+                if task.done() and not task.cancelled():
+                    task.exception()  # seen: asyncio would log it
         conn, self._conn = self._conn, None
         if conn is None:
             return
