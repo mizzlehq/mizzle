@@ -19,6 +19,13 @@
   seed file did not reach the next.
 - Fixed: `pull` keeps the schema of an operator class (`ext.gin_trgm_ops`).
 - Fixed: `reset` with deferred foreign keys.
+- Fixed on SQLite: `CASE`, `coalesce()`, `greatest()`, `least()`, `nullif()`, `IN` and
+  `UNION` with mixed types (date with timestamp, integer with float) could give wrong rows
+  or store a wrong value.
+- Fixed on SQLite: `sqrt()`, `exp()`, `ln()`, `log()` and `power()` stored fractions in
+  integer columns; `avg()` of an interval gives a `timedelta`.
+- Fixed: a sum of about 20 columns took seconds to compile, and so did a `case_()` with
+  hundreds of branches.
 
 ## 0.4.3
 
