@@ -113,6 +113,23 @@ jobs:
         working-directory: examples/social
         run: uv sync && uv run basedpyright && uv run pytest
 
+  sqlite-old:
+    if: ${{ !startsWith(github.event.head_commit.message, 'release:') }}
+    # SQLite 3.37 of Ubuntu 22.04. The Pythons of uv hold a new SQLite inside, so this uses
+    # the system's Python, which loads the library.
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
+      - run: uv sync --python /usr/bin/python3
+      - name: Take the old library from Ubuntu's own package
+        run: scripts/old-sqlite.sh "$RUNNER_TEMP/sqlite"
+      - name: SQLite tests on the old version
+        run: |
+          export LD_PRELOAD="$RUNNER_TEMP/sqlite/libsqlite3.so.0"
+          .venv/bin/python -c "import sqlite3; v = sqlite3.sqlite_version; print(v); assert v.startswith('3.37.')"
+          .venv/bin/python -m pytest tests/unit tests/integration/test_*sqlite*.py tests/integration/test_fuzz_*.py
+
   infra:
     if: ${{ !startsWith(github.event.head_commit.message, 'release:') }}
     # A real streaming read replica and PgBouncer in transaction mode (tests/infra).

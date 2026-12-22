@@ -54,6 +54,7 @@ from mizzle.core.sql.nodes import Condition, Expr, OrderBy
 from mizzle.pg import integer, serial, text
 from tests.integration.fuzz_db import BACKENDS, backend_url, empty, is_sqlite, nulls_first, run_ddl
 from tests.integration.test_fuzz_queries import cmp, sql_and, sql_in, sql_not, sql_or
+from tests.sqlite_version import JOINS
 
 
 @final
@@ -172,7 +173,7 @@ RELATIONS: dict[str, dict[str, tuple[str, bool, str, str]]] = {
     "t": {"child": ("c", False, "child_id", "id")},
 }
 OPS = {"=": eq, "<>": ne, "<": lt, "<=": lte, ">": gt, ">=": gte}
-KINDS: list[JoinKind] = ["INNER", "LEFT", "RIGHT", "FULL", "CROSS"]
+KINDS: list[JoinKind] = ["INNER", "LEFT", "CROSS", *(("RIGHT", "FULL") if JOINS else ())]
 NULLS: list[Nulls] = [None, "first", "last"]
 
 

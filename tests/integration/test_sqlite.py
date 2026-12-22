@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from _pytest.mark import ParameterSet
 
 from mizzle import (
     Database,
@@ -80,6 +81,7 @@ from mizzle.sqlite import (
     timestamp,
     untyped,
 )
+from tests.sqlite_version import needs_json_arrow
 
 
 class Authors(Table, name="authors"):
@@ -741,6 +743,7 @@ async def test_sqlite_computed_cte_column_names(lite: Database) -> None:
     assert highest is True
 
 
+@needs_json_arrow
 async def test_sqlite_json_field_text_is_text_in_queries(lite: Database) -> None:
     from mizzle import get_field_text
 
@@ -828,6 +831,7 @@ async def test_sqlite_executemany_keeps_count_changes(lite: Database) -> None:
 @pytest.mark.parametrize(
     "key", ["$", "$.name", "", "[0]", 'a."b', "a\\b", "end\\", "a.b", "0", "☕"]
 )
+@needs_json_arrow
 async def test_sqlite_json_keys_are_literal(lite: Database, key: str) -> None:
     from mizzle import get_field, get_field_text
 
@@ -838,6 +842,7 @@ async def test_sqlite_json_keys_are_literal(lite: Database, key: str) -> None:
     ) == [(7, "7")]
 
 
+@needs_json_arrow
 async def test_sqlite_json_large_index_cannot_wrap_to_first_item(lite: Database) -> None:
     from mizzle import get_field, get_field_text
 
@@ -850,6 +855,7 @@ async def test_sqlite_json_large_index_cannot_wrap_to_first_item(lite: Database)
     ).from_(Posts) == [(None, None, 9)]
 
 
+@needs_json_arrow
 async def test_sqlite_json_nested_paths_use_container_type(lite: Database) -> None:
     from mizzle import get_path, get_path_text
 
@@ -869,6 +875,7 @@ async def test_sqlite_json_nested_paths_use_container_type(lite: Database) -> No
     ).from_(Posts).order_by(Posts.id) == [(True, "true", "true"), (42, "42", None)]
 
 
+@needs_json_arrow
 async def test_sqlite_json_nul_keys_cannot_alias_other_fields(lite: Database) -> None:
     from mizzle import get_field, get_path
 
@@ -1060,6 +1067,7 @@ class Docs(Table, name="docs"):
     data = json[object]()
 
 
+@needs_json_arrow
 async def test_sqlite_json_lookup_equals_value() -> None:
     from mizzle import get_field, get_path, in_
 
@@ -1296,6 +1304,7 @@ def test_sqlite_rejects_postgresql_only_operators() -> None:
             query.to_sql()
 
 
+@needs_json_arrow
 async def test_sqlite_json_numbers_compare_by_value() -> None:
     from mizzle import get_field, gt, gte, in_, lt, ne, not_
 
@@ -1401,6 +1410,7 @@ async def _one(db: Database, *exprs: object) -> tuple[object, ...]:
     return tuple(row)  # pyright: ignore[reportArgumentType]
 
 
+@needs_json_arrow
 async def test_sqlite_json_integers_beyond_64_bits(facts: Database) -> None:
     big = 2**63
     await facts.insert_many(Facts, [{"id": i, "doc": {"v": big + i}} for i in (1, 2, 3)])
@@ -1411,6 +1421,7 @@ async def test_sqlite_json_integers_beyond_64_bits(facts: Database) -> None:
     assert await _ids(facts, gt(v, placeholder("p")), p=big + 1) == [2, 3]
 
 
+@needs_json_arrow
 async def test_sqlite_json_operands_share_one_order(facts: Database) -> None:
     # PostgreSQL's order: [] first, then by type; arrays and objects by size, then content.
     values: list[object] = [[], None, "", "ab", "b", -3, 1, 9, 10, False, True]
@@ -1445,6 +1456,7 @@ async def test_sqlite_json_operands_share_one_order(facts: Database) -> None:
         await _ids(facts, eq(v, Facts.s))  # pyright: ignore[reportArgumentType, reportCallIssue]
 
 
+@needs_json_arrow
 async def test_sqlite_json_checks_refuse_what_they_cannot_compare() -> None:
     from mizzle import check
 
@@ -1476,6 +1488,7 @@ async def test_sqlite_json_checks_refuse_what_they_cannot_compare() -> None:
                 await create_all(db)
 
 
+@needs_json_arrow
 async def test_sqlite_cast_to_boolean(facts: Database) -> None:
     docs = [{"v": True}, {"v": False}, {"v": None}]
     rows = [(5, "off"), (0, " YES "), (1, "tr")]
@@ -1494,6 +1507,7 @@ async def test_sqlite_cast_to_boolean(facts: Database) -> None:
     assert await query.order_by(Facts.id) == [(True, False), (False, True), (True, True)]
 
 
+@needs_json_arrow
 async def test_sqlite_cast_to_integer_and_text(facts: Database) -> None:
     docs = [(0.5, 2.5), (1.5, -2.5), (-2.5, 7)]
     await facts.insert_many(
@@ -1744,12 +1758,12 @@ async def kinds() -> AsyncIterator[Database]:
 
 
 # column, expression, the value read back (None: refused)
-WRITES: list[tuple[str, Callable[[], ExprBase], object]] = [
+WRITES: list[tuple[str, Callable[[], ExprBase], object] | ParameterSet] = [
     ("n", lambda: Kinds.r, 2),  # half to even, as a double rounds on PostgreSQL
     ("n", lambda: Kinds.r * 3, 8),
     ("n", lambda: Kinds.s, 7),
     ("n", lambda: Kinds.ok, 1),
-    ("n", lambda: get_field(Kinds.j, "n"), 4),
+    pytest.param("n", lambda: get_field(Kinds.j, "n"), 4, marks=needs_json_arrow),
     ("n", lambda: Kinds.day, None),
     ("r", lambda: Kinds.n, 3.0),
     ("r", lambda: Kinds.s, 7.0),

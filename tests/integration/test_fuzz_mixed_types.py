@@ -6,6 +6,7 @@ import asyncio
 import datetime as dt
 import math
 import os
+import sqlite3
 import time
 from collections.abc import AsyncGenerator, Callable, Generator
 from dataclasses import dataclass
@@ -583,13 +584,16 @@ async def test_long_expressions_compile_in_time(db: Database) -> None:
     again for each value."""
     T = table_of(db)
     total: Expr[int | None] = T.a
-    for _ in range(150):
+    # An older SQLite refuses it: "parser stack overflow".
+    terms = 150 if not is_sqlite(db) or sqlite3.sqlite_version_info >= (3, 46) else 50
+    for _ in range(terms):
         total = total + T.b
     branches = case_().when(eq(T.id, 1), T.a)
     for i in range(300):
         branches = branches.when(eq(T.id, i + 2), i)
     start = time.perf_counter()
-    assert await db.select(total, branches).from_(T).order_by(T.id) == [(303, 3), (293, 0)]
+    rows = await db.select(total, branches).from_(T).order_by(T.id)
+    assert rows == [(3 + 2 * terms, 3), (-7 + 2 * terms, 0)]
     assert time.perf_counter() - start < 2
 
 

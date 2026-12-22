@@ -23,6 +23,7 @@ from mizzle.kit.journal import MigrationsDir
 from mizzle.kit.migrate import apply_statements, migration_lock
 from mizzle.kit.snapshot import build_snapshot
 from mizzle.sqlite import SQLiteDialect, create_all, integer, text
+from tests.sqlite_version import needs_json_arrow
 
 
 def cli(root: Path, *args: str, fails: bool = False, db: str = "data.db") -> str:
@@ -616,6 +617,7 @@ class Items(Table,name="items"):
         assert conn.execute("SELECT id FROM items").fetchone() == (None,)
 
 
+@needs_json_arrow
 async def test_sqlite_json_array_paths_in_check_constraints() -> None:
     from mizzle import CheckViolation, Constraint, check, eq, get_path_text
     from mizzle.sqlite import json
@@ -1153,7 +1155,7 @@ async def test_sqlite_rebuild_checks_double_quoted_names(
         path.write_text(PARENT_LOG.replace("    name = text()\n", ""))
         cli(tmp_path, "generate", "--allow-data-loss")
     async with await Database.connect(f"sqlite:///{tmp_path / 'data.db'}") as db:
-        with pytest.raises(MigrationError, match=r'dep no longer works.*"name"'):
+        with pytest.raises(MigrationError, match=r'dep no longer works.*"?name\b'):
             await migrate(db, tmp_path / "migrations")
         # The connection reads double-quoted strings as it did before.
         assert len(await db.execute(sql("""SELECT "zz" FROM parent"""))) == 1
