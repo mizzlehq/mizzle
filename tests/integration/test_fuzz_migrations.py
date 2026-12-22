@@ -7,7 +7,8 @@ Half of the schemas use ``casing="snake_case"`` (camelCase attributes), and the 
 may live in the other schema.
 
 A: empty -> schema, applied, introspected: no drift.
-B: schema S1 (with a few rows) -> random mutation S2, applied: no drift, untouched data kept.
+B: schema S1 (with a few rows) -> random mutation S2, as ``migrate`` or as ``push`` does it:
+   no drift, untouched data kept.
 C: rendering is deterministic and re-diffing the migrated database finds nothing to do.
 The CLI test runs the same evolution through ``mizzle generate`` and ``mizzle migrate``.
 """
@@ -1239,11 +1240,12 @@ def test_create_has_no_drift(
 
 
 @SETTINGS
-@given(evolution=evolutions(), with_rows=st.booleans())
+@given(evolution=evolutions(), with_rows=st.booleans(), push=st.booleans())
 def test_evolve_has_no_drift(
     runner: tuple[asyncio.Runner, PostgresDriver, str],
     evolution: tuple[Spec, Spec],
     with_rows: bool,
+    push: bool,
 ) -> None:
     loop, driver, _ = runner
     s1, s2 = evolution
@@ -1259,6 +1261,23 @@ def test_evolve_has_no_drift(
     # deterministic
     assert dialect.render(diff(snap1, snapshot_of(s2), resolver(s1, s2))) == statements
 
+    async def change() -> None:
+        if not push:
+            return await apply(driver, statements)
+        # What ``mizzle push`` runs: planned from the live database.
+        live, printed = await introspect(driver), await normalized(driver, snap2)
+        planned = diff(
+            live,
+            printed,
+            resolver(s1, s2),
+            compare_expressions=False,
+            normalized=True,
+            written=snap2,
+        )
+        pushed = dialect.render(planned)
+        note("push:\n" + "\n".join(s.sql for s in pushed))
+        await apply(driver, pushed)
+
     async def scenario() -> None:
         await reset(driver)
         await apply(driver, create)
@@ -1267,7 +1286,7 @@ def test_evolve_has_no_drift(
             await insert_rows(driver, s1)
             before = await kept_data(driver, s1, s2)
         try:
-            await apply(driver, statements)
+            await change()
         except Exception as exc:
             # Rows can make a valid change fail (NOT NULL on NULLs, a cast of 'a' to
             # integer, ...). That is Postgres protecting data; retry on empty tables.
@@ -1277,7 +1296,7 @@ def test_evolve_has_no_drift(
             before = None
             await reset(driver)
             await apply(driver, create)
-            await apply(driver, statements)
+            await change()
         live = await introspect(driver)
         expected = await normalized(driver, snap2)
         assert_no_drift(live, expected)

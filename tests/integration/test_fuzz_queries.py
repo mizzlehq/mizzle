@@ -1,6 +1,6 @@
 """Differential testing: random WHERE trees, orderings, limits and aggregates run through
-mizzle on PostgreSQL and through a small Python model with SQL's three-valued logic (NULL is
-"unknown"). Any difference is a bug in query building or decoding.
+mizzle on PostgreSQL and SQLite and through a small Python model with SQL's three-valued
+logic (NULL is "unknown"). Any difference is a bug in query building or decoding.
 """
 
 import asyncio
@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from typing import Literal, TypedDict, final
 
 import pytest
-from hypothesis import HealthCheck, given, settings
+from hypothesis import HealthCheck, assume, given, settings
 from hypothesis import strategies as st
 
 from mizzle import (
@@ -44,6 +44,7 @@ from mizzle import (
 )
 from mizzle.core.sql.nodes import Expr, OrderBy
 from mizzle.pg import boolean, integer, serial, text
+from tests.integration.fuzz_db import BACKENDS, backend_url, empty, is_sqlite, nulls_first, run_ddl
 
 
 @final
@@ -266,8 +267,7 @@ def value_of(column: str) -> Callable[[Row], int | str | bool | None]:
 
 
 def expected_order(rows: list[Row], column: str, descending: bool, nulls: Nulls) -> list[Row]:
-    """PostgreSQL defaults: ASC NULLS LAST, DESC NULLS FIRST. Ties break by id ascending
-    (Python's sort is stable, also with reverse=True)."""
+    """Ties break by id ascending (Python's sort is stable, also with reverse=True)."""
     get = value_of(column)
     by_id = sorted(rows, key=lambda r: r["id"])
     values = [r for r in by_id if get(r) is not None]
@@ -276,39 +276,25 @@ def expected_order(rows: list[Row], column: str, descending: bool, nulls: Nulls)
         key=lambda r: str(get(r)) if column == "s" else int(get(r) or 0), reverse=descending
     )
     null_rows = [r for r in by_id if get(r) is None]
-    nulls_first = nulls == "first" if nulls else descending
-    return null_rows + values if nulls_first else values + null_rows
+    return null_rows + values if nulls_first(descending, nulls) else values + null_rows
 
 
 # -- harness -------------------------------------------------------------------------
 
 
-@pytest.fixture(scope="module")
-def runner() -> Generator[tuple[asyncio.Runner, Database]]:
-    url = os.environ.get("MIZZLE_TEST_URL")
-    if not url:
-        pytest.skip("set MIZZLE_TEST_URL to run integration tests")
+@pytest.fixture(scope="module", params=BACKENDS)
+def runner(request: pytest.FixtureRequest) -> Generator[tuple[asyncio.Runner, Database]]:
+    url = backend_url(request.param)
     with asyncio.Runner() as loop:
-        db = loop.run(Database.connect(url, schema=[Items], pool_size=2))
-
-        async def setup() -> None:
-            async with db.driver.acquire() as conn:
-                await conn.execute(DDL, [])
-
-        loop.run(setup())
+        db = loop.run(Database.connect(url, schema=[Items], pool_size=1))
+        loop.run(run_ddl(db, DDL))
         yield loop, db
-
-        async def teardown() -> None:
-            async with db.driver.acquire() as conn:
-                await conn.execute("DROP TABLE fuzz_items", [])
-            await db.close()
-
-        loop.run(teardown())
+        loop.run(run_ddl(db, "DROP TABLE fuzz_items"))
+        loop.run(db.close())
 
 
 async def load(db: Database, rows: list[NewRow]) -> list[Row]:
-    async with db.driver.acquire() as conn:
-        await conn.execute("TRUNCATE fuzz_items RESTART IDENTITY", [])
+    await empty(db, ["fuzz_items"])
     if not rows:
         return []
     inserted = await db.insert(Items).values(rows).returning()
@@ -329,6 +315,7 @@ def test_where_matches_sql_semantics(
     runner: tuple[asyncio.Runner, Database], rows: list[NewRow], cond: Cond
 ) -> None:
     loop, db = runner
+    assume(not (is_sqlite(db) and "SIMILAR TO" in cond.text))  # SQLite has none
 
     async def scenario() -> None:
         stored = await load(db, rows)
@@ -394,6 +381,7 @@ def test_aggregates_and_group_by(
     runner: tuple[asyncio.Runner, Database], rows: list[NewRow], cond: Cond
 ) -> None:
     loop, db = runner
+    assume(not (is_sqlite(db) and "SIMILAR TO" in cond.text))  # SQLite has none
 
     async def scenario() -> None:
         stored = await load(db, rows)

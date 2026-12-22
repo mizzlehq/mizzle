@@ -52,6 +52,7 @@ from mizzle.core.query.select import JoinKind, Select, SelectBase, Source
 from mizzle.core.schema.column import ColumnBase
 from mizzle.core.sql.nodes import Condition, Expr, OrderBy
 from mizzle.pg import integer, serial, text
+from tests.integration.fuzz_db import BACKENDS, backend_url, empty, is_sqlite, nulls_first, run_ddl
 from tests.integration.test_fuzz_queries import cmp, sql_and, sql_in, sql_not, sql_or
 
 
@@ -99,14 +100,16 @@ class Pet(Table, name="pet", schema="fj_s"):
 
 
 DDL = """
-DROP TABLE IF EXISTS fj_parent, fj_child, fj_toy;
-DROP SCHEMA IF EXISTS fj_s CASCADE;
+DROP TABLE IF EXISTS fj_parent;
+DROP TABLE IF EXISTS fj_child;
+DROP TABLE IF EXISTS fj_toy;
 CREATE TABLE fj_parent (id serial PRIMARY KEY, n integer, s text COLLATE "C");
 CREATE TABLE fj_child (
     id serial PRIMARY KEY, parent_id integer, n integer, s text COLLATE "C"
 );
 CREATE TABLE fj_toy (id serial PRIMARY KEY, child_id integer, n integer);
-CREATE SCHEMA fj_s;
+"""
+SNAKE_DDL = """
 CREATE TABLE fj_s.owner (id serial PRIMARY KEY, display_name text COLLATE "C", score integer);
 CREATE TABLE fj_s.pet (id serial PRIMARY KEY, owner_id integer, pet_name text COLLATE "C");
 """
@@ -353,8 +356,7 @@ def rec(obj: Table | None) -> Rec | None:
 
 
 async def load(db: Database, data: Data) -> Data:
-    async with db.driver.acquire() as conn:
-        await conn.execute("TRUNCATE fj_parent, fj_child, fj_toy RESTART IDENTITY", [])
+    await empty(db, ["fj_parent", "fj_child", "fj_toy"])
     stored: Data = {}
     for alias, table in (("p", Parent), ("c", Child), ("t", Toy)):
         rows = await db.insert(table).values(data[alias]).returning() if data[alias] else []
@@ -367,7 +369,7 @@ def null_last(value: Val) -> tuple[bool, int | str]:
 
 
 def ordered(rows: list[Rec], order: Order | None) -> list[Rec]:
-    """PostgreSQL defaults: ASC NULLS LAST, DESC NULLS FIRST; ties break by id ascending."""
+    """Ties break by id ascending."""
     by_id = sorted(rows, key=lambda r: null_last(r["id"]))
     if order is None:
         return by_id
@@ -375,8 +377,7 @@ def ordered(rows: list[Rec], order: Order | None) -> list[Rec]:
     values = [r for r in by_id if r[column] is not None]
     values.sort(key=lambda r: null_last(r[column]), reverse=descending)
     null_rows = [r for r in by_id if r[column] is None]
-    nulls_first = nulls == "first" if nulls else descending
-    return null_rows + values if nulls_first else values + null_rows
+    return null_rows + values if nulls_first(descending, nulls) else values + null_rows
 
 
 def order_items(alias: str, order: Order | None) -> list[OrderBy] | None:
@@ -390,32 +391,27 @@ def order_items(alias: str, order: Order | None) -> list[OrderBy] | None:
 # -- harness -------------------------------------------------------------------------
 
 
-@pytest.fixture(scope="module")
-def runner() -> Generator[tuple[asyncio.Runner, Database, Database]]:
-    url = os.environ.get("MIZZLE_TEST_URL")
-    if not url:
-        pytest.skip("set MIZZLE_TEST_URL to run integration tests")
+@pytest.fixture(scope="module", params=BACKENDS)
+def runner(request: pytest.FixtureRequest) -> Generator[tuple[asyncio.Runner, Database, Database]]:
+    url = backend_url(request.param)
     with asyncio.Runner() as loop:
         db = loop.run(Database.connect(url, schema=[Parent, Child, Toy], pool_size=2))
         snake = loop.run(
             Database.connect(url, schema=[Owner, Pet], casing="snake_case", pool_size=1)
         )
 
-        async def setup() -> None:
-            async with db.driver.acquire() as conn:
-                await conn.execute(DDL, [])
-
-        loop.run(setup())
+        loop.run(run_ddl(db, DDL))
+        if is_sqlite(snake):
+            loop.run(run_ddl(snake, "ATTACH ':memory:' AS fj_s"))
+        else:
+            loop.run(run_ddl(snake, "DROP SCHEMA IF EXISTS fj_s CASCADE; CREATE SCHEMA fj_s"))
+        loop.run(run_ddl(snake, SNAKE_DDL))
         yield loop, db, snake
-
-        async def teardown() -> None:
-            async with db.driver.acquire() as conn:
-                await conn.execute("DROP TABLE fj_parent, fj_child, fj_toy", [])
-                await conn.execute("DROP SCHEMA fj_s CASCADE", [])
-            await db.close()
-            await snake.close()
-
-        loop.run(teardown())
+        if not is_sqlite(db):
+            loop.run(run_ddl(db, "DROP TABLE fj_parent, fj_child, fj_toy"))
+            loop.run(run_ddl(db, "DROP SCHEMA fj_s CASCADE"))
+        loop.run(db.close())
+        loop.run(snake.close())
 
 
 EXAMPLES = int(os.environ.get("MIZZLE_FUZZ_EXAMPLES", "200"))
@@ -492,6 +488,10 @@ def join_specs(draw: st.DrawFn) -> JoinSpec:
     return JoinSpec(kinds, ons, where)
 
 
+def by_ids(*tables: type[Parent | Child | Toy]) -> list[OrderBy]:
+    return [asc(t.id, nulls="last") for t in tables]
+
+
 def row_key(row: tuple[Rec | None, ...]) -> tuple[tuple[bool, int | str], ...]:
     return tuple(null_last(None if r is None else r["id"]) for r in row)
 
@@ -519,14 +519,14 @@ def test_joins(runner: Harness, data: Data, spec: JoinSpec) -> None:
             )
             if spec.where is not None:
                 q2 = q2.where(spec.where.expr)
-            got = [(rec(p), rec(c)) for p, c in await q2.order_by(Parent.id, Child.id)]
+            got = [(rec(p), rec(c)) for p, c in await q2.order_by(*by_ids(Parent, Child))]
         else:
             q3 = db.select(Parent, Child, Toy).from_(Parent)
             q3 = joined(q3, spec.kinds[0], Child, spec.ons[0].expr)
             q3 = joined(q3, spec.kinds[1], Toy, spec.ons[1].expr)
             if spec.where is not None:
                 q3 = q3.where(spec.where.expr)
-            rows = await q3.order_by(Parent.id, Child.id, Toy.id)
+            rows = await q3.order_by(*by_ids(Parent, Child, Toy))
             got = [(rec(p), rec(c), rec(t)) for p, c, t in rows]
         assert got == want, spec
 
@@ -660,7 +660,7 @@ def test_ctes(
         jq = qb.select(Parent, nullable(cid), nullable(n)).from_(Parent)
         jq = joined(jq, kind, cte, on.expr)
         jq = jq if outer is None else jq.where(outer.expr)
-        rows = await jq.order_by(Parent.id, cid)
+        rows = await jq.order_by(*by_ids(Parent), asc(cid, nulls="last"))
         assert [(rec(p), c, v) for p, c, v in rows] == [
             (p, get({"x": x}, "x", "cid"), get({"x": x}, "x", "n")) for p, x in want
         ]
@@ -980,8 +980,7 @@ def test_snake_case_schema_prepared(
     loop, _, db = runner
 
     async def scenario() -> None:
-        async with db.driver.acquire() as conn:
-            await conn.execute("TRUNCATE fj_s.owner, fj_s.pet RESTART IDENTITY", [])
+        await empty(db, ["fj_s.owner", "fj_s.pet"])
         stored_owners = await db.insert(Owner).values(owners).returning() if owners else []
         stored_pets = await db.insert(Pet).values(pets).returning() if pets else []
         os_ = [(o.id, o.displayName, o.score) for o in stored_owners]
@@ -1026,7 +1025,7 @@ def test_snake_case_schema_prepared(
             .select(Owner.displayName, cte.c("nm", str))
             .from_(Owner)
             .join(cte, eq(nullable(cte.c("oid", int)), nullable(Owner.id)))
-            .order_by(Owner.id, cte.c("nm", str))
+            .order_by(Owner.id, asc(cte.c("nm", str), nulls="last"))
         ).prepare()
 
         for lo, k, name in values:

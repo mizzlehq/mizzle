@@ -1,7 +1,7 @@
 """Differential testing of expressions (arithmetic, CASE, coalesce, nullif, greatest/least,
 string functions and ``+``, SIMILAR TO, date/time arithmetic), set operations (also ordered
 by expressions), window functions (also named windows) and self-joins through table aliases:
-random rows and random expressions run through mizzle on PostgreSQL and through a Python
+random rows and random expressions run through mizzle on PostgreSQL and SQLite and through a Python
 model of SQL. Any difference is a bug in query building or decoding.
 """
 
@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from typing import Literal, TypedDict, final
 
 import pytest
-from hypothesis import HealthCheck, given, settings
+from hypothesis import HealthCheck, assume, given, settings
 from hypothesis import strategies as st
 
 from mizzle import (
@@ -56,10 +56,13 @@ from mizzle import (
     sum_,
     upper,
 )
+from mizzle import sqlite as lite
 from mizzle.core.query.select import Compound, Select
 from mizzle.core.sql.functions import Case
 from mizzle.core.sql.nodes import Expr
 from mizzle.pg import date, integer, interval, serial, text, timestamp
+from tests.integration.fuzz_db import BACKENDS, backend_url, empty, is_sqlite, run_ddl
+from tests.integration.fuzz_db import nulls_first as nulls_go_first
 from tests.integration.test_fuzz_queries import cmp, sql_and, sql_not, sql_or, sql_similar
 
 
@@ -74,6 +77,21 @@ class Items(Table, name="fuzz_expr"):
     d = date()
     e = date()
     iv = interval()
+
+
+@final
+class LiteItems(Table, name="fuzz_expr"):
+    """``Items`` with the date columns SQLite reads and writes."""
+
+    id = lite.integer().primary_key()
+    a = lite.integer()
+    b = lite.integer()
+    s = lite.text()
+    g = lite.integer()
+    t = lite.timestamp()
+    d = lite.date()
+    e = lite.date()
+    iv = interval()  # always NULL
 
 
 DDL = """
@@ -434,35 +452,25 @@ rows_strategy = st.lists(
 # -- harness -------------------------------------------------------------------------
 
 
-@pytest.fixture(scope="module")
-def runner() -> Generator[tuple[asyncio.Runner, Database]]:
-    url = os.environ.get("MIZZLE_TEST_URL")
-    if not url:
-        pytest.skip("set MIZZLE_TEST_URL to run integration tests")
+@pytest.fixture(scope="module", params=BACKENDS)
+def runner(request: pytest.FixtureRequest) -> Generator[tuple[asyncio.Runner, Database]]:
+    url = backend_url(request.param)
     with asyncio.Runner() as loop:
-        db = loop.run(Database.connect(url, schema=[Items], pool_size=2))
-
-        async def setup() -> None:
-            async with db.driver.acquire() as conn:
-                await conn.execute(DDL, [])
-
-        loop.run(setup())
+        db = loop.run(Database.connect(url, schema=[Items], pool_size=1))
+        loop.run(run_ddl(db, DDL))
         yield loop, db
-
-        async def teardown() -> None:
-            async with db.driver.acquire() as conn:
-                await conn.execute("DROP TABLE fuzz_expr", [])
-            await db.close()
-
-        loop.run(teardown())
+        loop.run(run_ddl(db, "DROP TABLE fuzz_expr"))
+        loop.run(db.close())
 
 
 async def load(db: Database, rows: list[NewRow]) -> list[Row]:
-    async with db.driver.acquire() as conn:
-        await conn.execute("TRUNCATE fuzz_expr RESTART IDENTITY", [])
+    await empty(db, ["fuzz_expr"])
     if not rows:
         return []
-    inserted = await db.insert(Items).values(rows).returning()
+    if is_sqlite(db):  # it has no interval columns
+        rows = [{**row, "iv": None} for row in rows]
+    table = LiteItems if is_sqlite(db) else Items
+    inserted = await db.insert(table).values(rows).returning()
     return [
         {
             "id": i.id,
@@ -526,6 +534,8 @@ def test_expressions_match_python(
         assert dict(groups) == Counter(term.eval(r) for r in stored)
 
         # SIMILAR TO on the text expression.
+        if is_sqlite(db):
+            return  # SQLite has none
         similar = await (
             db.select(Items.id)
             .from_(Items)
@@ -588,6 +598,7 @@ def test_set_operations_match_python(
     pivot: int,
 ) -> None:
     loop, db = runner
+    assume(not (is_sqlite(db) and op.endswith("t_all")))  # SQLite has only UNION ALL
 
     def query(cond: Cond) -> Select[tuple[int | None]]:
         return db.select(Items.a).from_(Items).where(cond.expr)
@@ -604,16 +615,16 @@ def test_set_operations_match_python(
         got = [a for (a,) in await combined]
         assert Counter(got) == +want, f"{left} {op} {right} {third}"
 
-        # ORDER BY / LIMIT / OFFSET apply to the combined rows (NULLs last ascending).
+        # ORDER BY / LIMIT / OFFSET apply to the combined rows.
         ordered = combined.order_by((desc if descending else asc)(Items.a))
         if limit is not None:
             ordered = ordered.limit(limit)
         if offset is not None:
             ordered = ordered.offset(offset)
         values = sorted(want.elements(), key=nulls_first)
-        present = [v for v in values if v is not None]
+        present = [v for v in values if v is not None][:: -1 if descending else 1]
         nulls = [v for v in values if v is None]
-        expected = (nulls + present[::-1]) if descending else (present + nulls)
+        expected = nulls + present if nulls_go_first(descending, None) else present + nulls
         start = offset or 0
         expected = expected[start : None if limit is None else start + limit]
         assert [a for (a,) in await ordered] == expected
@@ -667,7 +678,8 @@ def test_window_functions_match_python(
     runner: tuple[asyncio.Runner, Database], rows: list[NewRow]
 ) -> None:
     loop, db = runner
-    by_a = [asc(Items.a), asc(Items.id)]
+    a = asc(Items.a, nulls="last")
+    by_a = [a, asc(Items.id)]
 
     async def scenario() -> None:
         stored = await load(db, rows)
@@ -675,8 +687,8 @@ def test_window_functions_match_python(
             db.select(
                 Items.id,
                 row_number().over(partition_by=Items.g, order_by=by_a),
-                rank().over(partition_by=Items.g, order_by=Items.a),
-                dense_rank().over(partition_by=[Items.g], order_by=asc(Items.a)),
+                rank().over(partition_by=Items.g, order_by=a),
+                dense_rank().over(partition_by=[Items.g], order_by=a),
                 count(Items.a).over(partition_by=Items.g),
                 lag(Items.a).over(partition_by=Items.g, order_by=Items.id),
                 lead(Items.a, 2, 99).over(partition_by=Items.g, order_by=Items.id),
@@ -695,8 +707,8 @@ def test_window_functions_match_python(
             db.select(
                 Items.id,
                 row_number().over("p", order_by=by_a),
-                rank().over("p", order_by=Items.a),
-                dense_rank().over("p", order_by=asc(Items.a)),
+                rank().over("p", order_by=a),
+                dense_rank().over("p", order_by=a),
                 count(Items.a).over("p"),
                 lag(Items.a).over("by_id"),
                 lead(Items.a, 2, 99).over("by_id"),
@@ -804,24 +816,25 @@ def test_date_time_arithmetic_matches_python(
     runner: tuple[asyncio.Runner, Database], rows: list[NewRow], shift: datetime.timedelta
 ) -> None:
     loop, db = runner
+    T = LiteItems if is_sqlite(db) else Items
     origin = datetime.datetime(2000, 1, 1)
 
     async def scenario() -> None:
         stored = await load(db, rows)
         got = await (
             db.select(
-                Items.t + Items.iv,
-                Items.t - Items.iv,
-                Items.t + shift,
-                Items.t - shift,
-                Items.d + Items.iv,
-                Items.d - shift,
-                Items.t - (Items.d + Items.iv),
-                Items.t - origin,
-                Items.d - Items.e,
+                T.t + T.iv,
+                T.t - T.iv,
+                T.t + shift,
+                T.t - shift,
+                T.d + T.iv,
+                T.d - shift,
+                T.t - (T.d + T.iv),
+                T.t - origin,
+                T.d - T.e,
             )
-            .from_(Items)
-            .order_by(Items.id)
+            .from_(T)
+            .order_by(T.id)
         )
         want = [
             (
@@ -841,10 +854,10 @@ def test_date_time_arithmetic_matches_python(
 
         # In a filter: rows whose timestamp is within the interval after the date.
         found = await (
-            db.select(Items.id)
-            .from_(Items)
-            .where(and_(gte(Items.t, Items.d + shift), lt(Items.t - Items.iv, Items.d + shift)))
-            .order_by(Items.id)
+            db.select(T.id)
+            .from_(T)
+            .where(and_(gte(T.t, T.d + shift), lt(T.t - T.iv, T.d + shift)))
+            .order_by(T.id)
         )
         assert [i for (i,) in found] == [
             r["id"]
