@@ -294,6 +294,7 @@ async def test_a_unique_on_the_primary_key_is_no_difference(
         (["id a|unique(cls.a, name='uq')"], ["uq"]),  # its name on another column
         (["id a b|", "a id b|"], None),  # removed, then the key moves
         (["id a b|unique(cls.id, name='uq')", "a id b|unique(cls.id, name='uq')"], ["uq"]),
+        (["id a|unique(cls.id, name='renamed')"], ["renamed"]),
     ],
 )
 async def test_a_unique_on_the_primary_key_is_not_forgotten(

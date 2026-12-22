@@ -836,14 +836,16 @@ def _diff_table(
     # (CREATE TABLE left it out): that is no difference. When it no longer repeats it, it is
     # made again, whether it is there or not.
     old_uniques, new_uniques = dict(old["uniques"]), dict(new["uniques"])
+    replaced = False  # one was dropped: a new one is its new name or definition, so it is made
     for n in _on_primary_key(old):
         if n in _on_primary_key(new) and same(old["uniques"][n], new["uniques"][n]):
             del new_uniques[n]
         else:
             drop("unique")(n)
+            replaced = True
         del old_uniques[n]
     for n in _on_primary_key(new):
-        if n not in old["uniques"]:
+        if n not in old["uniques"] and not replaced:
             del new_uniques[n]
     _diff_named(
         old_uniques,
