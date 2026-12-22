@@ -48,6 +48,21 @@ test_one() {  # $1 = python, $2 = postgres, $3 = port
   return $ok
 }
 
+mysql_tests() {
+  local name=mizzle-ci-mysql
+  docker rm -f "$name" >/dev/null 2>&1
+  docker run -d --name "$name" --tmpfs /var/lib/mysql -p 127.0.0.1:55409:3306 \
+    -e MYSQL_ROOT_PASSWORD=mizzle -e MYSQL_DATABASE=mizzle mysql:8.4 >/dev/null || return 1
+  until docker exec "$name" mysqladmin ping -h 127.0.0.1 -pmizzle >/dev/null 2>&1; do sleep 1; done
+  export UV_PROJECT_ENVIRONMENT=$VENVS/mysql
+  export MIZZLE_TEST_MYSQL_URL=mysql://root:mizzle@127.0.0.1:55409/mizzle
+  local ok=0
+  uv sync -q --python 3.14 && uv run pytest -q tests/integration/test_mysql*.py &&
+    uv run pytest -q tests/integration/test_fuzz_*.py -k mysql || ok=1
+  docker rm -f "$name" >/dev/null
+  return $ok
+}
+
 infra() {
   export UV_PROJECT_ENVIRONMENT=$VENVS/3.14
   local P=postgresql://mizzle:mizzle@localhost
@@ -152,6 +167,7 @@ watch_jobs() {  # until every started job has its .rc file
 if [ "$ONLY" = all ]; then
   run lint lint
   run ui ui
+  run mysql mysql_tests
   run studio-assets bash -c "export UV_PROJECT_ENVIRONMENT=$VENVS/assets && uv sync -q --python 3.12 && uv run pytest -q tests/unit/test_studio_assets.py"
 fi
 port=55410

@@ -38,8 +38,19 @@ jobs:
         ports: ["5432:5432"]
         options: >-
           --health-cmd pg_isready --health-interval 5s --health-timeout 5s --health-retries 10
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: mizzle
+          MYSQL_DATABASE: mizzle
+        ports: ["3306:3306"]
+        options: >-
+          --tmpfs /var/lib/mysql
+          --health-cmd "mysqladmin ping -h 127.0.0.1 -pmizzle"
+          --health-interval 5s --health-timeout 5s --health-retries 20
     env:
       MIZZLE_TEST_URL: postgresql://mizzle:mizzle@localhost:5432/mizzle
+      MIZZLE_TEST_MYSQL_URL: mysql://root:mizzle@127.0.0.1:3306/mizzle
       # Through env, never into run: directly (see mutation.yml).
       MIZZLE_FUZZ_EXAMPLES: ${{ inputs.examples || '3000' }}
     steps:
