@@ -1069,3 +1069,96 @@ async def test_changes_with_dependents(
     await execute(kit_url, "CREATE SCHEMA public")
     await migrated(capsys)
     assert "drift:       none" in await doctor(capsys)
+
+
+async def test_on_connect_may_give_up_the_rights_its_settings_need(
+    home: Path, kit_url: str, capsys: Output
+) -> None:
+    # The user was restored before the settings, which it may not set.
+    from mizzle import Database
+    from mizzle.dialects.base import Connection
+    from mizzle.kit import migrate
+
+    declare(home, "table t {\n id integer @id\n}")
+    assert await cli("generate") == 0
+    record = "INSERT INTO seen SELECT session_user, current_user, current_setting('{}')"
+    logs = record.format("log_min_duration_statement")
+    await custom(home, f"CREATE TABLE seen (s text, c text, v text); {logs}")
+    await custom(home, f"RESET ROLE; {logs}; SET work_mem = '9MB'")
+    await custom(home, logs)
+    role = f"mizzle_hook_{uuid.uuid4().hex[:8]}"
+    await execute(
+        kit_url,
+        f"CREATE ROLE {role}; CREATE ROLE {role}_b; CREATE ROLE {role}_su SUPERUSER; "
+        f"GRANT {role}_b TO {role}; GRANT CREATE ON SCHEMA public TO {role}, {role}_b; "
+        f"ALTER DEFAULT PRIVILEGES FOR ROLE {role}, {role}_b GRANT ALL ON TABLES TO PUBLIC; "
+        f"ALTER DEFAULT PRIVILEGES FOR ROLE {role}, {role}_b GRANT ALL ON SEQUENCES TO PUBLIC",
+    )
+    hooks = [
+        (f"SET SESSION AUTHORIZATION {role}; SET ROLE {role}_b", (role, f"{role}_b")),
+        (f"SET SESSION AUTHORIZATION {role}", (role, role)),
+        (f"SET ROLE {role}_su", ("mizzle", f"{role}_su")),
+    ]
+    try:
+        for last, (session, current) in hooks:
+            calls = 0
+
+            async def hook(conn: Connection, last: str = last) -> None:
+                nonlocal calls
+                calls += 1
+                # Another value each time: this one is set again, not left as the hook has it.
+                value = 7000 if calls == 1 else 8000
+                await conn.execute(f"SET log_min_duration_statement = {value}; {last}", [])
+
+            async with await Database.connect(
+                kit_url, schema=[], on_connect=hook, pool_size=1
+            ) as db:
+                assert len(await migrate(db, str(home / "migrations"))) == 4
+            rows = "SELECT array_agg(concat_ws(' ', s, c, v)) FROM seen"
+            [seen] = await fetch_one(kit_url, rows)
+            assert seen[0] == seen[2] == f"{session} {current} 7s"
+            await execute(kit_url, "DROP TABLE seen, t, __mizzle_migrations")
+    finally:
+        names = f"{role}, {role}_b, {role}_su"
+        await execute(kit_url, f"DROP OWNED BY {names}; DROP ROLE {names}")
+
+
+@pytest.mark.usefixtures("failed_index")
+@pytest.mark.parametrize(
+    ("sql", "refused"),
+    [
+        ("UPDATE t SET i = lower(i)", False),
+        ("CREATE INDEX other ON t (i)", False),
+        ("ALTER TABLE t ADD CONSTRAINT k CHECK (i <> '')", False),
+        ("CREATE TABLE part (LIKE t) PARTITION BY LIST (i); DROP TABLE part", False),
+        ("CREATE UNIQUE INDEX IF NOT EXISTS i ON t (a)", True),
+        ('/* i */ create unique index if not exists "i" on only public.t using btree (i)', True),
+        ("ALTER TABLE t RENAME i TO b; CREATE INDEX IF NOT EXISTS i ON t (b)", True),
+    ],
+)
+async def test_an_invalid_index_named_as_a_column(
+    home: Path, kit_url: str, capsys: Output, sql: str, refused: bool
+) -> None:
+    # Any word counted as the index's name, so a column of that name stopped the migration.
+    await execute(kit_url, "ALTER TABLE t ADD COLUMN i text")
+    await custom(home, sql)
+    capsys.readouterr()
+    assert await cli("migrate") == int(refused)
+    assert ("index public.i on public.t is INVALID" in capsys.readouterr().err) == refused
+
+
+async def test_attaching_an_invalid_index(home: Path, kit_url: str, capsys: Output) -> None:
+    declare(home, "table t {\n id integer @id\n}")
+    await execute(
+        kit_url,
+        "CREATE TABLE p (a int) PARTITION BY LIST (a); CREATE TABLE p1 PARTITION OF p "
+        "FOR VALUES IN (1); CREATE INDEX pi ON ONLY p (a); INSERT INTO p VALUES (1)",
+    )
+    await execute(kit_url, "CREATE INDEX ci ON p1 (a)")
+    await execute(
+        kit_url, "UPDATE pg_index SET indisvalid = false WHERE indexrelid = 'ci'::regclass"
+    )
+    await custom(home, "ALTER INDEX pi ATTACH PARTITION public.ci")
+    capsys.readouterr()
+    assert await cli("migrate") == 1
+    assert "index public.ci on public.p1 is INVALID" in capsys.readouterr().err

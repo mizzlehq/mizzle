@@ -10,7 +10,7 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Literal, Protocol, cast
 
-from mizzle.core.errors import MigrationError
+from mizzle.core.errors import MigrationError, SchemaError
 from mizzle.core.snapshot import (
     CheckSnap,
     ColumnSnap,
@@ -19,9 +19,12 @@ from mizzle.core.snapshot import (
     PolicySnap,
     Snapshot,
     TableSnap,
+    UniqueSnap,
     ViewSnap,
+    constraint_names,
     key,
     keyword_default,
+    not_null_name,
 )
 from mizzle.core.steps import (
     AddCheck,
@@ -192,6 +195,8 @@ class _Plan:
     add_constraints: list[Step] = field(default_factory=list[Step])
     create_indexes: list[Step] = field(default_factory=list[Step])
     add_fks: list[Step] = field(default_factory=list[Step])
+    # After a constraint that has the name PostgreSQL gives the NOT NULL (not_null_name).
+    set_not_null: list[Step] = field(default_factory=list[Step])
     drop_replaced: list[Step] = field(default_factory=list[Step])  # tables a view replaces
     create_views: list[Step] = field(default_factory=list[Step])
     rls: list[Step] = field(default_factory=list[Step])
@@ -231,6 +236,7 @@ class _Plan:
             *self.add_constraints,
             *self.create_indexes,
             *self.add_fks,
+            *self.set_not_null,
             *self.drop_replaced,
             *self.create_views,
             *self.rls,
@@ -651,7 +657,9 @@ def _diff_table(
             # A newly generated column can block the same ALTER as an existing one, and can
             # use columns added in this migration (F03): it is added after both.
             late = cname in rebuilt or "generated" in column
-            (plan.add_rebuilt if late else plan.add_columns).append(AddColumn(schema, name, column))
+            (plan.add_rebuilt if late else plan.add_columns).append(
+                AddColumn(schema, name, column, not_null_name(new, cname))
+            )
             continue
         if _nullable_serial(before, column) or _nullable_serial(column, before):
             before = copy.copy(before)
@@ -702,10 +710,22 @@ def _diff_table(
             plan.alter_columns.append(
                 AlterColumnGenerated(schema, name, cname, old_generated, new_generated, column)
             )
-        if before["not_null"] != column["not_null"]:
+        # A constraint added with the name of the column's NOT NULL: that is set after it, and
+        # PostgreSQL then picks another. Not for an identity or key column, which needs its
+        # NOT NULL all the time.
+        renamed = (
+            column["not_null"]
+            and new_identity is None
+            and cname not in (new["primary_key"] or {"columns": []})["columns"]
+            and not_null_name(new, cname) is not None
+            and f"{name}_{cname}_not_null" not in dict(constraint_names(old))
+        )
+        if before["not_null"] != (column["not_null"] and not renamed):
             plan.alter_columns.append(
-                AlterColumnNullability(schema, name, cname, column["not_null"])
+                AlterColumnNullability(schema, name, cname, not before["not_null"])
             )
+        if renamed:
+            plan.set_not_null.append(AlterColumnNullability(schema, name, cname, True))
         same_default = _default(old_default) == _default(column["default"]) or (
             # Text the database reformats: only whether there is one counts (M6).
             not expressions and old_default is not None and column["default"] is not None
@@ -800,9 +820,16 @@ def _diff_table(
         lambda pk: plan.add_constraints.append(AddPrimaryKey(schema, name, pk)),
         rename,
     )
+
+    def uniques(table: TableSnap) -> dict[str, UniqueSnap]:
+        """Without those that repeat the primary key, before and after: build_snapshot leaves
+        them out, but a pulled snapshot or the database can have one."""
+        keys = [t["primary_key"] and t["primary_key"]["columns"] for t in (old, new)]
+        return {n: u for n, u in table["uniques"].items() if keys != [u["columns"]] * 2}
+
     _diff_named(
-        old["uniques"],
-        new["uniques"],
+        uniques(old),
+        uniques(new),
         same,
         drop("unique"),
         lambda u: plan.add_constraints.append(AddUnique(schema, name, u)),
@@ -968,7 +995,10 @@ def diff(
         else:
             _diff_security(_empty_like(table), table, plan, touched, expressions)
     _order_reused_names(old, old_tables, plan)
+    _order_sequence_names(plan)
     steps = plan.steps()
+    if compare_expressions or written is not None:  # generate or push: a declared schema
+        _check_sequence_names(old, new, steps)
     return steps if written is None else [_as_written(s, written) for s in steps]
 
 
@@ -1008,6 +1038,80 @@ def _as_written(step: Step, written: Snapshot) -> Step:
             return step
 
 
+def _own_names(table: TableSnap) -> set[tuple[str, str]]:
+    return {(table["schema"], n) for n in {table["name"], *_relation_names(table)}}
+
+
+def _creates(step: Step) -> set[tuple[str, str]]:
+    """``(schema, name)`` of the tables, views and indexes a step creates."""
+    match step:
+        case CreateTable(table=table):  # its indexes are steps of their own
+            return _own_names({**table, "indexes": {}})
+        case CreateView(view=view):
+            return {(view["schema"], view["name"])}
+        case CreateIndex(schema=schema, index=named) | AddUnique(schema=schema, unique=named):
+            return {(schema, named["name"])}
+        case AddPrimaryKey(schema=schema, primary_key=pk):
+            return {(schema, pk["name"])}
+        case _:
+            return set()
+
+
+def _sequences(step: Step) -> dict[tuple[str, str], str]:
+    """The sequences a step makes, for a serial or identity column, and that column.
+    PostgreSQL picks another name (``..._seq1``) when a relation has this one already."""
+
+    def counts(column: ColumnSnap) -> bool:
+        return column["type"] in SERIAL_TYPES or "identity" in column
+
+    match step:
+        case CreateTable(table=made):
+            schema, table = made["schema"], made["name"]
+            columns = [n for n, c in made["columns"].items() if counts(c)]
+        case AddColumn(schema=schema, table=table, column=added) if counts(added):
+            columns = [added["name"]]
+        case AlterColumnIdentity(schema=schema, table=table, column=altered, old=None):
+            columns = [altered]
+        case _:
+            return {}
+    return {
+        (schema, name): f"{table}.{c}"
+        for c in columns
+        if len((name := f"{table}_{c}_seq").encode()) <= MAX_IDENTIFIER
+    }
+
+
+def _order_sequence_names(plan: _Plan) -> None:
+    """A new table with the name of another's sequence is created before that one, which then
+    gets another sequence name. The longest first: its own sequences have longer names."""
+    names = {n for s in plan.create_tables for n in _sequences(s)}
+    first = [s for s in plan.create_tables if _creates(s) & names]
+    first.sort(key=lambda s: -len(s.table["name"]) if isinstance(s, CreateTable) else 0)
+    plan.create_tables = first + [s for s in plan.create_tables if s not in first]
+
+
+def _check_sequence_names(old: Snapshot, new: Snapshot, steps: Sequence[Step]) -> None:
+    """Refuse a relation created after a sequence of its name, and an enum of that name. Only
+    what surely fails: a relation that had the name before gives the sequence another."""
+    taken = {n for t in old["tables"].values() for n in _own_names(t)}
+    for view in old.get("views", {}).values():
+        taken |= {(view["schema"], n) for n in (view["name"], *view.get("indexes", {}))}
+    for step in steps:
+        if (names := _names(step)) is not None:
+            taken |= {(n[1], n[2]) for n in names[2] if n[0] == "rel"}
+    enums = {(e["schema"], e["name"]) for e in new["enums"].values()}
+    made: dict[tuple[str, str], str] = {}
+    for step in steps:
+        made |= {n: c for n, c in _sequences(step).items() if n not in taken}
+        created = _creates(step)
+        for schema, name in sorted((created | enums) & made.keys()):
+            raise SchemaError(
+                f"{made[schema, name]} makes a sequence named {name!r} in schema {schema!r}, and "
+                "something else there has that name; PostgreSQL needs a name for each: rename one"
+            )
+        taken |= created
+
+
 def _order_reused_names(old: Snapshot, old_tables: Mapping[str, TableSnap], plan: _Plan) -> None:
     """Tables, views, indexes and materialized views share one name space per schema (F05,
     G38). A table whose drop frees a name the migration takes is dropped early, before the
@@ -1015,24 +1119,14 @@ def _order_reused_names(old: Snapshot, old_tables: Mapping[str, TableSnap], plan
     An index or key renamed onto a freed name is renamed after the drops, and so is a
     constraint renamed onto a dropped constraint's name (H16)."""
 
-    def own(table: TableSnap) -> set[tuple[str, str]]:
-        return {(table["schema"], n) for n in {table["name"], *_relation_names(table)}}
-
     taken: set[tuple[str, str]] = set()
     freed: set[tuple[str, str]] = set()
     dropped: set[tuple[str, str, str]] = set()  # checks and foreign keys, per table
     for step in plan.steps():
+        taken |= _creates(step)
         match step:
-            case CreateTable(table=table):
-                taken |= own(table)
-            case CreateView(view=view):
-                taken.add((view["schema"], view["name"]))
-            case CreateIndex(schema=schema, index=named) | AddUnique(schema=schema, unique=named):
-                taken.add((schema, named["name"]))
-            case AddPrimaryKey(schema=schema, primary_key=pk):
-                taken.add((schema, pk["name"]))
             case DropTable(schema=schema, name=name):
-                freed |= own(old_tables[key(schema, name)])
+                freed |= _own_names(old_tables[key(schema, name)])
             case DropView(schema=schema, name=name):
                 indexes = old.get("views", {})[key(schema, name)].get("indexes", {})
                 freed |= {(schema, n) for n in {name, *indexes}}
@@ -1435,13 +1529,47 @@ def _view_order(views: Mapping[str, ViewSnap], keys: Iterable[str]) -> list[str]
     return done
 
 
+_IDENT = r'(?:"(?:[^"]|"")+"|[^\W\d][\w$]*)'
+# In an index's key list: what is kept as it is (a string, a COLLATE name, a quoted name), a
+# bracket, or an operator class with its schema, right after the key it is for.
+_OPCLASS = re.compile(
+    rf"""'(?:[^']|'')*'|\bCOLLATE\s+{_IDENT}(?:\.{_IDENT})?|(?P<bracket>[()\[\]])"""
+    rf"""|(?<=[\w)"$]\s){_IDENT}\.(?P<name>{_IDENT})|{_IDENT}""",
+    re.IGNORECASE,
+)
+
+
+def _bare_opclasses(index: IndexSnap) -> IndexSnap:
+    """``index`` with its operator classes named without their schema."""
+    depth = 0
+
+    def bare(match: re.Match[str]) -> str:
+        nonlocal depth
+        if match["bracket"]:
+            depth += 1 if match[0] in "([" else -1
+        return match["name"] if match["name"] and depth == 0 else match[0]
+
+    index = copy.copy(index)
+    if "opclasses" in index:
+        ops = index["opclasses"]
+        index["opclasses"] = [op and _OPCLASS.sub(bare, f"c {op}")[2:] for op in ops]
+    if "expression" in index:
+        index["expression"] = _OPCLASS.sub(bare, index["expression"])
+    return index
+
+
 def _same_index(a: IndexSnap, b: IndexSnap, expressions: bool) -> bool:
     if _invalid(a) == "failed":  # there, but not doing its work: made again
         return False
     if any(a.get(k) != b.get(k) for k in ("unique", "method", "options", "nulls_not_distinct")):
         return False
     text = ("columns", "opclasses", "expression", "where")
-    if all(a.get(k) == b.get(k) for k in text):
+    # An older mizzle pulled an operator class without its schema: no difference from the
+    # same name with one.
+    if any(
+        all(x.get(k) == y.get(k) for k in text)
+        for x, y in ((a, b), (_bare_opclasses(a), b), (a, _bare_opclasses(b)))
+    ):
         return True
     if expressions or a["name"] != b["name"]:
         return False

@@ -38,6 +38,7 @@ from mizzle.dialects.postgres.ddl import (
     EQ,
     NE,
     PG_CLASS,
+    PRINTED,
     REGCLASS,
     SERIAL_TYPES,
     create_index,
@@ -635,20 +636,63 @@ async def introspect(
         check_schema_name(schema)
     try:
         async with conn.transaction():  # rolled back, and the SET LOCAL with it
-            await conn.execute("SET LOCAL TimeZone = 'UTC'", [])
-            # Printed '...' strings keep their backslashes as written (K8-3).
-            await conn.execute("SET LOCAL standard_conforming_strings = on", [])
-            await conn.execute("SET LOCAL quote_all_identifiers = off", [])  # nor all names
+            reads, prints = await _pin_settings(conn)
+            await conn.execute(prints, [])
             snapshot = await _introspect(conn, schemas, roles, references)
+            await conn.execute(reads, [])
             # As normalize_snapshot: it may read a view's query again.
             await conn.execute("SET LOCAL lock_timeout = '2s'", [])
             version = await _server_version_num(conn)
-            await _settle_array_casts(snapshot, _reader(conn), version)
+            await _settle_array_casts(snapshot, _reader(conn, prints), version)
             rows = await conn.fetch_dicts(_SERVER_KEYWORDS, [])
             _requote_types(snapshot, frozenset(str(r["word"]) for r in rows))
             raise _Undo(snapshot)
     except _Undo as undo:
         return cast(Snapshot, undo.args[0])
+
+
+# A schema on the search path that holds extensions and no tables or enums stays on it: the
+# names of an extension (vector(3), gin_trgm_ops) are written without their schema.
+_PATHS = f"""
+SELECT pg_catalog.concat_ws(', ', 'pg_catalog, public',
+         CASE WHEN p.path {NE} '' THEN p.path END) AS reads,
+       pg_catalog.concat_ws(', ', 'public', (
+         SELECT pg_catalog.string_agg(
+           pg_catalog.quote_ident(n.nspname::pg_catalog.text), ', ' ORDER BY s.ord)
+         FROM pg_catalog.unnest(pg_catalog.current_schemas(false)) WITH ORDINALITY s(name, ord)
+         JOIN pg_catalog.pg_namespace n ON n.nspname {EQ} s.name AND n.nspname {NE} 'public'
+         WHERE EXISTS (SELECT 1 FROM pg_catalog.pg_extension e WHERE e.extnamespace {EQ} n.oid)
+           AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_class c WHERE c.relnamespace {EQ} n.oid
+             AND c.relkind {_chars("r", "p", "v", "m", "f")}
+             AND {_NOT_EXTENSION.format(catalog="pg_class", oid="c.oid")})
+           AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_type t WHERE t.typnamespace {EQ} n.oid
+             AND t.typtype {_chars("e", "d")}
+             AND {_NOT_EXTENSION.format(catalog="pg_type", oid="t.oid")}))) AS prints
+FROM (SELECT pg_catalog.current_setting('search_path') AS path) p
+"""
+
+
+async def _pin_settings(conn: Connection) -> tuple[str, str]:
+    """Set, for this transaction, what an expression means and how it is printed. Returns two
+    statements: one sets the search path to read SQL (a bare name is public's, else what the
+    role's own path finds); the other sets how the server prints it, with the schema of every
+    name outside ``public`` whatever the role's path is."""
+    await conn.execute("SET LOCAL TimeZone = 'UTC'", [])
+    # Printed '...' strings keep their backslashes as written (K8-3).
+    await conn.execute("SET LOCAL standard_conforming_strings = on", [])
+    await conn.execute("SET LOCAL quote_all_identifiers = off", [])  # nor all names
+    [row] = await conn.fetch_dicts(_PATHS, [])
+
+    def put(settings: dict[str, str]) -> str:
+        calls = (
+            f"pg_catalog.set_config({literal(k)}, {literal(v)}, true)" for k, v in settings.items()
+        )
+        return f"SELECT {', '.join(calls)}"
+
+    return (
+        put({"search_path": str(row["reads"])}),
+        put({"search_path": str(row["prints"]), **PRINTED}),
+    )
 
 
 _SERVER_KEYWORDS = f"SELECT word FROM pg_catalog.pg_get_keywords() WHERE catcode {NE} 'U'"
@@ -942,7 +986,7 @@ async def _normalize_indexes(
         for view in snapshot.get("views", {}).values()
         if "indexes" in view
     ]
-    wider = await _opclass_path(read_back)
+    widen = await _opclass_path(read_back)
     for relation, indexes, body in relations:
         for index in indexes.values():
             if "opclasses" not in index and "expression" not in index and index["where"] is None:
@@ -951,15 +995,13 @@ async def _normalize_indexes(
             temp_index["name"] = f"{_NORM}_index"  # not the table's name
             row = None
             names = _names_for(relation, index.get("expression"), index["where"])
-            paths = [("", ""), wider] if wider else [("", "")]
-            for name, (path, own_path) in [(n, p) for p in paths for n in names]:
+            for name, path in [(n, p) for p in dict.fromkeys(("", widen)) for n in names]:
                 rel = f"pg_catalog.to_regclass({literal(f'pg_temp.{quote(name)}')})"
                 row = row or await read_back(
                     [
                         f"CREATE TEMP TABLE {quote(name)} {body}",
                         path,
                         create_index("pg_temp", name, temp_index),
-                        own_path,
                     ],
                     _indexes_query(version).replace(
                         "ANY($1::pg_catalog.oid[])", f"ANY(ARRAY[{rel}::pg_catalog.oid])"
@@ -978,39 +1020,37 @@ async def _normalize_indexes(
             index["where"] = printed["where"]  # as the database prints it (C24)
 
 
-async def _opclass_path(read_back: _ReadBack) -> tuple[str, str] | None:
-    """Statements that add the schemas of operator classes the search path does not find, and
-    that put the path back; None when it finds them all. A snapshot an older mizzle pulled
-    names such an operator class without its schema."""
+async def _opclass_path(read_back: _ReadBack) -> str:
+    """A statement that adds the schemas of operator classes the search path does not find;
+    "" when it finds them all. A snapshot an older mizzle pulled names such an operator class
+    without its schema."""
     row = await read_back(
         [],
-        "SELECT pg_catalog.current_setting('search_path') AS path, "
-        "ARRAY(SELECT DISTINCT pg_catalog.quote_ident(n.nspname::pg_catalog.text) "
+        "SELECT ARRAY(SELECT DISTINCT pg_catalog.quote_ident(n.nspname::pg_catalog.text) "
         "FROM pg_catalog.pg_opclass oc JOIN pg_catalog.pg_namespace n "
         f"ON n.oid {EQ} oc.opcnamespace "
         "WHERE NOT pg_catalog.pg_opclass_is_visible(oc.oid) ORDER BY 1) AS more",
     )
     if row is None or not (more := _strs(row["more"])):
-        return None
-    path = str(row["path"])
-
-    def put(value: str) -> str:
-        return f"SELECT pg_catalog.set_config('search_path', {literal(value)}, true)"
-
-    return put(", ".join([path, *more] if path else more)), put(path)
+        return ""
+    return (
+        "SELECT pg_catalog.set_config('search_path', pg_catalog.concat("
+        f"pg_catalog.current_setting('search_path'), {literal(', ' + ', '.join(more))}), true)"
+    )
 
 
 class _ReadBack(Protocol):
     async def __call__(self, statements: list[str], query: str, /) -> _Row | None: ...
 
 
-def _reader(conn: Connection) -> _ReadBack:
-    """Runs statements in a savepoint, reads one row and undoes them; None when one fails."""
+def _reader(conn: Connection, prints: str) -> _ReadBack:
+    """Runs statements in a savepoint, reads one row with the settings ``prints`` makes, and
+    undoes it all; None when one fails."""
 
     async def read_back(statements: list[str], query: str, /) -> _Row | None:
         try:
             async with conn.transaction():
-                for statement in filter(None, statements):
+                for statement in filter(None, [*statements, prints]):
                     await conn.execute(statement, [])
                 rows = await conn.fetch_dicts(query, [])
                 raise _Undo(rows[0] if rows else None)
@@ -1075,14 +1115,24 @@ async def _normalize_types(snapshot: Snapshot, read_back: _ReadBack, *, temp: bo
                         f"AND a.attname {EQ} 'c'",
                     )
                 else:
-                    create = []
+                    # Looked up before the search path is the one to print with.
+                    found = {
+                        "type": f"pg_catalog.to_regtype({literal(written)})",
+                        "collation": f"pg_catalog.to_regcollation({literal(collate or '')})",
+                    }
+                    create = [
+                        f"SELECT pg_catalog.set_config('mizzle.{k}', coalesce("
+                        f"{f}::pg_catalog.oid::pg_catalog.text, '0'), true)"
+                        for k, f in found.items()
+                        if k == "type" or collate is not None
+                    ]
                     source = (
                         "pg_catalog.format_type(t.oid, NULL) AS t",
                         "pg_catalog.pg_type t",
                         "t.typcollation"
                         if collate is None
-                        else f"pg_catalog.to_regcollation({literal(collate)})",
-                        f"t.oid {EQ} pg_catalog.to_regtype({literal(written)})",
+                        else "pg_catalog.current_setting('mizzle.collation')::pg_catalog.oid",
+                        f"t.oid {EQ} pg_catalog.current_setting('mizzle.type')::pg_catalog.oid",
                     )
                 fields, relation, oid, where = source
                 printed[written, collation] = await read_back(
@@ -1179,13 +1229,12 @@ async def normalize_snapshot(
     ``temp=False`` where ``can_normalize`` says no: only what the catalog alone answers."""
     out = copy.deepcopy(snapshot)
     version = await _server_version_num(conn)
-    read_back = _reader(conn)
 
     try:
         async with conn.transaction():
-            await conn.execute("SET LOCAL TimeZone = 'UTC'", [])  # as introspect reads
-            await conn.execute("SET LOCAL standard_conforming_strings = on", [])
-            await conn.execute("SET LOCAL quote_all_identifiers = off", [])
+            reads, prints = await _pin_settings(conn)  # as introspect reads
+            await conn.execute(reads, [])
+            read_back = _reader(conn, prints)
             # A view takes ACCESS SHARE on its tables: never wait long behind a migration
             # holding it (what times out keeps its text, K8-1).
             await conn.execute("SET LOCAL lock_timeout = '2s'", [])
