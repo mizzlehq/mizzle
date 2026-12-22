@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Fixed: SQLite migrations can add a column named `rowid`, which SQLite 3.54
+  refuses in `ADD COLUMN`.
+
 ## 0.4.3
 
 - Added: SQLite support: queries, migrations, `push`, `pull`, `.mizzle`

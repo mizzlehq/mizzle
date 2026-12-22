@@ -42,6 +42,7 @@ if TYPE_CHECKING:
     from mizzle.kit.diff import RenameResolver
 
 log = logging.getLogger("mizzle")
+ROWID_NAMES = ("rowid", "_rowid_", "oid")
 
 
 @dataclass(frozen=True)
@@ -75,8 +76,9 @@ class Rebuild(Step):
 
 def can_append(column: ColumnSnap) -> bool:
     # SQLite rejects ADD COLUMN with a computed default, or a stored expression.
+    # From 3.54 it also rejects the names of the rowid.
     default = column["default"]
-    if "generated" in column:
+    if "generated" in column or identifier_key(column["name"]) in ROWID_NAMES:
         return False
     if default is None:
         return not column["not_null"]
@@ -196,7 +198,7 @@ def plan(old: Snapshot, new: Snapshot, resolve: RenameResolver) -> list[Step]:
 
 def _rowid_alias(table: TableSnap) -> str:
     taken = {identifier_key(c) for c in table["columns"]}
-    for alias in ("rowid", "_rowid_", "oid"):
+    for alias in ROWID_NAMES:
         if alias not in taken:
             return alias
     raise MigrationError(f"cannot preserve the hidden rowid of {table['name']}, use custom SQL")
