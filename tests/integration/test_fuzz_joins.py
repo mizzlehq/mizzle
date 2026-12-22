@@ -12,7 +12,7 @@ from fractions import Fraction
 from typing import Literal, final
 
 import pytest
-from hypothesis import HealthCheck, given, settings
+from hypothesis import HealthCheck, assume, given, settings
 from hypothesis import strategies as st
 
 from mizzle import (
@@ -52,7 +52,15 @@ from mizzle.core.query.select import JoinKind, Select, SelectBase, Source
 from mizzle.core.schema.column import ColumnBase
 from mizzle.core.sql.nodes import Condition, Expr, OrderBy
 from mizzle.pg import integer, serial, text
-from tests.integration.fuzz_db import BACKENDS, backend_url, empty, is_sqlite, nulls_first, run_ddl
+from tests.integration.fuzz_db import (
+    BACKENDS,
+    backend_url,
+    empty,
+    is_mysql,
+    is_sqlite,
+    nulls_first,
+    run_ddl,
+)
 from tests.integration.test_fuzz_queries import cmp, sql_and, sql_in, sql_not, sql_or
 from tests.sqlite_version import JOINS
 
@@ -501,6 +509,7 @@ def row_key(row: tuple[Rec | None, ...]) -> tuple[tuple[bool, int | str], ...]:
 @given(data=data_strategy, spec=join_specs())
 def test_joins(runner: Harness, data: Data, spec: JoinSpec) -> None:
     loop, db, _ = runner
+    assume(not is_mysql(db) or "FULL" not in spec.kinds)  # MySQL has none
     aliases = ["p", "c", "t"][: len(spec.kinds) + 1]
 
     async def scenario() -> None:
@@ -631,6 +640,7 @@ def test_ctes(
 ) -> None:
     """``x`` as a CTE, or (``inline``) as a subquery in FROM / the join."""
     loop, db, _ = runner
+    assume(not is_mysql(db) or kind != "FULL")
     cid, n, s = X.c("cid", int), X.c("n", int), X.c("s", str)
     on = both(col_eq("x", "pid", "p", "id"), on_extra)
 

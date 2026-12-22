@@ -1,8 +1,8 @@
 """Differential testing of expressions (arithmetic, CASE, coalesce, nullif, greatest/least,
 string functions and ``+``, SIMILAR TO, date/time arithmetic), set operations (also ordered
 by expressions), window functions (also named windows) and self-joins through table aliases:
-random rows and random expressions run through mizzle on PostgreSQL and SQLite and through a Python
-model of SQL. Any difference is a bug in query building or decoding.
+random rows and random expressions run through mizzle on PostgreSQL, SQLite and MySQL and through a
+Python model of SQL. Any difference is a bug in query building or decoding.
 """
 
 import asyncio
@@ -61,7 +61,7 @@ from mizzle.core.query.select import Compound, Select
 from mizzle.core.sql.functions import Case
 from mizzle.core.sql.nodes import Expr
 from mizzle.pg import date, integer, interval, serial, text, timestamp
-from tests.integration.fuzz_db import BACKENDS, backend_url, empty, is_sqlite, run_ddl
+from tests.integration.fuzz_db import BACKENDS, backend_url, empty, is_postgres, is_sqlite, run_ddl
 from tests.integration.fuzz_db import nulls_first as nulls_go_first
 from tests.integration.test_fuzz_queries import cmp, sql_and, sql_not, sql_or, sql_similar
 
@@ -481,7 +481,8 @@ async def load(db: Database, rows: list[NewRow]) -> list[Row]:
             "t": i.t,
             "d": i.d,
             "e": i.e,
-            "iv": i.iv,
+            # MySQL has no interval columns: this one is a number of microseconds.
+            "iv": datetime.timedelta(microseconds=i.iv) if isinstance(i.iv, int) else i.iv,
         }
         for i in inserted
     ]
@@ -534,8 +535,8 @@ def test_expressions_match_python(
         assert dict(groups) == Counter(term.eval(r) for r in stored)
 
         # SIMILAR TO on the text expression.
-        if is_sqlite(db):
-            return  # SQLite has none
+        if not is_postgres(db):
+            return  # the others have none
         similar = await (
             db.select(Items.id)
             .from_(Items)

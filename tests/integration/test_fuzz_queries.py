@@ -1,5 +1,5 @@
 """Differential testing: random WHERE trees, orderings, limits and aggregates run through
-mizzle on PostgreSQL and SQLite and through a small Python model with SQL's three-valued
+mizzle on PostgreSQL, SQLite and MySQL and through a small Python model with SQL's three-valued
 logic (NULL is "unknown"). Any difference is a bug in query building or decoding.
 """
 
@@ -44,7 +44,14 @@ from mizzle import (
 )
 from mizzle.core.sql.nodes import Expr, OrderBy
 from mizzle.pg import boolean, integer, serial, text
-from tests.integration.fuzz_db import BACKENDS, backend_url, empty, is_sqlite, nulls_first, run_ddl
+from tests.integration.fuzz_db import (
+    BACKENDS,
+    backend_url,
+    empty,
+    is_postgres,
+    nulls_first,
+    run_ddl,
+)
 
 
 @final
@@ -315,7 +322,7 @@ def test_where_matches_sql_semantics(
     runner: tuple[asyncio.Runner, Database], rows: list[NewRow], cond: Cond
 ) -> None:
     loop, db = runner
-    assume(not (is_sqlite(db) and "SIMILAR TO" in cond.text))  # SQLite has none
+    assume(is_postgres(db) or "SIMILAR TO" not in cond.text)  # the others have none
 
     async def scenario() -> None:
         stored = await load(db, rows)
@@ -381,7 +388,7 @@ def test_aggregates_and_group_by(
     runner: tuple[asyncio.Runner, Database], rows: list[NewRow], cond: Cond
 ) -> None:
     loop, db = runner
-    assume(not (is_sqlite(db) and "SIMILAR TO" in cond.text))  # SQLite has none
+    assume(is_postgres(db) or "SIMILAR TO" not in cond.text)  # the others have none
 
     async def scenario() -> None:
         stored = await load(db, rows)

@@ -9,16 +9,19 @@ import os
 import sqlite3
 import time
 from collections.abc import AsyncGenerator, Callable, Generator
+from contextlib import suppress
 from dataclasses import dataclass
 from decimal import Decimal
 from typing import cast, final
 
 import pytest
-from hypothesis import HealthCheck, given, settings
+from hypothesis import HealthCheck, assume, given, settings
 from hypothesis import strategies as st
 
 from mizzle import (
     Database,
+    QueryError,
+    Session,
     Table,
     abs_,
     array_agg,
@@ -53,11 +56,19 @@ from mizzle import (
     sqrt,
 )
 from mizzle import cast as sql_cast
+from mizzle import mysql as my
 from mizzle import sqlite as lite
 from mizzle.core.query.select import Select
 from mizzle.core.sql.nodes import Expr
 from mizzle.pg import date, double_precision, integer, numeric, timestamp
-from tests.integration.fuzz_db import BACKENDS, backend_url, is_sqlite, run_ddl
+from tests.integration.fuzz_db import (
+    BACKENDS,
+    backend_url,
+    is_mysql,
+    is_postgres,
+    is_sqlite,
+    run_ddl,
+)
 
 
 @final
@@ -82,6 +93,17 @@ class LiteItems(Table, name="fuzz_mixed"):
     e = lite.date()
 
 
+@final
+class MyItems(Table, name="fuzz_mixed"):
+    id = my.integer().primary_key()
+    a = my.integer()
+    b = my.integer()
+    x = my.double_precision()
+    t = my.timestamp()
+    d = my.date()
+    e = my.date()
+
+
 DDL = """
 DROP TABLE IF EXISTS fuzz_mixed;
 CREATE TABLE fuzz_mixed (id integer PRIMARY KEY, a integer, b integer, x double precision,
@@ -95,7 +117,9 @@ type Moment = Expr[dt.datetime | None]
 
 
 def table_of(db: Database) -> type[Items]:
-    return cast("type[Items]", LiteItems) if is_sqlite(db) else Items
+    if is_postgres(db):
+        return Items
+    return cast("type[Items]", LiteItems if is_sqlite(db) else MyItems)
 
 
 # -- the model -----------------------------------------------------------------------
@@ -142,8 +166,7 @@ def column(name: str) -> Term:
 
 def _either_day(T: type[Items]) -> Mixed:
     """d, else e by a function whose type mizzle does not know."""
-    lite_table = cast(object, T) is LiteItems
-    name, args = ("date", (T.e,)) if lite_table else ("date_larger", (T.e, T.e))
+    name, args = ("date", (T.e,)) if T is not Items else ("date_larger", (T.e, T.e))
     return cast(Mixed, coalesce(T.d, func[dt.date | None](name, *args)))
 
 
@@ -154,9 +177,8 @@ def _declared(name: str, larger: str) -> Term:
     """A float or datetime column by a function that only its declared type describes."""
 
     def build(T: type[Items]) -> Mixed:
-        lite_table = cast(object, T) is LiteItems
         col = cast(Mixed, getattr(T, name))
-        args = ("ifnull" if lite_table else larger, col, col)
+        args = ("ifnull" if T is not Items else larger, col, col)
         if name == "t":
             return cast(Mixed, cast(object, func[dt.datetime | None](*args)))
         return func[float | None](*args)
@@ -312,12 +334,38 @@ def runner(request: pytest.FixtureRequest) -> Generator[tuple[asyncio.Runner, Da
         db = loop.run(Database.connect(url, schema=[Items], pool_size=1))
         loop.run(run_ddl(db, DDL))
         yield loop, db
-        loop.run(run_ddl(db, "DROP TABLE fuzz_mixed"))
+        loop.run(run_ddl(db, "DROP TABLE IF EXISTS fuzz_mixed"))
         loop.run(db.close())
 
 
 def typed(value: Value | None) -> tuple[type, Value | None]:
     return type(value), value  # 1 and 1.0 are equal in Python
+
+
+class Undo(Exception): ...
+
+
+async def write(
+    db: Database, T: type[Items], names: tuple[str, str], value: Mixed
+) -> list[tuple[Value | None, ...]]:
+    """What two columns hold after an update sets both to ``value``."""
+
+    async def one_update(tx: Session, *names: str) -> list[tuple[Value | None, ...]]:
+        await tx.update(T).set(dict.fromkeys(names, value)).all_rows()
+        columns = [cast(Mixed, getattr(T, name)) for name in names]
+        rows = await tx.select(*columns).from_(T).order_by(T.id)
+        return cast("list[tuple[Value | None, ...]]", rows)
+
+    if not is_mysql(db):
+        return await one_update(db, *names)
+    # MySQL sets one after the other: the second would read the new value of the first.
+    results: list[list[tuple[Value | None, ...]]] = []
+    for name in names:
+        with suppress(Undo):
+            async with db.transaction() as tx:
+                results.append(await one_update(tx, name))
+                raise Undo
+    return [(a, b) for (a,), (b,) in zip(*results, strict=True)]
 
 
 @settings(
@@ -348,6 +396,8 @@ def test_mixed_types_match_python(
         assert [(typed(a), typed(b)) for a, b in got] == [
             (typed(a), typed(b)) for a, b in zip(firsts, seconds, strict=True)
         ], terms
+        if is_mysql(db):  # its UNION and EXCEPT tell -0.0 from 0.0
+            assume(not any(str(value) == "-0.0" for row in got for value in row))
 
         compared = await db.select(eq(one, two), lt(one, two)).from_(T).order_by(T.id)
         assert compared == [
@@ -382,14 +432,12 @@ def test_mixed_types_match_python(
 
         # Written to a column of each type.
         if left.moment:
-            await db.update(T).set({"t": one, "d": one}).all_rows()
-            written = await db.select(T.t, T.d).from_(T).order_by(T.id)
+            written = await write(db, T, ("t", "d"), one)
             assert written == [
                 (widen(v), v.date() if isinstance(v, dt.datetime) else v) for v in firsts
             ], terms
         else:
-            await db.update(T).set({"x": one, "b": one}).all_rows()
-            numbers = await db.select(T.x, T.b).from_(T).order_by(T.id)
+            numbers = await write(db, T, ("x", "b"), one)
             assert [(typed(x), typed(b)) for x, b in numbers] == [
                 (typed(widen(v)), typed(None if v is None else round(cast(float, v))))
                 for v in firsts
@@ -446,6 +494,10 @@ async def test_a_union_inside_a_grouped_query(db: Database) -> None:
 async def test_distinct_and_nullable_with_a_placeholder(db: Database) -> None:
     T = table_of(db)
     e = coalesce(T.e, placeholder("day"))
+    if is_mysql(db):  # it does not see that two expressions with a parameter are equal
+        with pytest.raises(QueryError, match="placeholder"):
+            db.select(e).from_(T).distinct().order_by(e).prepare()
+        return
     distinct = db.select(e).from_(T).distinct().order_by(e).prepare()
     assert await distinct.execute(day=D(2024, 1, 5)) == [(D(2024, 1, 5),)]
     n = nullable(coalesce(T.a, placeholder("n")))
@@ -506,15 +558,19 @@ async def test_nested_and_recursive_unions_of_dates(db: Database) -> None:
 
 async def test_mixed_values_written_by_upsert_and_insert_from_select(db: Database) -> None:
     T = table_of(db)
-    assert await db.insert(T).values(id=1, a=5, x=9.75, d=D(2024, 1, 1)).on_conflict_do_update(
-        target=T.id,
-        set_={
-            "a": greatest(cast(Mixed, excluded(T.a)), excluded(T.x)),
-            "x": coalesce(cast(Mixed, excluded(T.a)), T.x) / 2,
-            "d": greatest(cast(Moment, excluded(T.d)), T.t),
-            "t": coalesce(cast(Moment, excluded(T.d)), T.t),
-        },
-    ).returning(T.a, T.x, T.d, T.t, greatest(cast(Moment, T.d), T.t)) == [
+    set_ = {
+        "a": greatest(cast(Mixed, excluded(T.a)), excluded(T.x)),
+        "x": coalesce(cast(Mixed, excluded(T.a)), T.x) / 2,
+        "d": greatest(cast(Moment, excluded(T.d)), T.t),
+        "t": coalesce(cast(Moment, excluded(T.d)), T.t),
+    }
+    insert = db.insert(T).values(id=1, a=5, x=9.75, d=D(2024, 1, 1))
+    if is_mysql(db):
+        await insert.on_duplicate_key_update(set_)
+    else:
+        await insert.on_conflict_do_update(target=T.id, set_=set_)
+    stored = db.select(T.a, T.x, T.d, T.t, greatest(cast(Moment, T.d), T.t)).from_(T)
+    assert await stored.where(eq(T.id, 1)) == [
         (10, 2.5, D(2024, 1, 2), DT(2024, 1, 1), DT(2024, 1, 2))
     ]
     numbers = db.select(T.id + 10, sqrt(cast(Mixed, T.b))).from_(T)
