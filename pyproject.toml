@@ -33,6 +33,9 @@ studio = [
 pydantic = [
     "pydantic>=2.7",
 ]
+mysql = [
+    "asyncmy>=0.3",
+]
 # Kept so "mizzle[speed]" still installs. orjson was removed (CVE-2026-111182).
 speed = []
 
@@ -70,6 +73,7 @@ dev = [
     "mypy>=1.15",
     "ruff>=0.11",
     "asyncpg-stubs>=0.30",
+    "asyncmy>=0.3",
     "httpx>=0.28.1",
     "pydantic>=2.7",
     "basedpyright>=1.40.2",
