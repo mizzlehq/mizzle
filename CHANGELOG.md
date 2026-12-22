@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Security: with Starlette before 1.0.1, a request with a crafted `Host` header could use
+  a Studio that is open to the network without the password. A Studio on `localhost` was
+  not affected. Until you update mizzle, update Starlette.
+- Fixed in Studio: an edit of a cell deleted its line breaks; the SQL console could show
+  values under the wrong column name; `COPY ... FROM STDIN` froze it; read-only mode on
+  PostgreSQL 15 could change large objects.
 - Fixed: SQLite migrations can add a column named `rowid`, which SQLite 3.54
   refuses in `ADD COLUMN`.
 - Fixed: a SQLite column changed to `timestamp()` could lose a value it could not read.
