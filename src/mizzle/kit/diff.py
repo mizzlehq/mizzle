@@ -515,12 +515,6 @@ def _without_columns(table: TableSnap, names: list[str]) -> TableSnap:
     return out
 
 
-def _on_primary_key(table: TableSnap) -> list[str]:
-    """The uniques of the primary key's columns."""
-    pk = table["primary_key"]
-    return [n for n, u in table["uniques"].items() if pk and u["columns"] == pk["columns"]]
-
-
 def _drop_constraint(table: TableSnap, name: str, kind: ConstraintKind) -> DropConstraint:
     maybe = kind == "unique" and name in [u["name"] for u in repeated_uniques(table)]
     return DropConstraint(table["schema"], table["name"], name, kind, if_exists=maybe)
@@ -575,8 +569,10 @@ def _diff_table(
     compare_expressions: bool,
     enums: frozenset[str] | None = None,
     normalized: bool = False,
+    pulled: bool = False,
 ) -> None:
     schema, name = new["schema"], new["name"]
+    declared = old["uniques"]  # before the ones of a rebuilt column are taken out
     # Checks, index predicates and generated expressions are compared when both sides are as
     # the database prints them (normalized), even with compare_expressions off (C24).
     expressions = compare_expressions or normalized
@@ -832,21 +828,41 @@ def _diff_table(
         rename,
     )
 
-    # A database that an older version made lacks a UNIQUE that repeats the primary key
-    # (CREATE TABLE left it out): that is no difference. When it no longer repeats it, it is
-    # made again, whether it is there or not.
+    # CREATE TABLE of an older version left out a UNIQUE that repeats the primary key or an
+    # earlier UNIQUE: a database it made may lack it. While the first one stays, that is no
+    # difference. Else the repeated one is made again, whether it is there or not.
     old_uniques, new_uniques = dict(old["uniques"]), dict(new["uniques"])
-    replaced = False  # one was dropped: a new one is its new name or definition, so it is made
-    for n in _on_primary_key(old):
-        if n in _on_primary_key(new) and same(old["uniques"][n], new["uniques"][n]):
+    repeated = {u["name"] for u in repeated_uniques(old)}
+
+    def first_stays(columns: list[str]) -> bool:
+        if (pk := old["primary_key"]) and pk["columns"] == columns:
+            return (now := new["primary_key"]) is not None and now["columns"] == columns
+        first = next(u for u in old["uniques"].values() if u["columns"] == columns)
+        return any(same(first, u) for n, u in new["uniques"].items() if n not in repeated)
+
+    for n in repeated:
+        was = old_uniques.pop(n)
+        if n in new["uniques"] and same(was, new["uniques"][n]) and first_stays(was["columns"]):
             del new_uniques[n]
         else:
             drop("unique")(n)
-            replaced = True
-        del old_uniques[n]
-    for n in _on_primary_key(new):
-        if n not in old["uniques"] and not replaced:
-            del new_uniques[n]
+    if (
+        not pulled  # else the new side is the database: it has what it has
+        and (pk := new["primary_key"])
+        and old["primary_key"]
+        and pk["columns"] == old["primary_key"]["columns"]
+        # One was dropped: a new one is its new name or definition, so it is made.
+        and all(
+            n in old["uniques"] and n in new["uniques"] and same(u, new["uniques"][n])
+            for n, u in declared.items()
+            if u["columns"] == pk["columns"]
+        )
+    ):
+        for n, u in new["uniques"].items():
+            # Next to a deferrable key, a plain UNIQUE is what a foreign key needs.
+            useful = pk.get("deferrable") and not u.get("deferrable")
+            if u["columns"] == pk["columns"] and n not in declared and not useful:
+                del new_uniques[n]
     _diff_named(
         old_uniques,
         new_uniques,
@@ -917,6 +933,7 @@ def diff(
     compare_expressions: bool = True,
     normalized: bool = False,
     written: Snapshot | None = None,
+    pulled: bool = False,
 ) -> list[Step]:
     """Steps that turn the ``old`` schema into the ``new`` one.
 
@@ -925,12 +942,13 @@ def diff(
     ``old`` comes from introspection (``push``). ``normalized=True`` says ``new`` went through
     ``normalize_snapshot``, so that text is compared after all. ``written`` is ``new`` before
     that: normalized text is for the tables as they are, and only good to compare, so the
-    steps hold the text as written, as ``generate`` has it (M1).
+    steps hold the text as written, as ``generate`` has it (M1). ``pulled=True`` says
+    ``new`` comes from introspection (``pull --update``).
     """
     if new["dialect"] == "sqlite":
         from mizzle.dialects.sqlite.migrations import plan as sqlite_plan
 
-        return sqlite_plan(old, new, resolve)
+        return sqlite_plan(old, new, resolve, pulled=pulled)
     plan = _Plan()
     plan.schemas = [CreateSchema(s) for s in new["schemas"] if s not in old["schemas"]]
     remade = _diff_enums(old, new, plan, resolve)
@@ -960,7 +978,7 @@ def diff(
                 for fk in table["foreign_keys"].values()
             ]
         else:
-            _diff_table(before, table, plan, compare_expressions, enum_names, normalized)
+            _diff_table(before, table, plan, compare_expressions, enum_names, normalized, pulled)
         _diff_comments(before if before is not None else _empty_like(table), table, plan)
 
     for k, table in old_tables.items():

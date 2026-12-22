@@ -2,15 +2,16 @@
 
 from __future__ import annotations
 
+import copy
 import logging
 from collections.abc import AsyncGenerator, Callable, Iterator, Mapping, Sequence
 from contextlib import asynccontextmanager
-from itertools import pairwise
+from itertools import pairwise, takewhile
 from typing import cast
 
 from mizzle.core.errors import ForeignKeyViolation, MigrationError, MigrationTampered
 from mizzle.core.snapshot import Snapshot, empty_snapshot
-from mizzle.core.steps import Statement
+from mizzle.core.steps import Statement, Step
 from mizzle.dialects.base import Connection, Dialect, Driver
 from mizzle.dialects.postgres.ddl import EQ
 from mizzle.kit.diff import diff
@@ -382,20 +383,25 @@ async def comparable(
     return await dialect.normalize_snapshot(conn, snapshot), True
 
 
-async def baseline_present(conn: Connection, dialect: Dialect, migration: Migration) -> bool:
+async def baseline_present(
+    conn: Connection, dialect: Dialect, migration: Migration, records: Sequence[Migration] = ()
+) -> bool:
     """Whether ``migration`` is a pulled baseline whose objects the database already has, so
     migrate only records it (K7). One whose objects are all missing runs; one with only some
     of them is refused, naming what is missing (K4-1). A squashed one also stands for the
-    migrations after the baseline: the database must have exactly its schema (M8)."""
+    migrations after the baseline: the database must have exactly its schema (M8).
+
+    ``records``: the ``pull --update`` ones right after it. The database can be past them."""
     if not migration.sql().startswith(BASELINE):
         return False
     snapshot = migration.snapshot(dialect.name)
-    live = await dialect.introspect(
-        conn, [dialect.default_schema, *snapshot["schemas"]], list(snapshot.get("roles", {}))
-    )
+    states = [snapshot, *(m.snapshot(dialect.name) for m in records)]
+    schemas = dict.fromkeys([dialect.default_schema, *(n for s in states for n in s["schemas"])])
+    live = await dialect.introspect(conn, list(schemas), list(snapshot.get("roles", {})))
     want = cast(Mapping[str, Mapping[str, object]], snapshot)
+    wants = cast(list[Mapping[str, Mapping[str, object]]], states)
     have = cast(Mapping[str, Mapping[str, object]], live)
-    found = False
+    found = dropped = False
     missing: list[str] = []
     for kind in _BASELINE_KINDS:
         for name in want.get(kind, {}):
@@ -404,22 +410,44 @@ async def baseline_present(conn: Connection, dialect: Dialect, migration: Migrat
                     from mizzle.dialects.sqlite.migrations import trimmed
 
                     # An older version pulled the text untrimmed.
-                    if trimmed(live["tables"][name]) != trimmed(snapshot["tables"][name]):
+                    table = trimmed(live["tables"][name])
+                    if all(
+                        name not in s["tables"] or table != trimmed(s["tables"][name])
+                        for s in states
+                    ):
                         raise MigrationError(f"{name} differs from the pulled SQLite baseline")
                 found = True
-            else:
+            elif all(name in s.get(kind, {}) for s in wants):
                 missing.append(f"{kind[:-1]} {name}")
-    if not missing:
+            else:
+                dropped = True
+    if dropped and not found:  # all of it: then the database has what came after it
+        found = any(
+            name in have.get(kind, {})
+            for kind in _BASELINE_KINDS
+            for name in wants[-1].get(kind, {})
+        )
+    if not missing and (found or not dropped):
         if migration.supersedes and dialect.name != "sqlite":  # SQLite's are compared above
-            for kind in _BASELINE_KINDS:  # what else the database has is not the baseline's
-                group = cast(dict[str, object], live.get(kind, {}))
-                for name in [n for n in group if n not in want.get(kind, {})]:
-                    del group[name]
-            printed, normalized = await comparable(conn, dialect, snapshot)
-            if steps := diff(
-                live, printed, compare_expressions=not normalized, normalized=normalized
-            ):
-                differs = "\n".join(f"  - {s.describe()}" for s in steps[:10])
+            shortest: list[Step] | None = None
+            for state in states:
+                part = copy.deepcopy(live)
+                for kind in _BASELINE_KINDS:  # what else the database has is not the baseline's
+                    group = cast(dict[str, object], part.get(kind, {}))
+                    for name in [
+                        n
+                        for n in group
+                        if n not in cast(Mapping[str, Mapping[str, object]], state).get(kind, {})
+                    ]:
+                        del group[name]
+                printed, normalized = await comparable(conn, dialect, state)
+                steps = diff(
+                    part, printed, compare_expressions=not normalized, normalized=normalized
+                )
+                if shortest is None or len(steps) < len(shortest):
+                    shortest = steps
+            if shortest:
+                differs = "\n".join(f"  - {s.describe()}" for s in shortest[:10])
                 raise MigrationError(
                     f"{migration.name} replaced a pulled baseline and the migrations after it, "
                     f"but the database is not at that schema; it still needs:\n{differs}\nCheck "
@@ -473,15 +501,12 @@ async def only_recorded(
     makes the database, and runs the record too (M3). Any other database belongs to the app
     that owns the schema: its changes are never made here. One that has none of them yet is
     refused, or the schema would be left without them silently."""
-    if not migration.pulled():
-        return await baseline_present(conn, dialect, migration)
     # Judged with the records right after it: a column one adds and the next drops is not
     # missing from a database that is past both.
-    last = migration
-    for m in pending[pending.index(migration) + 1 :]:
-        if not m.pulled():
-            break
-        last = m
+    records = list(takewhile(Migration.pulled, pending[pending.index(migration) + 1 :]))
+    if not migration.pulled():
+        return await baseline_present(conn, dialect, migration, records)
+    last = records[-1] if records else migration
     position = migrations.index(migration)
     before = (
         migrations[position - 1].snapshot(dialect.name)

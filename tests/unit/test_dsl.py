@@ -1586,8 +1586,10 @@ def test_a_default_cast_to_bpchar_keeps_its_meaning() -> None:
     snapshot = to_snapshot('table t {\n  id int @id\n  a text @default("x")\n}\n')
     column = snapshot["tables"]["public.t"]["columns"]["a"]
     column["default"] = "'a\nb   '::bpchar"  # a text column gets no spaces from it
-    with pytest.raises(SchemaError, match="cannot write"):
-        to_mizzle(snapshot)
+    for kind in ("text", "character varying(9)", "character varying"):
+        column["type"] = kind
+        with pytest.raises(SchemaError, match="cannot write"):
+            to_mizzle(snapshot)
     column["type"] = "character(9)"
     assert '@default("a\\nb   ")' in to_mizzle(snapshot)
 

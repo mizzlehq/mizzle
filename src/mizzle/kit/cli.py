@@ -823,11 +823,23 @@ def cmd_pull(config: Config, args: Args) -> int:
     steps = []
     if update:
         steps = diff(
-            previous, snapshot, no_renames, compare_expressions=False, normalized=normalized
+            previous,
+            snapshot,
+            no_renames,
+            compare_expressions=False,
+            normalized=normalized,
+            pulled=True,
         )
         if not steps:
             print("Up to date with the database.")
             return 0
+    # Rendered before anything is written: it can refuse the schema.
+    baseline = not directory.migrations()
+    if baseline:
+        steps = diff(
+            empty_snapshot(config.dialect_name), snapshot, no_renames, compare_expressions=False
+        )
+    statements = config.dialect().render(steps)
     # The file before the record (S04): a write that failed after the migration was recorded
     # left the file old, and the next pull --update said "Up to date with the database."
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -835,19 +847,16 @@ def cmd_pull(config: Config, args: Args) -> int:
     print(f"Wrote {out} ({len(snapshot['tables'])} tables)")
     if update:
         snapshot["id"], snapshot["prev_id"] = str(uuid.uuid4()), previous["id"]
-        statements = config.dialect().render(steps)
         migration = directory.write(args.name or "pull", statements, snapshot, PULLED_HEADER)
         print(f"Recorded {migration.path} ({len(steps)} changes, already in the database)")
-    if not directory.migrations():
+    if baseline:
         # (K7) The baseline creates what was pulled: migrate only records it on a
         # database that has these objects, and runs it on an empty one.
-        empty = empty_snapshot(config.dialect_name)
-        steps = diff(empty, snapshot, no_renames, compare_expressions=False)
         header = (
             f"{BASELINE}\n-- Pulled from an existing database. migrate records it as applied "
             "where these objects exist, and creates them on an empty database.\n"
         )
-        migration = directory.write("pull", config.dialect().render(steps), snapshot, header)
+        migration = directory.write("pull", statements, snapshot, header)
         print(f"Created baseline {migration.path}")
     return 0
 

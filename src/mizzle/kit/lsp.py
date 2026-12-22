@@ -568,7 +568,7 @@ def _completions(text: str, line: int, character: int) -> list[Json]:
         and statement in ("table", "view")
         and len(toks) == 1
         and toks[0][0] in ("name", "quoted")
-        and before.endswith((" ", "\t"))
+        and before.removesuffix("`").endswith((" ", "\t"))
     ):  # a column's type
         enums = (k for kind, k in outline.names if kind == "enum")
         return _items(_types(outline.dialect), _TYPE) + _names(enums, _ENUM)

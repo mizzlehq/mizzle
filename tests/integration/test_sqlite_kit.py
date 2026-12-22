@@ -1491,6 +1491,11 @@ TYPE_CHANGES: list[tuple[str, str, object, object]] = [
     ("integer()", "timestamp()", 1712101512, None),
     ("timestamp()", "timestamp(tz=True)", "2024-01-02 10:00:00", "2024-01-02 10:00:00"),
     ("text()", "custom('MONEY')", "abc", "abc"),
+    ("text()", "date()", "2024-12-31 24:00:00+00:00", "2025-01-01"),  # SQLite 3.37: the day before
+    ("text()", "date()", "2024-12-31\0x", None),  # SQLite's functions stop at a NUL
+    ("text()", "timestamp()", "2024-12-31 10:00:00\0x", None),
+    ("text()", "timestamp()", "2024-12-31 10:00:00.5\0x", None),
+    ("text()", "json[object]()", "[1]\0x", None),
 ]
 
 
@@ -1935,3 +1940,53 @@ def test_columns_that_differ_only_in_case(tmp_path: Path) -> None:
     (tmp_path / "mizzle.toml").write_text('dialect="sqlite"\nschema=["schema"]\n')
     (tmp_path / "schema.py").write_text(ENTRY.format(column="v=text(); V=text()", options=""))
     assert "differ only in case" in cli(tmp_path, "generate", fails=True)
+
+
+@pytest.mark.parametrize("out", ["app.mizzle", "app.py"])
+def test_a_pull_that_fails_writes_nothing(tmp_path: Path, out: str) -> None:
+    (tmp_path / "mizzle.toml").write_text('dialect="sqlite"\nschema=["schema"]\n')
+    with sqlite3.connect(tmp_path / "data.db") as db:
+        db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER DEFAULT 9223372036854775808)")
+    assert "signed 64 bits" in cli(tmp_path, "pull", "--out", out, fails=True)
+    assert not (tmp_path / out).exists()
+
+
+PULLS = 'dialect="sqlite"\nschema=["schema"]\n'
+
+
+@pytest.mark.parametrize(
+    ("change", "left"),
+    [
+        ("ALTER TABLE a ADD COLUMN y INTEGER", ["a"]),
+        ("DROP TABLE a; CREATE TABLE b (id INTEGER PRIMARY KEY)", ["b"]),
+    ],
+)
+def test_a_baseline_is_judged_with_the_records_after_it(
+    tmp_path: Path, change: str, left: list[str]
+) -> None:
+    # migrate stopped each time: "a differs from the pulled SQLite baseline".
+    (tmp_path / "mizzle.toml").write_text(PULLS)
+    rows(tmp_path, "CREATE TABLE a (id INTEGER PRIMARY KEY, x TEXT)")
+    cli(tmp_path, "pull")
+    for statement in change.split(";"):
+        rows(tmp_path, statement)
+    cli(tmp_path, "pull", "--update")
+    assert "Applied 2 migration(s)" in cli(tmp_path, "migrate")
+    assert "drift:       none" in cli(tmp_path, "doctor")
+    assert "Applied 2 migration(s)" in cli(tmp_path, "migrate", db="empty.db")
+    with sqlite3.connect(tmp_path / "empty.db") as db:
+        names = [n for (n,) in db.execute("SELECT name FROM sqlite_schema WHERE type = 'table'")]
+    assert [n for n in names if len(n) == 1] == left
+
+
+def test_pull_update_records_another_table_of_the_same_name(tmp_path: Path) -> None:
+    (tmp_path / "mizzle.toml").write_text(PULLS)
+    rows(tmp_path, "CREATE TABLE kv (k TEXT PRIMARY KEY) WITHOUT ROWID")
+    cli(tmp_path, "pull")
+    cli(tmp_path, "migrate")
+    rows(tmp_path, "DROP TABLE kv")
+    rows(tmp_path, "CREATE TABLE kv (name TEXT PRIMARY KEY) WITHOUT ROWID")
+    assert "Recorded" in cli(tmp_path, "pull", "--update")  # "has no columns to copy"
+    cli(tmp_path, "migrate")
+    assert "drift:       none" in cli(tmp_path, "doctor")
+    cli(tmp_path, "migrate", db="empty.db")

@@ -1719,7 +1719,7 @@ class _Writer:
             default = c["default"]
             # A string with a line end does not read back as SQL, but does as "text".
             plain = _STRING.fullmatch(default) if _TEXT_TYPE.fullmatch(c["type"]) else None
-            if plain and plain[2] and c["type"][:4] != "char":
+            if plain and plain[2] and not re.match(r"char(acter)?(\(|$)", c["type"]):
                 plain = None  # the cast from bpchar drops the spaces at the end
             if plain and not _fits(default):
                 value = plain[1].replace("''", "'")

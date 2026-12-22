@@ -530,3 +530,8 @@ def test_definition_sees_parens_opened_on_an_earlier_line() -> None:
     text = "enum b { x }\ntable t {\n  a int\n  b text\n  @@index(\n    a, b\n  )\n}\n"
     found = _definition(text, 5, 8)
     assert found and cast(dict[str, int], found["start"])["line"] == 3
+
+
+def test_completion_of_an_enum_type_after_an_open_backtick() -> None:
+    text = "enum `my role` {\n  a\n}\ntable t {\n  id int @id\n  d `|\n}\n"
+    assert complete_after(text)["my role"] == "my role`"

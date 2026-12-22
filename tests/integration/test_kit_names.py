@@ -504,3 +504,105 @@ async def test_a_temp_table_with_deferred_checks_and_an_on_connect_hook(
     )
     async with await Database.connect(kit_url, on_connect=hook) as db:
         assert len(await migrate(db, home / "migrations")) == 2
+
+
+_DEFERRABLE = "primary_key(cls.id, deferrable=True)"
+_REFERS = table("c", "x = integer()", config="foreign_key([cls.x], lambda: [T.id])")
+
+
+@pytest.mark.parametrize("command", ["generate", "push"])
+@pytest.mark.parametrize(
+    ("before", "after", "expected"),
+    [
+        # A foreign key cannot use the deferrable key: it needs the unique.
+        (
+            table("t", "id = integer().not_null()", config=_DEFERRABLE),
+            table("t", "id = integer().not_null()", config=f"{_DEFERRABLE}, unique(cls.id)")
+            + _REFERS,
+            ["t_id_key"],
+        ),
+        (  # the column becomes the key, and its unique gets another name
+            table("t", "id = integer().not_null()", config="unique(cls.id, name='u1')"),
+            table("t", ID, config="unique(cls.id, name='u2')"),
+            ["u2"],
+        ),
+        (  # the key column is made again
+            table("t", ID, "a = integer()", config="unique(cls.id, name='u')"),
+            table(
+                "t",
+                "id = integer().generated_always_as(sql('a + 1')).primary_key()",
+                "a = integer()",
+                config="unique(cls.id, name='u')",
+            ),
+            ["u"],
+        ),
+    ],
+)
+async def test_a_unique_that_the_key_needs_is_made(
+    home: Path,
+    kit_url: str,
+    capsys: Output,
+    command: str,
+    before: str,
+    after: str,
+    expected: list[str],
+) -> None:
+    for source in (before, after):
+        declare_python(home, source)
+        if command == "generate":
+            assert await cli("generate", "--allow-data-loss") == 0
+            await migrated(capsys)
+        else:
+            await pushed(capsys, "--allow-data-loss")
+    assert (await fetch_one(kit_url, _UNIQUES))[0] == expected
+    await assert_settled(capsys)
+
+
+async def test_pull_update_records_a_unique_on_the_primary_key(
+    home: Path, kit_url: str, capsys: Output
+) -> None:
+    # It said "Up to date", and doctor then reported drift for good.
+    await execute(kit_url, "CREATE TABLE t (id int PRIMARY KEY)")
+    assert await cli("pull") == 0
+    await migrated(capsys)
+    await execute(kit_url, "ALTER TABLE t ADD CONSTRAINT u UNIQUE (id)")
+    assert await cli("pull", "--update") == 0
+    assert "Recorded" in capsys.readouterr().out
+    await migrated(capsys)
+    assert "drift:       none" in await doctor(capsys)
+
+
+@pytest.mark.parametrize(
+    ("column", "config", "expected"),
+    [
+        ("a = integer().unique()", "unique(cls.a, name='x2')", ["t_a_key", "x2"]),
+        ("a = integer()", "unique(cls.a, name='x')", ["x"]),
+    ],
+)
+async def test_the_second_unique_of_a_column_that_an_older_version_left_out(
+    home: Path, kit_url: str, capsys: Output, column: str, config: str, expected: list[str]
+) -> None:
+    declare_python(home, table("t", ID, "a = integer().unique()", config="unique(cls.a, name='x')"))
+    assert await cli("generate") == 0
+    await migrated(capsys)
+    await execute(kit_url, "ALTER TABLE t DROP CONSTRAINT x")  # as an older version made it
+    declare_python(home, table("t", ID, column, config=config))
+    assert await cli("generate") == 0
+    await migrated(capsys)
+    assert (await fetch_one(kit_url, _UNIQUES))[0] == expected
+    assert "drift:       none" in await doctor(capsys)
+
+
+async def test_a_baseline_whose_table_a_later_record_drops(
+    home: Path, kit_url: str, capsys: Output
+) -> None:
+    # migrate said "the database has only part of it".
+    await execute(kit_url, "CREATE TABLE a (id int PRIMARY KEY); CREATE TABLE b (id int)")
+    assert await cli("pull") == 0
+    await execute(kit_url, "DROP TABLE a; ALTER TABLE b ADD c int")
+    assert await cli("pull", "--update") == 0
+    await migrated(capsys)
+    assert "drift:       none" in await doctor(capsys)
+    await emptied(kit_url)
+    await migrated(capsys)
+    assert "drift:       none" in await doctor(capsys)

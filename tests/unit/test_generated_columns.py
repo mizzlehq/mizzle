@@ -4,6 +4,7 @@ import copy
 import datetime as dt
 import enum
 import importlib.util
+import re
 import sys
 from pathlib import Path
 from typing import final, override
@@ -352,3 +353,35 @@ def test_tsvector_and_tsquery_columns_and_pull() -> None:
     source = render_schema_module(build_snapshot([Docs], dialect))
     assert "doc = tsvector()" in source and "q = tsquery()" in source
     assert "custom(" not in source
+
+
+class Color(enum.StrEnum):
+    RED = "red"
+
+
+def test_typegen_with_columns_named_as_types() -> None:
+    # In a class body, "datetime: datetime.datetime" hides the module for the next lines.
+    from mizzle.pg import array, jsonb, pg_enum, text, timestamp
+
+    class Events(Table, name="events"):
+        id = integer().primary_key()
+        datetime = timestamp()
+        int = integer()
+        list = array(text())
+        str = text()
+        Any = jsonb()
+        NotRequired = text()
+        Color = pg_enum(Color)
+
+    source = render_types_module([Events])
+    compile(source, "types.py", "exec")
+    row, insert = source.split("class EventsRow(TypedDict):\n")[1].split("class EventsInsert")
+    names = {line.partition(":")[0].strip() for line in row.splitlines() if ":" in line}
+    for body in (row, insert):
+        for line in body.splitlines():
+            if line.startswith("    "):
+                kind = line.partition(":")[2]
+                assert not names & set(re.findall(r"(?<!\.)\b\w+", kind)), line
+    assert "import datetime as datetime2\n" in source
+    assert "    datetime: datetime2.datetime | None\n" in source
+    assert "    NotRequired: NotRequired2[str2 | None]\n" in source

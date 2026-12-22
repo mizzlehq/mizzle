@@ -139,7 +139,10 @@ def trimmed(table: TableSnap) -> TableSnap:
     return table
 
 
-def plan(old: Snapshot, new: Snapshot, resolve: RenameResolver) -> list[Step]:
+def plan(
+    old: Snapshot, new: Snapshot, resolve: RenameResolver, *, pulled: bool = False
+) -> list[Step]:
+    """``pulled``: for a record of what another app did (``pull --update``)."""
     # Validate even when the only change would be an unsupported table option.
     create_statements(new)
     before = {t["name"]: trimmed(t) for t in old["tables"].values()}
@@ -188,6 +191,12 @@ def plan(old: Snapshot, new: Snapshot, resolve: RenameResolver) -> list[Step]:
             and all(right.get(n) == col for n, col in left.items())
             and all(can_append(col) for col in appended)
         )
+        if pulled and not any(n in left and "generated" not in c for n, c in right.items()):
+            # No column to copy: the other app made another table of this name.
+            drops.append(DropTable("main", name))
+            steps.append(CreateTable(desired))
+            indexes.extend(CreateIndex("main", target, i) for i in desired["indexes"].values())
+            continue
         if not simple:
             temporary = temporary_name(f"__mizzle_new_{target}", occupied)
             drops += [
@@ -231,8 +240,12 @@ def _conversion(ref: str, new: str, source: str, target: str) -> tuple[str, str]
         return ref, ""
     day = f"substr({ref}, 1, 10)"
     # date() moves February 30 to March (an old SQLite only with a modifier), and reads
-    # 'now' and numbers.
-    valid = f"date({day}, '+0 days') = {day} AND datetime({ref}) IS NOT NULL"
+    # 'now' and numbers. Every function here stops at a NUL character.
+    whole_text = f"instr({new}, char(0)) = 0"
+    valid = (
+        f"date({day}, '+0 days') = {day} AND datetime({ref}) IS NOT NULL "
+        f"AND instr({ref}, char(0)) = 0"
+    )
     if source == "BOOLEAN INTEGER" and target in ("TEXT", "JSON TEXT"):
         ref = f"CASE {ref} WHEN 1 THEN 'true' WHEN 0 THEN 'false' ELSE {ref} END"
     match target:
@@ -251,7 +264,7 @@ def _conversion(ref: str, new: str, source: str, target: str) -> tuple[str, str]
         case "TEXT":
             return ref, f"typeof({new}) = 'text'"
         case "JSON TEXT":
-            return ref, f"typeof({new}) = 'text' AND json_valid({new})"
+            return ref, f"typeof({new}) = 'text' AND json_valid({new}) AND {whole_text}"
         case "BLOB":
             return (
                 f"CASE typeof({ref}) WHEN 'text' THEN CAST({ref} AS BLOB) ELSE {ref} END",
@@ -261,7 +274,9 @@ def _conversion(ref: str, new: str, source: str, target: str) -> tuple[str, str]
             # A value with an offset is read as UTC, without its fraction: SQLite 3.46 rounds
             # 23:59:59.9995 to the next day.
             offset = f"substr(rtrim({ref}), -6)"
-            utc = f"ifnull(date(substr({ref}, 1, 19) || {offset}), date({ref}))"
+            # The modifier makes an old SQLite move 24:00 to the next day.
+            zero = "'+0 days'"
+            utc = f"ifnull(date(substr({ref}, 1, 19) || {offset}, {zero}), date({ref}, {zero}))"
             zoned = f"substr({ref}, 11) GLOB '*:*' AND {offset} GLOB '[-+][0-9][0-9]:[0-9][0-9]'"
             midnight = f"ltrim(substr({ref}, 11), ' T') LIKE '24:%'"  # it is of the next day
             date = (
@@ -287,7 +302,7 @@ def _conversion(ref: str, new: str, source: str, target: str) -> tuple[str, str]
                 f"THEN {whole} || CASE WHEN CAST({fraction} AS REAL) > 0 "
                 f"THEN substr({fraction} || '000000', 1, 7) ELSE '' END ELSE {ref} END",
                 f"datetime({seconds}, '+0 days') = {seconds} AND substr({new}, 12, 2) < '24' "
-                f"AND {new} > '0001' AND (length({new}) = 19 "
+                f"AND {new} > '0001' AND {whole_text} AND (length({new}) = 19 "
                 f"OR substr({new}, 20) GLOB '.{'[0-9]' * 6}')",
             )
         case _:
