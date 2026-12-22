@@ -5,77 +5,66 @@
 - Security: with Starlette before 1.0.1, a request with a crafted `Host` header could use
   a Studio that is open to the network without the password. A Studio on `localhost` was
   not affected. Until you update mizzle, update Starlette.
-- Fixed in Studio: an edit of a cell deleted its line breaks; the SQL console could show
-  values under the wrong column name; `COPY ... FROM STDIN` froze it; read-only mode on
-  PostgreSQL 15 could change large objects.
-- Fixed: SQLite migrations can add a column named `rowid`, which SQLite 3.54
-  refuses in `ADD COLUMN`.
-- Fixed: a SQLite column changed to `timestamp()` could lose a value it could not read.
-- Fixed: a SQLite migration that breaks a view or trigger is refused, also for
-  `DROP TABLE` and `ADD COLUMN`.
-- Fixed: a column named `list` made a schema file that Python 3.12 and 3.13 could not load.
-- Fixed: a carriage return in a default was lost in a migration file.
-- Fixed: a datetime compared with `current_date()` or another date expression lost its
-  time; it is refused now, as next to a date column.
-- Fixed: `date_trunc()` of a date column refused a datetime.
-- Fixed: large SQLite seed files with many semicolons in text were slow.
-- Fixed: `pull` changed the meaning of `ARRAY[a, b]` over array columns, so a pulled view
-  could return wrong rows. If you pulled such a view with 0.4.3, pull it again.
-- Fixed: settings from `on_connect` were lost after the first migration, and a `SET` in one
-  seed file did not reach the next.
-- Fixed: `pull` keeps the schema of an operator class (`ext.gin_trgm_ops`).
-- Fixed: `reset` with deferred foreign keys.
-- Fixed on SQLite: `CASE`, `coalesce()`, `greatest()`, `least()`, `nullif()`, `IN` and
-  `UNION` with mixed types (date with timestamp, integer with float) could give wrong rows
-  or store a wrong value.
-- Fixed on SQLite: `sqrt()`, `exp()`, `ln()`, `log()` and `power()` stored fractions in
-  integer columns; `avg()` of an interval gives a `timedelta`.
-- Fixed: a sum of about 20 columns took seconds to compile, and so did a `case_()` with
-  hundreds of branches.
-- Two PostgreSQL tables, indexes, keys or enums that need the same name are now an error
-  before the migration is made.
-- Fixed: a cancelled `copy_to()` could make the next query on that connection fail, and one
-  that timed out could wait 5 s and lose the transaction.
-- Fixed: `COPY ... FROM STDIN` as plain SQL hung; it is an error now.
+
+Changes to know about:
+
+- The first `generate` on SQLite can rebuild a table or index whose expression mixes dates
+  and timestamps, or integers and floats.
+- If `push` makes the same change each time after the update, run `mizzle pull --update`
+  once. This can occur when the role's `search_path` starts with a schema other than
+  `public` and both schemas have a table or enum of the same name.
+- If you pulled a view with `ARRAY[a, b]` over array columns with 0.4.3, pull it again: its
+  meaning was changed.
+- New errors in place of wrong results: a datetime compared with a date expression, two
+  PostgreSQL items that need the same name, `COPY ... FROM STDIN` as plain SQL, and a `host`
+  or `port` option next to a host in the database URL.
 - With several hosts, each host gets the whole `connect_timeout`. An `on_connect` hook has
   30 s.
-- `sslrootcert=system` works, and a missing certificate file is named in the error.
-- Fixed: a migration file could hide a `COMMIT` after a function with a `BEGIN ATOMIC` body.
-- Fixed: a list given to a placeholder next to a computed date lost the time of its
-  datetimes, so `in_()` matched the wrong rows.
-- Fixed: `GROUP BY` and `DISTINCT ON` of an expression with a placeholder.
-- Fixed on SQLite: `pull` of names with an emoji; `reset` said "Applied" for migrations it
-  rolled back; a table that stops being `STRICT` asks before `ANY` columns change text.
-- Fixed: a savepoint in a `copy_to()` callback failed, and context variables were lost there.
+
+Queries:
+
+- Fixed on SQLite: `CASE`, `coalesce()`, `greatest()`, `least()`, `nullif()`, `IN` and
+  `UNION` with mixed types (date with timestamp, integer with float) could give wrong rows
+  or store a wrong value. `sqrt()`, `power()` and co stored fractions in integer columns.
+- Fixed: `in_()` with a list for a placeholder next to a computed date matched wrong rows.
+- Fixed: `GROUP BY`, `DISTINCT` and `DISTINCT ON` of an expression with a placeholder or raw
+  SQL.
+- A date or number next to a `func[datetime](...)` or `func[float](...)` has the type
+  PostgreSQL gives it.
+- Fixed: a sum of about 20 columns, or a `case_()` with hundreds of branches, took seconds
+  to compile.
+
+Connections:
+
+- Fixed: a cancelled `copy_to()` could break the next query on its connection, and one that
+  timed out could wait or lose its transaction.
+- Fixed: `listen()` read with short timeouts did not notice a dead connection.
 - Fixed: when no host fits `target_session_attrs`, `listen()` connects again and a replica
   read goes to the primary.
+- `sslrootcert=system` works, and a missing certificate file is named in the error.
+
+Migrations:
+
+- Fixed: a `COMMIT` after a function with a `BEGIN ATOMIC` body was not seen.
 - Fixed: `pull` and `generate` do not depend on the date, interval and float settings of the
   server, and keep the schema of names outside `public`.
 - Fixed: two uniques on the same columns, and names that clash with a serial's sequence or a
   `NOT NULL` of PostgreSQL 18.
-- `mizzle format - --check` works.
-- Fixed: a `UNION` inside a grouped query, sorted by the text of a group key, could give
-  wrong rows.
-- A date or number next to a `func[datetime](...)` or `func[float](...)` has the type
-  PostgreSQL gives it, so a datetime or float compared with it is no error any more.
-- Fixed: raw SQL in `GROUP BY`, used again in `HAVING` or a cast.
-- Fixed on SQLite: a byte order mark in the middle of a migration, seed or raw statement hid
-  the statement after it from the safety checks.
-- Fixed: a SQLite default with a CRLF line end is written as `char(13, 10)`, so `pull`,
-  `generate` and `squash` work with it.
-- Fixed on SQLite: old rows with a broken foreign key stopped a change of the primary key.
-- Fixed: `listen()` read with short timeouts did not notice a dead connection, and
-  `copy_to()` to a file that hangs ignored its timeout.
-- A `host` or `port` option next to a host in the database URL is an error; it was ignored.
-- Fixed in Studio: two Studios at once lost each other's history and saved queries; the last
-  digits of floats could be missing; Enter in a Japanese, Chinese or Korean input saved the
-  cell too early.
-- `index(...).with_()` accepts every option name.
-- If `push` makes the same change each time after the update, run `mizzle pull --update`
-  once. This can occur when the role's `search_path` starts with a schema other than
-  `public` and both schemas have a table or enum of the same name.
-- After the update, the first `generate` on SQLite can rebuild a table or index whose
-  expression mixes dates and timestamps, or integers and floats.
+- Fixed: `reset` with deferred foreign keys, and settings from `on_connect` that were lost
+  after the first migration.
+- Fixed on SQLite: a column changed to `timestamp()` could lose a value it could not read; a
+  migration that breaks a view or trigger is refused; a carriage return in a default was
+  lost; a column can be named `rowid`; old rows with a broken foreign key no longer stop a
+  change of the primary key.
+- Fixed: a column named `list` made a schema file that Python 3.12 and 3.13 could not load.
+- `mizzle format - --check` works, and `format -` always writes UTF-8.
+
+Studio:
+
+- Fixed: an edit of a cell deleted its line breaks; the SQL console could show values under
+  the wrong column name; read-only mode on PostgreSQL 15 could change large objects.
+- Fixed: two Studios at once lost each other's history and saved queries; the last digits of
+  floats could be missing; Enter in a Japanese, Chinese or Korean input saved the cell.
 
 ## 0.4.3
 
