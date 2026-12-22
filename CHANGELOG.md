@@ -11,6 +11,25 @@
 - Studio keeps the queries of the session when it cannot write its state file.
 - Studio's "contains" filter uses the collation of the column again.
 - A date mixed with a nested datetime expression is no longer read as a date.
+- SQLite: a date next to a value of an unknown type, such as a `DATETIME` column of another
+  app, is compared with its time again.
+- SQLite: relations with more than 100 columns work in versions before 3.47.
+- `with_timeout()` also covers `BEGIN` and `COMMIT`.
+- `listen()` reconnects when it is read with short timeouts. `notify(channel, None)` sends
+  `null`.
+- A cancel in one `after_commit` or `after_rollback` hook no longer skips the later hooks.
+- `copy_to()` to an unbuffered file writes all of the data.
+- PostgreSQL migrations: a `UNIQUE` next to a deferrable primary key is made, and so is the
+  second `UNIQUE` of a column in a database that an older version made.
+- `pull --update` records a new `UNIQUE` on the primary key, and a SQLite table that was
+  replaced by another of the same name.
+- `migrate` works after `pull` and `pull --update` when the first pull was not recorded yet.
+- A `pull` that fails writes no file.
+- SQLite: a change from `text()` to a date, timestamp or JSON type refuses text with a NUL
+  character.
+- `mizzle typegen` output passes type checkers when a column is named like a type.
+- Studio: two Studios on one project keep each other's saved queries, and `VACUUM` works in
+  the SQLite console.
 
 ## 0.4.4
 
