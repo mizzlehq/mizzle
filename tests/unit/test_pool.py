@@ -1,31 +1,24 @@
 """mizzle's connection pool, with fake connections: races that need exact timing."""
 
 import asyncio
-from typing import cast
+from collections.abc import Awaitable
 
-import asyncpg
-
-from mizzle.dialects.postgres.pool import Pool
-
-
-class _Protocol:
-    queries_count = 0
-
-    def _is_cancelling(self) -> bool:
-        return False
+from mizzle.dialects.pool import Pool
 
 
 class FakeConnection:
     def __init__(self, n: int) -> None:
         self.n = n
         self.closed = False
-        self._protocol = _Protocol()
 
     def is_closed(self) -> bool:
         return self.closed
 
-    async def _reset(self) -> None:
-        pass
+    def worn_out(self) -> bool:
+        return False
+
+    def ending(self) -> Awaitable[None] | None:
+        return None
 
     def terminate(self) -> None:
         self.closed = True
@@ -36,15 +29,15 @@ class FakeConnection:
 
 def fake_pool(
     *, max_size: int = 1, reset_gate: asyncio.Event | None = None, max_idle: float = 0
-) -> tuple[Pool, list[FakeConnection]]:
+) -> tuple[Pool[FakeConnection], list[FakeConnection]]:
     opened: list[FakeConnection] = []
 
-    async def connect() -> asyncpg.Connection:
+    async def connect() -> FakeConnection:
         conn = FakeConnection(len(opened))
         opened.append(conn)
-        return cast(asyncpg.Connection, cast(object, conn))
+        return conn
 
-    async def reset(_conn: asyncpg.Connection) -> None:
+    async def reset(_conn: FakeConnection) -> None:
         if reset_gate is not None:
             await reset_gate.wait()
 
@@ -78,7 +71,7 @@ async def test_expire_during_a_handoff_replaces_the_connection() -> None:
     await pool.release(conn, generation)  # handed straight to the waiter
     pool.expire()  # before the waiter runs
     got, got_generation = await waiting
-    assert cast(object, got) is not cast(object, conn)
+    assert got is not conn
     assert opened[0].closed
     await pool.release(got, got_generation)
     assert pool.idle_size() == 1 and pool.size() == 1
@@ -137,4 +130,4 @@ async def test_a_woken_waiter_takes_an_idle_connection() -> None:
     opened[0].closed = True
     await asyncio.gather(pool.release(*lost), pool.release(*kept))
     conn, _ = await waiting
-    assert cast(object, conn) is opened[1] and len(opened) == 2
+    assert conn is opened[1] and len(opened) == 2

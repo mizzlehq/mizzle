@@ -718,7 +718,7 @@ async def test_a_failed_acquire_keeps_the_pool(
     import asyncpg
 
     from mizzle import ConnectionError as DbConnectionError
-    from mizzle.dialects.postgres.pool import Pool
+    from mizzle.dialects.pool import Pool
 
     async with await Database.connect(pg_url, schema=[Users, Posts], pool_size=2) as db:
         [before] = await db.execute(sql("SELECT pg_backend_pid() AS pid"))

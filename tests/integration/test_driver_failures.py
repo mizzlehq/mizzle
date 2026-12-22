@@ -24,8 +24,8 @@ from mizzle import (
     eq,
     sql,
 )
+from mizzle.dialects import pool as pool_module
 from mizzle.dialects.postgres import driver as driver_module
-from mizzle.dialects.postgres import pool as pool_module
 from mizzle.dialects.postgres.driver import PostgresConnection, PostgresDriver
 from mizzle.pg import integer, pg_enum, text
 

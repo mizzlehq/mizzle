@@ -62,7 +62,7 @@ from mizzle.dialects.base import (
     Reconnected,
     ResetMode,
 )
-from mizzle.dialects.postgres.pool import ANSWER_TIMEOUT, CANCEL_WAIT, Pool
+from mizzle.dialects.pool import ANSWER_TIMEOUT, CANCEL_WAIT, MAX_QUERIES, Pool, PoolError
 from mizzle.dialects.postgres.types import encode_json, timetz_seconds
 
 log = logging.getLogger("mizzle")
@@ -1236,6 +1236,15 @@ class _PoolConnection(asyncpg.Connection):
     def set_reset_mode(self, mode: ResetMode) -> None:
         self._mizzle_reset_mode = mode
 
+    def worn_out(self) -> bool:
+        protocol = self._protocol  # type: ignore[attr-defined]
+        return cast(bool, protocol.queries_count >= MAX_QUERIES or protocol._is_cancelling())
+
+    def ending(self) -> Awaitable[None] | None:
+        if not _is_cancelling(self):
+            return None
+        return cast(Awaitable[None], self._protocol._wait_for_cancellation())  # type: ignore[attr-defined]
+
     async def _cancel(self, *waiters: object) -> None:  # pyright: ignore[reportUnusedFunction]
         """asyncpg's limit for the cancel request is the query timeout: with a short one it
         gave up before a distant server got the request, and the statement went on."""
@@ -1263,6 +1272,13 @@ class _PoolConnection(asyncpg.Connection):
         except TimeoutError:
             self.terminate()
             raise
+
+    async def clean(self) -> None:
+        """For the next user. First asyncpg's own cleanup, as its pool runs it: drops the
+        listeners a user added (a log listener heard the next user's notices) and rolls back
+        an open transaction."""
+        await self._reset()
+        await self.reset_session()
 
     async def reset_session(self) -> None:
         """Undo session state, then re-apply the ``on_connect`` hook.
@@ -1297,11 +1313,6 @@ class _PoolConnection(asyncpg.Connection):
         """The ``on_connect`` hook again, after a ``RESET ALL``."""
         if (hook := self._mizzle_on_connect) is not None:
             await _run_hook(hook, self)
-
-
-async def _reset_connection(conn: asyncpg.Connection) -> None:
-    if isinstance(conn, _PoolConnection):
-        await conn.reset_session()
 
 
 # SQLSTATE classes and codes that a retry cannot fix: bad credentials, no such database, a
@@ -1400,13 +1411,13 @@ class _Acquire:
     and is cheaper than an ``@asynccontextmanager`` generator."""
 
     __slots__ = ("_conn", "_driver", "_generation", "_pool", "_wrapper")
-    _pool: Pool
+    _pool: Pool[_PoolConnection]
     _driver: PostgresDriver
     _conn: _PoolConnection | None
     _generation: int
     _wrapper: PostgresConnection | None
 
-    def __init__(self, pool: Pool, driver: PostgresDriver) -> None:
+    def __init__(self, pool: Pool[_PoolConnection], driver: PostgresDriver) -> None:
         self._pool = pool
         self._driver = driver
         self._conn = None
@@ -1435,13 +1446,13 @@ class _Acquire:
             except DbConnectionError as failed:  # a new connection could not be opened
                 failed.lost = False  # the pooled connections are fine (C12)
                 raise
-            except asyncpg.InterfaceError as exc:
-                # InterfaceError: "pool is closed", for a view kept after Database.close() (C18).
+            except (PoolError, asyncpg.InterfaceError) as exc:
+                # PoolError: "pool is closed", for a view kept after Database.close() (C18).
                 error = DbConnectionError(f"could not acquire a connection: {exc}")
                 error.lost = False
                 raise error from exc
         conn, self._generation = taken
-        self._conn = cast(_PoolConnection, conn)
+        self._conn = conn
         self._driver.last_acquire_ms = (time.perf_counter() - start) * 1000
         self._wrapper = PostgresConnection(conn)
         return self._wrapper
@@ -2014,14 +2025,14 @@ class _Listener[T]:
 
 
 class PostgresDriver:
-    _pool: Pool
+    _pool: Pool[_PoolConnection]
     acquire_timeout: float | None
     last_acquire_ms: float
     _connect_one: Callable[[str | None], Awaitable[tuple[asyncpg.Connection, float | None]]] | None
 
     def __init__(
         self,
-        pool: Pool,
+        pool: Pool[_PoolConnection],
         acquire_timeout: float | None = 30.0,
         connect_one: Callable[[str | None], Awaitable[tuple[asyncpg.Connection, float | None]]]
         | None = None,
@@ -2060,7 +2071,7 @@ class PostgresDriver:
             if on_connect is not None:
                 await _run_hook(on_connect, conn)
 
-        async def open_pooled() -> asyncpg.Connection:
+        async def open_pooled() -> _PoolConnection:
             conn = await _connect(
                 url,
                 timeout=open_timeout,
@@ -2074,14 +2085,14 @@ class PostgresDriver:
             except BaseException:
                 conn.terminate()
                 raise
-            return conn
+            return cast(_PoolConnection, conn)
 
         url, open_timeout = _prepare_url(url, connect_timeout)
         # Ours, not asyncpg's: see pool.py. Its reset runs only when needed ("auto", after
         # a dirty statement) or every time ("always"), and re-runs on_connect.
         pool = Pool(
             open_pooled,
-            _reset_connection,
+            _PoolConnection.clean,
             min_size=pool_min_size,
             max_size=pool_size,
             max_idle=max_idle,
@@ -2130,13 +2141,13 @@ class PostgresDriver:
         """Raise the error of ``close()`` in the wrong event loop, before anything changes."""
         try:
             self._pool.check_loop()
-        except asyncpg.InterfaceError as exc:
+        except PoolError as exc:
             raise DbConnectionError(f"could not close the pool: {exc}") from exc
 
     async def close(self) -> None:
         try:
             await self._pool.close()
-        except asyncpg.InterfaceError as exc:  # called in another event loop
+        except PoolError as exc:  # called in another event loop
             raise DbConnectionError(f"could not close the pool: {exc}") from exc
 
     async def expire_connections(self) -> None:
