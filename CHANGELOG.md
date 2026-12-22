@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+- SQLite before 3.39: `migrate`, `push` and `reset` work again. In 0.4.4 they stopped with
+  "a GROUP BY clause is required before HAVING".
+- Old SQLite versions: a change from `text()` to `date()` or `timestamp()` refuses a date such
+  as February 30 there too.
+- PostgreSQL: a renamed `UNIQUE` on the columns of the primary key was dropped and not made
+  again.
+- Studio keeps the queries of the session when it cannot write its state file.
+- Studio's "contains" filter uses the collation of the column again.
+- A date mixed with a nested datetime expression is no longer read as a date.
+
 ## 0.4.4
 
 - Security: with Starlette before 1.0.1, a request with a crafted `Host` header could use
