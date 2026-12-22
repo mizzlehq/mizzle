@@ -77,6 +77,7 @@ nav:
   - All features: features.md
   - Guide:
       - SQLite: guide/sqlite.md
+      - MySQL (experimental): guide/mysql.md
       - Schema: guide/schema.md
       - Schema language: guide/schema-language.md
       - Queries: guide/queries.md

@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- MySQL 8.4 and later, experimental: queries, relations, transactions and `create_all()`. Install
+  `mizzle[mysql]`. Migrations and Studio do not work with MySQL yet.
+- `OpenTelemetryTracer` gives the right database name for SQLite.
+
 ## 0.4.5
 
 - SQLite before 3.39: `migrate`, `push` and `reset` work again. In 0.4.4 they stopped with
