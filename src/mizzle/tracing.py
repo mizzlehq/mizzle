@@ -15,9 +15,10 @@ context managers yielding your span object.
 
 from __future__ import annotations
 
+import copy
 from collections.abc import Generator, Mapping
 from contextlib import AbstractContextManager, contextmanager
-from typing import Protocol
+from typing import Protocol, Self
 
 from mizzle.dialects.base import IsolationLevel
 
@@ -58,16 +59,23 @@ class OpenTelemetryTracer:
     """
 
     _tracer: SpanTracer
+    _system: str = "postgresql"
 
     def __init__(self, tracer: SpanTracer) -> None:
         self._tracer = tracer
+
+    def for_system(self, system: str) -> Self:
+        """The same tracer for another database: "postgresql", "sqlite" or "mysql"."""
+        tracer = copy.copy(self)  # also of a subclass
+        tracer._system = system
+        return tracer
 
     @contextmanager
     def statement(
         self, sql: str, params: tuple[object, ...] | None, tags: Mapping[str, object]
     ) -> Generator[object]:
         with self._tracer.start_as_current_span("db.statement") as span:
-            span.set_attribute("db.system", "postgresql")
+            span.set_attribute("db.system", self._system)
             span.set_attribute("db.statement", sql)
             if params is not None:
                 span.set_attribute("db.statement.parameters", str(params))

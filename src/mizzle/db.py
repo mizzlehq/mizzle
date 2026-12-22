@@ -70,7 +70,7 @@ from mizzle.dialects.mysql.driver import MySQLDriver
 from mizzle.dialects.postgres import PostgresDialect
 from mizzle.dialects.postgres.driver import PostgresDriver
 from mizzle.dialects.postgres.types import CustomColumn
-from mizzle.tracing import Tracer
+from mizzle.tracing import OpenTelemetryTracer, Tracer
 
 log = logging.getLogger("mizzle")
 # Seconds a replica that failed to give a connection is skipped.
@@ -306,6 +306,8 @@ class Session(QueryBuilder):
         self._logger = logger
         self._log_params = log_params
         self._slow_query_ms = slow_query_ms
+        if isinstance(tracer, OpenTelemetryTracer):
+            tracer = tracer.for_system(self._dialect.name)
         self._tracer = tracer
         self._tags = dict(tags) if tags else {}
         self._conn = connection

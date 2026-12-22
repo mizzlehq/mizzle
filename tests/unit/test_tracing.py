@@ -1,8 +1,10 @@
 """Tracing: the OpenTelemetry adapter sets span attributes."""
 
-from collections.abc import Generator
+from collections.abc import Generator, Mapping
 from contextlib import contextmanager
+from typing import override
 
+from mizzle import Database, sql
 from mizzle.tracing import OpenTelemetryTracer
 
 
@@ -43,3 +45,28 @@ def test_opentelemetry_tracer_sets_attributes() -> None:
     }
     assert otel.spans[1] == ("db.transaction", otel.spans[1][1])
     assert otel.spans[1][1].attributes == {"db.transaction.isolation": "serializable"}
+
+
+async def test_the_span_names_the_database() -> None:
+    otel = FakeOtelTracer()
+    tracer = OpenTelemetryTracer(otel)
+    async with await Database.connect("sqlite:///:memory:", tracer=tracer) as db:
+        await db.execute(sql("SELECT 1"))
+    assert otel.spans[0][1].attributes["db.system"] == "sqlite"
+
+
+async def test_a_subclass_of_the_tracer_is_kept() -> None:
+    class Quiet(OpenTelemetryTracer):
+        @contextmanager
+        @override
+        def statement(
+            self, sql: str, params: tuple[object, ...] | None, tags: Mapping[str, object]
+        ) -> Generator[object]:
+            with super().statement("hidden", None, tags) as span:
+                yield span
+
+    otel = FakeOtelTracer()
+    async with await Database.connect("sqlite:///:memory:", tracer=Quiet(otel)) as db:
+        await db.execute(sql("SELECT 1"))
+    attributes = otel.spans[0][1].attributes
+    assert (attributes["db.statement"], attributes["db.system"]) == ("hidden", "sqlite")
