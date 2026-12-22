@@ -218,6 +218,9 @@ the problems a migration adds: rows that already referred to a missing row stay 
 they are, unless the migration changes or renames the columns of that foreign key.
 Allow space for the copy and take a backup before changing a populated database.
 
+In SQLite, a subquery in `returning()` that reads the changed table sees the new rows;
+PostgreSQL shows it the rows from before the statement.
+
 When a column changes type, the generated SQL converts the values whose meaning is clear:
 `'5'` to an integer, `'true'` to a boolean, `true` to the text `'true'`, text to the bytes of a
 blob, a timestamp to its date, a date to midnight, and ISO 8601 text to a date or timestamp. A

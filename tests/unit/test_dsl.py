@@ -467,7 +467,7 @@ def test_the_format_command(
     assert main(["format", str(messy), str(tidy)]) == 0
     assert messy.read_text() == MESSY_FORMATTED
     assert main(["format", "--check", str(messy)]) == 0
-    monkeypatch.setattr("sys.stdin", io.StringIO(MESSY))
+    monkeypatch.setattr("sys.stdin", io.TextIOWrapper(io.BytesIO(MESSY.encode())))
     capsys.readouterr()
     assert main(["format", "-"]) == 0
     assert capsys.readouterr().out == MESSY_FORMATTED
@@ -1527,3 +1527,44 @@ def test_a_broken_operator_class_name_is_refused(ops: str) -> None:
 def test_only_operator_classes_take_a_schema() -> None:
     with pytest.raises(SchemaError):
         to_snapshot("table t {\n  a text\n  @@rls\n  @@policy(p) @to(a.b) @using(true)\n}")
+
+
+@pytest.mark.parametrize(
+    ("source", "line"),
+    [
+        ("enum users { a }\n\ntable users {\n a int\n}\n", 3),
+        ("table users {\n users int\n}\ntable b {\n a int\n @@index(a) @name(users)\n}\n", 6),
+        ("table a {\n x int @id\n}\ntable b {\n x int\n @@unique(x) @name(a_pkey)\n}\n", 6),
+        ("table a_b {\n c int @unique\n}\ntable a {\n b_c int @unique\n}\n", 4),
+    ],
+)
+def test_a_name_used_twice_has_a_line(source: str, line: int) -> None:
+    with pytest.raises(SchemaError, match=rf"f\.mizzle:{line}: .* both named"):
+        to_snapshot(source, "f.mizzle")
+
+
+@pytest.mark.parametrize("dialect", ["postgresql", "sqlite"])
+def test_a_line_end_in_the_default_of_a_varchar(dialect: str) -> None:
+    source = 'table t {\n  id int @id\n  a varchar(20) @default("it\'s\\nb")\n}\n'
+    if dialect == "sqlite":
+        source = source.replace("varchar(20)", "`VARCHAR(20)`")
+    snapshot = to_snapshot(source, dialect=dialect)
+    written = to_mizzle(snapshot)
+    assert '@default("it\'s\\nb")' in written
+    assert to_snapshot(written, dialect=dialect)["tables"] == snapshot["tables"]
+
+
+def test_format_of_stdin(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from mizzle.kit.cli import main
+
+    def run(data: bytes, *args: str) -> int:
+        monkeypatch.setattr("sys.stdin", io.TextIOWrapper(io.BytesIO(data)))
+        return main(["format", "-", *args])
+
+    assert run(b"table t {\n a int\n}\n", "--check") == 1
+    assert capsys.readouterr().out == "Would format stdin.mizzle\n"
+    assert run(b"table t {\n  a int\n}\n", "--check") == 0
+    assert run(b"\xff") == 1
+    assert "stdin.mizzle: a .mizzle file must be UTF-8" in capsys.readouterr().err

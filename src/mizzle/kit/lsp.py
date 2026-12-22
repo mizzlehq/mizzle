@@ -448,6 +448,23 @@ def _items(labels: Iterable[str], kind: int) -> list[Json]:
 
 
 def _completion(text: str, line: int, character: int) -> list[Json]:
+    items = _completions(text, line, character)
+    lines = _normalize_lines(text).split("\n")
+    if not items or not 0 <= line < len(lines):
+        return items
+    src = lines[line].encode("utf-16-le")
+    before = src[: character * 2].decode("utf-16-le", errors="ignore")
+    if not re.search(r"`\w*$", before):
+        return items
+    # The name is opened by a backtick already: only close it.
+    end = "" if src[character * 2 :].decode("utf-16-le", errors="ignore").startswith("`") else "`"
+    for item in items:
+        written = str(item.get("insertText", item["label"]))
+        item["insertText"] = written.removeprefix("`").removesuffix("`") + end
+    return items
+
+
+def _completions(text: str, line: int, character: int) -> list[Json]:
     from mizzle.kit import dsl
 
     lines = _normalize_lines(text).split("\n")

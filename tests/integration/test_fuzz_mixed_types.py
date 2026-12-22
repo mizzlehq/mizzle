@@ -25,6 +25,7 @@ from mizzle import (
     case_,
     ceil,
     coalesce,
+    concat,
     count,
     eq,
     excluded,
@@ -45,6 +46,7 @@ from mizzle import (
     placeholder,
     power,
     sign,
+    sql,
     sqrt,
 )
 from mizzle import cast as sql_cast
@@ -379,6 +381,12 @@ async def db(request: pytest.FixtureRequest) -> AsyncGenerator[Database]:
         )
         yield database
         await run_ddl(database, "DROP TABLE fuzz_mixed")
+
+
+async def test_concat_of_a_boolean(db: Database) -> None:
+    t = table_of(db)
+    texts = db.select(concat("a:", gt(t.a, 0), sql("NULL"))).from_(t).order_by(t.id)
+    assert await texts == [("a:t",), ("a:f",)]
 
 
 async def test_union_in_a_cte_has_the_common_type(db: Database) -> None:

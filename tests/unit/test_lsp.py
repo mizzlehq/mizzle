@@ -203,6 +203,20 @@ def complete(line: str) -> set[str]:
     return {cast(str, item["label"]) for item in items}
 
 
+def test_completion_after_an_open_backtick() -> None:
+    for rest, end in (("", "`"), ("`", "")):
+        text = f"table `Odd T` {{\n  id int @id\n}}\ntable a {{\n  x int -> `Odd{rest}\n}}\n"
+        position = {"line": 4, "character": len("  x int -> `Odd")}
+        request = {"textDocument": {"uri": URI}, "position": position}
+        _, got = session(
+            opened(text), {"id": 1, "method": "textDocument/completion", "params": request}
+        )
+        items = cast(list[dict[str, object]], got[-1]["result"])
+        written = {item["label"]: item.get("insertText", item["label"]) for item in items}
+        assert written["Odd T"] == f"Odd T{end}"  # the backtick before it stays
+        assert written["a"] == f"a{end}"
+
+
 def test_completion() -> None:
     types = complete("  title |")
     assert {"bigint", "integer", "text", "timestamptz", "jsonb", "uuid", "role"} <= types

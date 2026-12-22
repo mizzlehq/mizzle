@@ -658,6 +658,21 @@ class _Builder:
                     found.append((key, self.error(c.line, f"{key}.{_name(c.name)}{rest}")))
         if found:  # two tables in two schemas: the one being built
             return next((e for key, e in found if key == self.building), found[0][1])
+        if m := re.search(r" and (?:.* of )?(.*) are both named ['\"](.*)['\"] in schema", message):
+            owner, name = m.groups()
+            tables = [(s.name, s.line) for s in self.specs.values()]
+            given = [
+                (_string(d.attrs["name"], self.path, d.line, "@name"), d.line)
+                for s in self.specs.values()
+                for d in s.directives
+                if "name" in d.attrs
+            ]
+            enums = [(n, line) for _, n, _, line in self.parsed.enums.values()]
+            lines = [at for n, at in (*tables, *given, *enums) if n == name]
+            if owner not in (name, "an enum type"):  # an index or key, maybe with a made-up name
+                lines = lines if any(n == name for n, _ in given) else []
+                lines = lines or [at for n, at in tables if n == owner]
+            return self.error(max(lines), message) if lines else exc
         if m := re.match(r"index '(.*?)'", message):
             found_at = self.index_lines.get((self.building, m.group(1)))
             return exc if found_at is None else self.error(found_at, message)
@@ -1443,8 +1458,8 @@ _TYPE_NAMES = [
     (r"bit varying(\(\d+\))?", r"varbit\1"),
 ]
 _PLAIN = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
-_TEXT_TYPES = ("text", "TEXT", "character varying")
-_STRING = re.compile(r"'((?:[^']|'')*)'(?:::(?:text|character varying))?")
+_TEXT_TYPE = re.compile(r"(?:text|(?:var)?char|character(?: varying)?)(?:\(\d+\))?", re.IGNORECASE)
+_STRING = re.compile(r"'((?:[^']|'')*)'(?:::(?:text|character varying|bpchar))?")
 
 
 def _fits(sql_text: str) -> bool:
@@ -1694,7 +1709,7 @@ class _Writer:
         if c["default"] is not None:
             default = c["default"]
             # A string with a line end does not read back as SQL, but does as "text".
-            plain = _STRING.fullmatch(default) if c["type"] in _TEXT_TYPES else None
+            plain = _STRING.fullmatch(default) if _TEXT_TYPE.fullmatch(c["type"]) else None
             if plain and not _fits(default):
                 value = plain[1].replace("''", "'")
                 attrs.append(f"@default({_text(value)})") if self.ok(value, text=True) else None

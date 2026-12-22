@@ -1144,12 +1144,13 @@ def _schema_dialect(args: Args) -> str:
     return config.dialect_name if config else "postgresql"
 
 
-def _read_mizzle(path: Path) -> str:
-    """The file with its own line ends."""
+def _read_mizzle(path: Path | None) -> str:
+    """The file, or stdin, with its own line ends."""
     try:
-        return path.read_bytes().decode()
+        return (sys.stdin.buffer.read() if path is None else path.read_bytes()).decode()
     except UnicodeDecodeError:
-        raise MigrationError(f"{path}: a .mizzle file must be UTF-8") from None
+        name = path or "stdin.mizzle"
+        raise MigrationError(f"{name}: a .mizzle file must be UTF-8") from None
 
 
 def cmd_schema(args: Args) -> int:
@@ -1175,9 +1176,14 @@ def cmd_format(args: Args) -> int:
     from mizzle.kit.dsl import format_mizzle
 
     if args.files == ["-"]:  # stdin to stdout, for editors
-        sys.stdout.write(
-            format_mizzle(sys.stdin.read(), "stdin.mizzle", dialect=_schema_dialect(args))
-        )
+        text = _read_mizzle(None)
+        lines = text.replace("\r\n", "\n").replace("\r", "\n")
+        formatted = format_mizzle(lines, "stdin.mizzle", dialect=_schema_dialect(args))
+        if args.check:
+            if formatted != text:
+                print("Would format stdin.mizzle")
+            return int(formatted != text)
+        sys.stdout.write(formatted)
         return 0
     changed: list[str] = []
     for name in args.files:

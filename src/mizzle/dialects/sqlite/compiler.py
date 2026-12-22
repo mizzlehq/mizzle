@@ -588,7 +588,14 @@ class SQLiteCompiler(Compiler):
             return f"(substr({text}, 1, length({prefix})) = {prefix})"
         if node.name == "concat":
             # Also works before SQLite 3.44, including NULL arguments.
-            parts = [f"coalesce(CAST({self.scalar(a)} AS TEXT), '')" for a in node.args]
+            # A boolean is written as PostgreSQL does.
+            texts = [
+                f"CASE {self.scalar(a)} WHEN 1 THEN 't' WHEN 0 THEN 'f' END"
+                if value_kind(a) == "bool"
+                else f"CAST({self.scalar(a)} AS TEXT)"
+                for a in node.args
+            ]
+            parts = [f"coalesce({text}, '')" for text in texts]
             return "(" + " || ".join(parts) + ")"
         json_args = value_kind(next(iter(node.args), node)) == "json"
         if node.name == "nullif" and not (json_args and self.inline_literals):

@@ -40,6 +40,15 @@
 - With several hosts, each host gets the whole `connect_timeout`. An `on_connect` hook has
   30 s.
 - `sslrootcert=system` works, and a missing certificate file is named in the error.
+- Fixed: a migration file could hide a `COMMIT` after a function with a `BEGIN ATOMIC` body.
+- Fixed: a list given to a placeholder next to a computed date lost the time of its
+  datetimes, so `in_()` matched the wrong rows.
+- Fixed: `GROUP BY` and `DISTINCT ON` of an expression with a placeholder.
+- Fixed on SQLite: `pull` of names with an emoji; `reset` said "Applied" for migrations it
+  rolled back; a table that stops being `STRICT` asks before `ANY` columns change text.
+- `mizzle format - --check` works.
+- After the update, the first `generate` on SQLite can rebuild a table or index whose
+  expression mixes dates and timestamps, or integers and floats.
 
 ## 0.4.3
 
