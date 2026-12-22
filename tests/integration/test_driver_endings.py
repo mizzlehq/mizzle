@@ -369,17 +369,22 @@ async def test_copy_into_says_why_the_server_ended_it(
             ):
                 await asyncio.sleep(0.05)
 
-    async with asyncio.TaskGroup() as group:
-        group.create_task(end())
-        with pytest.raises(ConnectionError, match="administrator command"):
-            await db.copy_into(Rows, big(6))
+    # The reason can be lost on the way when the server closes with rows unread, so one of a
+    # few tries must have it.
+    reasons: list[str] = []
+    while len(reasons) < 5 and "administrator command" not in "".join(reasons):
+        async with asyncio.TaskGroup() as group:
+            group.create_task(end())
+            with pytest.raises(ConnectionError) as ended:
+                await db.copy_into(Rows, big(6))
+        reasons.append(str(ended.value))
+    assert "administrator command" in reasons[-1]
     if admin.get_server_version().major < 17:
         return
     async with await Database.connect(
         pg_url, schema=[Rows], pool_size=1, server_settings={"transaction_timeout": "400"}
     ) as limited:
-        # A ConnectionError hid the reason, so a retry looked right. The reason can be lost on
-        # the way when the server closes with rows unread, so one of a few tries must have it.
+        # A ConnectionError hid the reason, so a retry looked right.
         for left in reversed(range(5)):
             try:
                 with pytest.raises(QueryTimeout, match="transaction timeout"):

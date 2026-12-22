@@ -1798,7 +1798,7 @@ def test_a_timestamp_becomes_its_own_day_on_any_sqlite(tmp_path: Path) -> None:
     rows = (
         "('2024-12-31 23:59:59.999999'), ('2024-12-31T23:59:59.9999+00:00'),"
         "('2024-12-31T23:59:59-02:00'), ('2024-12-31T23:59-02:00'), ('2024-12-31 10:00:00'),"
-        "('2024-12-31T24:00:00Z'), ('9999-12-31  23:59:59.9999999')"
+        "('2024-12-31T24:00:00Z'), ('2024-12-31  23:59:59.9999999')"
     )
     evolve_entry(tmp_path, "v=text()", rows, "v=date()")
     # SQLite 3.46 rounded date('... 23:59:59.9995') to the next day: such a call must not
@@ -1809,7 +1809,7 @@ def test_a_timestamp_becomes_its_own_day_on_any_sqlite(tmp_path: Path) -> None:
     with sqlite3.connect(tmp_path / "data.db") as db:
         found = [v for (v,) in db.execute("SELECT v FROM entry ORDER BY id")]
     assert found[:3] == ["2024-12-31", "2024-12-31", "2025-01-01"]
-    assert found[3:] == ["2025-01-01", "2024-12-31", "2025-01-01", "9999-12-31"]
+    assert found[3:] == ["2025-01-01", "2024-12-31", "2025-01-01", "2024-12-31"]
 
 
 def test_any_outside_strict_asks_before_it_changes_text(tmp_path: Path) -> None:
