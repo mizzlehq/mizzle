@@ -12,7 +12,7 @@ from mizzle.core.sql.nodes import Node
 from mizzle.core.steps import Statement, Step
 from mizzle.dialects.base import Connection, ResetMode
 from mizzle.dialects.postgres import ddl
-from mizzle.dialects.postgres.compiler import PostgresCompiler
+from mizzle.dialects.postgres.compiler import PostgresCompiler, truncate_name
 from mizzle.dialects.postgres.driver import PostgresDriver
 from mizzle.dialects.postgres.introspect import (
     MIGRATIONS_TABLE,
@@ -86,7 +86,7 @@ class PostgresDialect:
         return ddl.expression(node, casing)
 
     def truncate_name(self, name: str) -> str:
-        return ddl.truncate_name(name)
+        return truncate_name(name)
 
     def view_definition(self, query: Node, casing: Casing | None) -> str:
         return ddl.view_definition(query, casing)

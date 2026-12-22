@@ -64,6 +64,12 @@ class Computed:
 NOW: Final = Raw(("now()",))
 
 
+def _holds_datetime(value: object) -> bool:
+    if isinstance(value, list | tuple):
+        return any(map(_holds_datetime, cast(Iterable[object], value)))
+    return isinstance(value, datetime.datetime)
+
+
 class ColumnBase(ExprBase):
     """Everything about a column except its value type. Internal code uses this non-generic
     base for columns of mixed types; user code sees ``Column[T]``."""
@@ -425,7 +431,7 @@ class Column[T](ColumnBase, Expr[T]):
 
     def default(self, value: T | ExprBase) -> Self:
         """A database-side default: a literal value or ``sql("now()")``."""
-        if isinstance(value, datetime.datetime):  # date() would drop its time
+        if _holds_datetime(value):  # date() would drop its time
             self._check(value, "default()")
         self._set(default=value)
         return self

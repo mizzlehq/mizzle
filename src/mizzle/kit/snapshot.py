@@ -266,7 +266,38 @@ def build_snapshot(
                 add_schema(obj.enum_schema or default_schema)
     _imply_deferrable(snapshot)
     _check_name_lengths(snapshot, dialect)
+    if dialect.name == "postgresql":  # SQLite's own rules: dialects/sqlite/ddl.py
+        _check_shared_names(snapshot)
     return snapshot
+
+
+def _check_shared_names(snapshot: Snapshot) -> None:
+    """In a PostgreSQL schema, tables, views and indexes (a key makes one too) share their
+    names, and each table and view also makes a type, as an enum does."""
+    relations: dict[tuple[str, str], str] = {}
+
+    def claim(schema: str, name: str, what: str) -> None:
+        if other := relations.get((schema, name)):
+            raise SchemaError(
+                f"{other} and {what} are both named {name!r} in schema {schema!r}; "
+                "PostgreSQL needs a name for each: rename one"
+            )
+        relations[schema, name] = what
+
+    relatives = [*snapshot["tables"].values(), *snapshot.get("views", {}).values()]
+    for relation in relatives:
+        claim(relation["schema"], relation["name"], f"{relation['name']} itself")
+    for enum_type in snapshot["enums"].values():
+        if (enum_type["schema"], enum_type["name"]) in relations:
+            claim(enum_type["schema"], enum_type["name"], "an enum type")
+    for relation in relatives:
+        schema, owner = relation["schema"], relation["name"]
+        for name in relation.get("indexes", {}):
+            claim(schema, name, f"an index of {owner}")
+    for table in snapshot["tables"].values():
+        pk = table["primary_key"]
+        for name in [*table["uniques"], *([pk["name"]] if pk else [])]:
+            claim(table["schema"], name, f"a key of {table['name']}")
 
 
 def _check_name_lengths(snapshot: Snapshot, dialect: Dialect) -> None:

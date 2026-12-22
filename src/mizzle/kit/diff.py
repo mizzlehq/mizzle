@@ -72,7 +72,8 @@ from mizzle.core.steps import (
     Step,
     ValidateConstraint,
 )
-from mizzle.dialects.postgres.ddl import MAX_IDENTIFIER, SERIAL_TYPES, enum_type
+from mizzle.dialects.postgres.compiler import MAX_IDENTIFIER
+from mizzle.dialects.postgres.ddl import SERIAL_TYPES, enum_type
 from mizzle.kit.sqltext import expression_tokens, relations, selects_star
 
 type RenameKind = Literal["table", "column", "value"]

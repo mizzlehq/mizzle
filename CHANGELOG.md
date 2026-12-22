@@ -26,6 +26,8 @@
   integer columns; `avg()` of an interval gives a `timedelta`.
 - Fixed: a sum of about 20 columns took seconds to compile, and so did a `case_()` with
   hundreds of branches.
+- Two PostgreSQL tables, indexes, keys or enums that need the same name are now an error
+  before the migration is made.
 
 ## 0.4.3
 

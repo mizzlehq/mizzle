@@ -75,10 +75,12 @@ from mizzle.core.steps import (
     Step,
     ValidateConstraint,
 )
-from mizzle.dialects.postgres.compiler import PostgresCompiler, temporal_text
+from mizzle.dialects.postgres.compiler import (
+    PostgresCompiler,
+    temporal_text,
+)
 
 DEFAULT_SCHEMA = "public"
-MAX_IDENTIFIER = 63  # PostgreSQL silently truncates longer names
 
 # K8-6: the kit's own SQL (introspection, the DO blocks it writes) names every built-in,
 # catalog, catalog type and operator in pg_catalog. Unqualified, a planted function or
@@ -164,10 +166,6 @@ def qualified(schema: str, name: str) -> str:
     if schema == DEFAULT_SCHEMA and not _QUALIFY.get():
         return quote(name)
     return f"{quote(schema)}.{quote(name)}"
-
-
-def truncate_name(name: str) -> str:
-    return name.encode()[:MAX_IDENTIFIER].decode(errors="ignore")
 
 
 def type_ident(name: str) -> str:

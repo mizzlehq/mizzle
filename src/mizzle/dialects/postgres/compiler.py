@@ -29,6 +29,12 @@ MAX_PARAMS = 32767  # PostgreSQL wire protocol limit on bind parameters per stat
 
 _AS_TEXT = frozenset({"cidr", "bit", "varbit", "point", "line"})
 
+MAX_IDENTIFIER = 63  # PostgreSQL silently truncates longer names
+
+
+def truncate_name(name: str) -> str:
+    return name.encode()[:MAX_IDENTIFIER].decode(errors="ignore")
+
 
 def _num(value: float) -> str:
     """A float as PostgreSQL prints it: 1, not 1.0."""
@@ -189,7 +195,7 @@ class PostgresCompiler(Compiler):
 
     @override
     def name_key(self, name: str) -> str:
-        return name
+        return truncate_name(name) if len(name) > 15 else name  # 63 bytes, 4 a character
 
     @override
     def param_marker(self, index: int, /) -> str:

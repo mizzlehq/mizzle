@@ -64,6 +64,8 @@ def create_table(table: TableSnap, *, strict: bool = False) -> str:
     require_reproducible(table)
     if any(key in table for key in ("comment", "rls", "policies", "unlogged")):
         raise SchemaError(f"unsupported SQLite table options on {table['name']}")
+    if all("generated" in c for c in table["columns"].values()):
+        raise SchemaError(f"SQLite needs a column that is not generated in {table['name']}")
     flags = table.get("options", {})
     if any(k not in ("strict", "without_rowid") or v != "true" for k, v in flags.items()):
         raise SchemaError("SQLite storage supports strict=True and without_rowid=True")
