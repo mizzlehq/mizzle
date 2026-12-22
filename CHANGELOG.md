@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.4.4
 
 - Security: with Starlette before 1.0.1, a request with a crafted `Host` header could use
   a Studio that is open to the network without the password. A Studio on `localhost` was
