@@ -4,6 +4,7 @@ import asyncio
 import datetime as dt
 import os
 from collections.abc import AsyncGenerator
+from contextlib import aclosing
 from decimal import Decimal
 
 import pytest
@@ -442,3 +443,21 @@ async def test_refused_features(driver: MySQLDriver) -> None:
             await conn.copy_records("t", None, [], [])
         with pytest.raises(MizzleError, match="LISTEN"):
             driver.listen(["a"], str)
+
+
+async def test_the_values_of_a_stream_do_not_reach_the_next_user(my_url: str) -> None:
+    # They are sent as session variables, which stayed on the pooled connection.
+    drv = await MySQLDriver.connect(my_url, pool_size=1)
+    try:
+        for stop in (False, True):
+            async with drv.acquire() as conn, conn.transaction():
+                rows = conn.cursor(SERIES, [500, "secret"], 10, session_safe=True)
+                async with aclosing(rows):
+                    async for _ in rows:
+                        if stop:
+                            break
+            async with drv.acquire() as conn:
+                left = await conn.fetch("SELECT @mizzle_sql, @mizzle_1, @mizzle_2", [])
+            assert [tuple(row) for row in left] == [(None, None, None)]
+    finally:
+        await drv.close()

@@ -577,9 +577,12 @@ class MySQLConnection:
                 raise self._closed("SAVEPOINT") if conn.cancelled else DatabaseError(_ENDED)
             await self._command(f"SAVEPOINT {name}")
         else:
-            if isolation is not None:
+            before = conn.dirty
+            if isolation is not None:  # until it starts, the next transaction would have it
+                conn.dirty = True
                 await self._command(f"SET TRANSACTION ISOLATION LEVEL {_ISOLATION[isolation]}")
             await self._command("START TRANSACTION" + (" READ ONLY" if readonly else ""))
+            conn.dirty = before
         self._depth += 1
         try:
             yield
@@ -641,7 +644,9 @@ class MySQLConnection:
         if params:
             names = [f"@mizzle_{i}" for i in range(1, len(params) + 1)]
             pairs = ", ".join(f"{name} = ?" for name in names)
-            await self.run(f"SET @mizzle_sql = ?, {pairs}", (sql, *params), timeout, True)
+            # Not session_safe, whatever the query is: the pool must reset the connection, or
+            # the next user could read these values.
+            await self.run(f"SET @mizzle_sql = ?, {pairs}", (sql, *params), timeout, False)
             await self._command("PREPARE mizzle_stream FROM @mizzle_sql")
             text = f"EXECUTE mizzle_stream USING {', '.join(names)}"
         conn = self._conn
