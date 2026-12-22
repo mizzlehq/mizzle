@@ -7,6 +7,7 @@ import pytest
 
 from mizzle import Database, QueryError, sql
 from mizzle.dialects.base import Connection
+from mizzle.dialects.postgres.driver import _refuse_client_copy
 
 INTO = "COPY pc_rows (id) FROM stdin"
 
@@ -55,6 +56,8 @@ async def test_copy_as_a_plain_statement_is_an_error(db: Database, how: str) -> 
         "SELECT 1; COPY pc_rows FROM STDIN",
         "COPY (SELECT ';' FROM pc_rows) TO /* here */ STDOUT",
         'COPY public."pc_rows" ("id") FROM STDOUT',  # PostgreSQL takes either word
+        "COPY public.from FROM--\nSTDIN",  # after a dot, FROM is a name
+        "COPY public.to (id)TO/**/ -- to\n stdout",
     ],
 )
 async def test_every_form_of_it_is_found(db: Database, text: str) -> None:
@@ -70,3 +73,24 @@ async def test_other_statements_are_left_alone(db: Database) -> None:
     text = "SELECT 'COPY pc_rows FROM STDIN' AS copy, $$; COPY t TO STDOUT$$ AS b -- copy to stdout"
     assert len(await db.execute(sql(text))) == 1
     assert await db.execute(sql("SELECT id FROM pc_rows")) == [{"id": 8}]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "COPY t FROM '/x' WHERE a IS DISTINCT FROM stdin",
+        "COPY t TO '/x' (FORMAT csv); SELECT a IS DISTINCT FROM stdout",
+    ],
+)
+def test_a_column_named_stdin_is_not_the_client(text: str) -> None:
+    _refuse_client_copy(text)
+
+
+def test_a_large_statement_is_not_read_token_by_token(monkeypatch: pytest.MonkeyPatch) -> None:
+    # It blocked the event loop for up to a second.
+    def tokens(text: str) -> list[str]:
+        raise AssertionError(f"{len(text)} characters read")
+
+    monkeypatch.setattr("mizzle.kit.sqltext.expression_tokens", tokens)
+    _refuse_client_copy("INSERT INTO copy_std VALUES (1, 'stdin', now());\n" * 1000)
+    _refuse_client_copy("SELECT 'copy stdin to" + " " * 1_000_000 + "'")

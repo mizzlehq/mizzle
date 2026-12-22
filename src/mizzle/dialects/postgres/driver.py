@@ -18,6 +18,7 @@ from collections.abc import (
     Awaitable,
     Callable,
     Coroutine,
+    Generator,
     Iterable,
     Iterator,
     Mapping,
@@ -25,7 +26,7 @@ from collections.abc import (
     Set,
     ValuesView,
 )
-from contextlib import asynccontextmanager, suppress
+from contextlib import asynccontextmanager, contextmanager, suppress
 from decimal import Decimal
 from functools import partial
 from numbers import Integral, Real
@@ -476,25 +477,36 @@ def _outdated(exc: BaseException | None) -> bool:
     )
 
 
+# FROM or TO, with STDIN, STDOUT or a comment next. Reading megabytes of SQL token by token
+# blocks the event loop for most of a second, so only text with this is read so.
+_MAYBE_CLIENT_COPY = re.compile(r"(?:from|to)\s*(?:stdin|stdout|--|/\*)")
+
+
 def _refuse_client_copy(sql: str) -> None:
     """Refuse a COPY from or to the client, which only asyncpg's own COPY calls can speak:
     sent as a plain statement, FROM STDIN waited for rows for ever, with its table locked,
     and TO STDOUT dropped its rows."""
     lowered = sql.lower()
-    if "copy" not in lowered or "std" not in lowered:
+    if "copy" not in lowered or ("stdin" not in lowered and "stdout" not in lowered):
+        return
+    if _MAYBE_CLIENT_COPY.search(lowered) is None:
         return
     from mizzle.kit.sqltext import expression_tokens  # mizzle.kit imports the dialects
 
-    copying, depth, before = False, 0, ";"
+    copying, depth, way, before = False, 0, "", ";"
     for token in expression_tokens(sql):
         if before == ";":
-            copying, depth = token == "copy", 0
-        elif copying and not depth and before in ("from", "to") and token in ("stdin", "stdout"):
-            use = "copy_into()" if before == "from" else "copy_to()"
-            raise QueryError(
-                f"COPY {before.upper()} {token.upper()} cannot run as a plain statement: use "
-                f"db.{use}. A COPY with a server file or PROGRAM can"
-            )
+            copying, depth, way = token == "copy", 0, ""
+        elif copying and way:
+            if token in ("stdin", "stdout"):
+                use = "copy_into()" if way == "from" else "copy_to()"
+                raise QueryError(
+                    f"COPY {way.upper()} {token.upper()} cannot run as a plain statement: use "
+                    f"db.{use}. A COPY with a server file or PROGRAM can"
+                )
+            copying = False  # a later FROM is of its WHERE: a IS DISTINCT FROM stdin
+        elif copying and not depth and before != "." and token in ("from", "to"):
+            way = token  # not a table's name: public.from
         depth += (token == "(") - (token == ")")
         before = token
 
@@ -529,6 +541,19 @@ def _answered(conn: asyncpg.Connection) -> bool:
     except AttributeError:  # nothing is waited for
         return True
     return False
+
+
+@contextmanager
+def _closing(file: BinaryIO) -> Generator[None]:
+    """Close ``file`` at the end. Its error (a full disk) is raised, but never in place of a
+    cancel or of an error that came first."""
+    try:
+        yield
+    except BaseException:
+        with suppress(Exception):
+            file.close()
+        raise
+    file.close()
 
 
 @final
@@ -627,7 +652,11 @@ class PostgresConnection:
                 lost.set_result(None)
 
         conn.add_termination_listener(on_lost)
-        task = asyncio.ensure_future(run)
+        # The caller's own context, not a copy: the rows may come from a generator that sets a
+        # ContextVar. Not eager, which could not enter that context a second time.
+        caller = asyncio.current_task()
+        context = None if caller is None else caller.get_context()
+        task = asyncio.Task(run, context=context)
         cancel: asyncio.CancelledError | None = None
         try:
             await asyncio.wait(
@@ -1006,41 +1035,36 @@ class PostgresConnection:
         *,
         session_safe: bool = False,
     ) -> int:
-        self.dirty |= not session_safe  # raw SQL may set session state (B06)
-        # Errors of the output (disk full, a callback that raises) are raised as they are:
-        # mapped like socket errors they would look like a lost connection. The rest of the
-        # rows is skipped until the COPY ends.
-        output_errors: list[Exception | asyncio.CancelledError] = []
-        file: BinaryIO | None = None
-        sink: BinaryIO | Callable[[bytes], Awaitable[None]]
         if isinstance(output, str | os.PathLike):
             file = await asyncio.to_thread(open, output, "wb")
-            sink = file
-        else:
-            sink = output
+            with _closing(file):
+                return await self.copy_out(
+                    sql, params, file, format, header, timeout, session_safe=session_safe
+                )
+        self.dirty |= not session_safe  # raw SQL may set session state (B06)
+        sink = output
 
+        # asyncpg reads the COPY in a task, so that a timeout or a cancel does not stop it: see
+        # _stop_copy(). The output runs here, in the caller's task, where it may use the
+        # caller's savepoint and context: asyncpg hands over one chunk and waits for it.
+        chunk = b""
+        ready = asyncio.Event()  # a chunk is there, or the COPY has ended
+        taken = asyncio.Event()  # the output is done with it
         stopped = False
-        written = asyncio.Event()  # not set while the output has a chunk
-        written.set()
-        broken: asyncio.Future[None] = asyncio.get_running_loop().create_future()
 
-        async def write(chunk: bytes) -> None:
-            if stopped or output_errors:
-                return
-            written.clear()
-            try:
-                if callable(sink):
-                    await sink(chunk)
-                else:
-                    await asyncio.to_thread(sink.write, chunk)
-            except (Exception, asyncio.CancelledError) as exc:
-                output_errors.append(exc)
-                if not broken.done():
-                    broken.set_result(None)
-            finally:
-                written.set()
+        async def hand_over(data: bytes) -> None:
+            nonlocal chunk
+            if stopped:
+                return  # the rest is read and dropped
+            chunk = data
+            taken.clear()
+            ready.set()
+            await taken.wait()
 
-        ended: Exception | asyncio.CancelledError | None = None  # a timeout or a cancel
+        # An error of the output (disk full, a callback that raises) is raised as it is:
+        # mapped like a socket error it would look like a lost connection.
+        output_error: BaseException | None = None
+        ended: BaseException | None = None  # that error, a timeout or a cancel
         try:
             # COPY takes no bind parameters, so their values are written into the SQL here
             # (asyncpg's own version also replaced "$1" inside quoted text).
@@ -1051,44 +1075,58 @@ class PostgresConnection:
             else:
                 query = sql
             nested = self._in_transaction()
-            # In a task, so that a timeout or a cancel stops the output and not asyncpg, and
-            # without asyncpg's limit: see _stop_copy().
             copying = asyncio.ensure_future(
                 self._conn.copy_from_query(
                     query,
-                    output=write,
+                    output=hand_over,
                     format=format,
                     header=header or None,
                     timeout=cast(float, cast(object, NO_TIMEOUT)),
                 )
             )
+            copying.add_done_callback(lambda _: ready.set())
             try:
+                caller = asyncio.current_task()
+                cancels = caller.cancelling() if caller else 0
                 async with asyncio.timeout(self._limit(timeout)):
-                    await asyncio.wait((copying, broken), return_when=asyncio.FIRST_COMPLETED)
-            except (TimeoutError, asyncio.CancelledError) as exc:
+                    while True:
+                        await ready.wait()
+                        ready.clear()
+                        if copying.done():
+                            break
+                        try:
+                            if callable(sink):
+                                await sink(chunk)
+                            else:
+                                await asyncio.to_thread(sink.write, chunk)
+                        except BaseException as exc:
+                            output_error = exc
+                            raise
+                        if caller and caller.cancelling() > cancels:
+                            raise asyncio.CancelledError  # the output caught it
+                        taken.set()
+            except GeneratorExit:
+                raise  # the event loop is gone: nothing more can be awaited
+            except BaseException as exc:
                 ended = exc
             if not copying.done():
                 stopped = True
-                ended = await self._stop_copy(copying, written, nested) or ended
-            if isinstance(ended, asyncio.CancelledError):
-                raise ended
-            if output_errors and (ended is None or isinstance(output_errors[0], Exception)):
-                raise output_errors[0]
-            if stopped and ended is not None:
+                taken.set()
+                ended = await self._stop_copy(copying, nested) or ended
+            if not copying.cancelled():
+                copying.exception()  # seen: asyncio would log it, with its values
+            if ended is not None:
                 raise ended
             return _rowcount(copying.result())
         except MizzleError:
             raise  # SQL copy_to() will not write values into
         except Exception as exc:
-            if output_errors and exc is output_errors[0]:
+            if exc is output_error:
                 raise
             raise self._translate(exc, sql, params) from None
-        finally:
-            if file is not None:
-                file.close()
 
     async def _stop_copy(
-        self, copying: asyncio.Task[str], written: asyncio.Event, nested: bool
+        self, copying: asyncio.Task[str], nested: bool
     ) -> asyncio.CancelledError | None:
         """End a COPY TO whose output failed, or that timed out or was cancelled, and keep the
         connection. The server is asked to cancel it, while asyncpg reads on to its end.
@@ -1097,16 +1135,6 @@ class PostgresConnection:
         the caller meanwhile."""
         conn, loop = self._conn, asyncio.get_running_loop()
         cancel: asyncio.CancelledError | None = None
-        if not written.is_set():
-            copying.cancel()  # reaches the output, which may take its time to clean up
-        while not written.is_set():
-            try:
-                await written.wait()
-            except asyncio.CancelledError as exc:
-                cancel = exc
-                if not written.is_set():  # else it would reach asyncpg
-                    copying.cancel()
-
         ask = cast(
             Callable[[asyncio.Future[None]], None],
             conn._cancel_current_command,  # type: ignore[attr-defined]  # pyright: ignore[reportAttributeAccessIssue]
@@ -1136,8 +1164,6 @@ class PostgresConnection:
                 await asyncio.sleep(0)
             except asyncio.CancelledError as exc:
                 cancel = exc
-        if not copying.cancelled():
-            copying.exception()  # seen: asyncio would log it
         if not clean and not _is_closed(conn) and not _is_cancelling(conn):
             conn.terminate()
         return cancel
@@ -1620,6 +1646,8 @@ def _system_roots(url: str) -> bool:
         return True
     if mode not in ("require", "verify-ca", "verify-full"):
         return False
+    if options.get("service"):  # not PGSERVICE: asyncpg does not read a file for that
+        return False  # the service file may name the certificates
     files = {key: options.get(key) for key in ("sslcrl", "sslcert", "sslkey")}
     files["sslrootcert"] = root
     for option, path in files.items():
@@ -1688,12 +1716,17 @@ async def _connect_any(
     rounds = ("standby", "any") if wanted == "prefer-standby" else (wanted,)
     failed: Exception | None = None
     for attrs in rounds:
+        unfit: list[tuple[str, int]] = []
         for host, port in hosts:
             try:
                 return await connect(url, host=[host], port=[port], target_session_attrs=attrs)
             except (OSError, pg.CannotConnectNowError, pg.TargetServerAttributeNotMatched) as exc:
-                if failed is None or not isinstance(exc, pg.TargetServerAttributeNotMatched):
+                if isinstance(exc, pg.TargetServerAttributeNotMatched):
+                    unfit.append((host, port))
+                    failed = failed or exc
+                else:
                     failed = exc
+        hosts = unfit  # a dead host is not waited for again
     assert failed is not None
     raise failed
 
@@ -1722,7 +1755,13 @@ async def _connect(
     )
     try:
         return await _connect_any(url, connect)
-    except (OSError, asyncpg.PostgresError, asyncpg.InterfaceError, ValueError) as exc:
+    except (
+        OSError,
+        asyncpg.PostgresError,
+        asyncpg.InterfaceError,
+        pg.InternalClientError,  # no host fits target_session_attrs: one may, after a failover
+        ValueError,
+    ) as exc:
         # A refused certificate is a ValueError too, but no fault of the URL.
         if isinstance(exc, OSError) or not isinstance(exc, ValueError):
             # The URL is left out on purpose: it may contain a password.

@@ -135,6 +135,16 @@ def test_no_certificate_is_needed_without_a_check(monkeypatch: pytest.MonkeyPatc
         assert _system_roots(f"postgresql://u:p@h/db{query}") is False
 
 
+def test_a_service_file_may_name_the_certificate(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    for name in ("PGSSLMODE", "PGSSLROOTCERT"):
+        monkeypatch.delenv(name, raising=False)
+    assert _system_roots("postgresql:///db?service=prod&sslmode=verify-full") is False
+    assert _system_roots("postgresql:///db?service=prod&sslrootcert=system") is True
+
+
 @pytest.mark.parametrize(
     ("url", "hosts"),
     [
