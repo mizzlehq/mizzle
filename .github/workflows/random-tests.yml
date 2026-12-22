@@ -23,7 +23,15 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        tests: [expressions, joins, migrations, mixed_types, queries, sqlite_migrations, types]
+        tests:
+          - expressions
+          - joins
+          - migrations
+          - mixed_types
+          - mysql_migrations
+          - queries
+          - sqlite_migrations
+          - types
         postgres: ["18"]
         include:
           - tests: migrations

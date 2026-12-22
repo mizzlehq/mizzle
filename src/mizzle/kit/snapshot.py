@@ -10,7 +10,7 @@ from typing import cast
 from mizzle.core.compiler import close_comment
 from mizzle.core.errors import SchemaError
 from mizzle.core.naming import Casing
-from mizzle.core.schema.column import ColumnBase, Identity, ReferentialAction
+from mizzle.core.schema.column import NOW, ColumnBase, Identity, ReferentialAction
 from mizzle.core.schema.constraints import (
     Check,
     ForeignKey,
@@ -125,6 +125,12 @@ def build_snapshot(
                 )
             if column.collation is not None:
                 col["collation"] = column.collation
+            if (
+                dialect.name == "mysql"
+                and column.on_update_value is NOW
+                and col["type"].startswith(("datetime", "timestamp"))
+            ):
+                col["on_update"] = True
             if column.comment_text is not None:
                 col["comment"] = column.comment_text
             if column.is_primary_key:
@@ -271,7 +277,23 @@ def build_snapshot(
     _check_name_lengths(snapshot, dialect)
     if dialect.name == "postgresql":  # SQLite's own rules: dialects/sqlite/ddl.py
         _check_shared_names(snapshot)
+    if dialect.name == "mysql":
+        _check_constraint_names(snapshot)
     return snapshot
+
+
+def _check_constraint_names(snapshot: Snapshot) -> None:
+    """In a MySQL database, all checks share their names, and so do all foreign keys."""
+    owners: dict[tuple[str, str, str], str] = {}
+    for table in snapshot["tables"].values():
+        for what, names in (("check", table["checks"]), ("foreign key", table["foreign_keys"])):
+            for name in names:
+                other = owners.setdefault((what, table["schema"], name.lower()), table["name"])
+                if other != table["name"]:
+                    raise SchemaError(
+                        f"{other} and {table['name']} both have a {what} named {name!r}; "
+                        "MySQL needs a name for each: rename one"
+                    )
 
 
 type _Item = tuple[str, str, str, str]
@@ -398,6 +420,8 @@ def _index_key(key: Node, dialect: Dialect, casing: Casing | None) -> str:
     if dialect.name != "mysql":
         return dialect.expression(key, casing)
     # MySQL wants an expression in parentheses, inside of DESC.
+    if isinstance(key, OrderBy) and key.nulls:
+        raise SchemaError("MySQL indexes have no NULLS FIRST or LAST")
     expr = key.expr if isinstance(key, OrderBy) else key
     text = dialect.expression(expr, casing)
     text = text if isinstance(expr, ColumnBase) else f"({text})"

@@ -2,8 +2,8 @@
 
 !!! warning "Experimental"
 
-    MySQL support is new. Queries, relations, transactions and `create_all()` work.
-    Migrations, `pull`, schema files and Studio do not work with MySQL yet.
+    MySQL support is new. Queries, relations, transactions, migrations, `push` and `pull`
+    work. `.mizzle` schema files and Studio do not work with MySQL yet.
 
 Mizzle supports MySQL 8.4 and later. MariaDB is a different database: connecting to it raises
 an error. The driver is an extra:
@@ -44,7 +44,7 @@ if __name__ == "__main__":
 ```
 
 `create_all(db)` creates the tables that are missing, with their keys, indexes and checks. It
-does not change a table that exists.
+does not change a table that exists. For that, use [migrations](#migrations).
 
 ## The connection
 
@@ -81,8 +81,58 @@ Import the column builders from `mizzle.mysql`, not from `mizzle.pg`.
 | `mysql_enum(Color)` | `Color` |
 | `custom("year")` | what the driver returns |
 
+`smallint()`, `integer()`, `bigint()`, `serial()` and `bigserial()` take `unsigned=True`. A
+column with a foreign key must have the same type as the column it refers to, `unsigned` too.
+
+`on_update_now()` on a `timestamp()` also adds `ON UPDATE CURRENT_TIMESTAMP` to the column, so an
+update by another program sets it too.
+
 `text()` holds 64 KB. MySQL cannot use a `text()` or `blob()` column as a key or in an index:
 use `varchar()` there.
+
+## Migrations
+
+```bash
+pip install "mizzle[mysql]"
+mizzle init --dialect mysql
+export DATABASE_URL=mysql://user:password@localhost:3306/app
+mizzle generate
+mizzle migrate
+```
+
+All commands work as in the [migrations guide](migrations.md), with these differences.
+
+**MySQL cannot undo a `CREATE`, `ALTER` or `DROP`.** It commits each one at once, so a migration
+has no transaction around it. Mizzle does this instead:
+
+- All changes of one table are one `ALTER TABLE`. MySQL makes all of them or none.
+- `migrate` records each statement that ran. When one fails, the statements before it stay.
+- Fix the cause and run `mizzle migrate` again: it goes on with the statement that failed. You can
+  edit that statement and the ones after it in `migration.sql`. The ones before it must stay as
+  they are.
+- When the connection was lost during a statement, MySQL may have finished it. `migrate` then
+  says that a table or column exists already: remove that statement from the file.
+- `reset` cannot undo its drops when it fails. Run it again.
+
+**Rows that are in the table.** A new `not_null()` column without a default gets `0` or an empty
+text in the rows that exist, because MySQL does that. Give it a default that you want.
+
+**Privileges.** `migrate` on a pulled baseline, `push`, `pull` and `info` compare tables with
+the help of a temporary table. The user needs `CREATE TEMPORARY TABLES`.
+
+**Custom migrations.** End each statement with `;`. A `CREATE TRIGGER`, `PROCEDURE`, `FUNCTION` or
+`EVENT` goes on to the end of the file, because its body has `;` too: put it in a migration of
+its own, or put `-- mizzle:breakpoint` after it. `DELIMITER` is not SQL: leave it out.
+
+**Names.** The names of checks, and those of foreign keys, are shared by all tables of a database.
+
+**Collation.** A table can have its own, which its columns take:
+`class Tasks(Table, name="tasks", storage={"collate": "utf8mb4_bin"})`.
+
+`pull` reads tables, columns, defaults, keys, indexes, checks, collations and comments. It lists
+what Mizzle does not manage: views, triggers, procedures, events, partitions, full-text, spatial,
+prefix and invisible indexes, and checks that are not enforced. It does not read storage engines
+and other table options.
 
 ## Inserts
 

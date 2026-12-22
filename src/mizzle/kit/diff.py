@@ -950,6 +950,12 @@ def diff(
 
         return sqlite_plan(old, new, resolve, pulled=pulled)
     plan = _Plan()
+    if new["dialect"] == "mysql":
+        from mizzle.dialects.mysql.migrations import plan as mysql_plan
+
+        tables = _apply_renames(old, new, resolve, plan)
+        schemas = [s for s in new["schemas"] if s not in old["schemas"]]
+        return mysql_plan(tables, new, written or new, schemas, plan.renames)
     plan.schemas = [CreateSchema(s) for s in new["schemas"] if s not in old["schemas"]]
     remade = _diff_enums(old, new, plan, resolve)
     # Match the SQL spelling of the type, including quotes and schema (S38).

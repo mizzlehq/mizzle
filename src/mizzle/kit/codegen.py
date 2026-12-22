@@ -191,6 +191,9 @@ class _SchemaWriter:
         self.source: str = source
         self.casing: Casing | None = casing
         self.snapshot: Snapshot = snapshot
+        self.default_schema: str = {"sqlite": "main", "mysql": "default"}.get(
+            snapshot["dialect"], "public"
+        )
         self.pg_imports: set[str] = set()
         self.enum_classes: dict[str, str] = {}  # db type name -> class name
         self.enum_values: dict[str, list[str]] = {}  # db type name -> values
@@ -228,6 +231,8 @@ class _SchemaWriter:
         return var
 
     def factory(self, sql_type: str, kwargs: str, *, custom: bool = False) -> str:
+        if self.snapshot["dialect"] == "mysql":
+            return self.mysql_factory(sql_type, kwargs)
         if self.snapshot["dialect"] == "sqlite":
             from mizzle.dialects.sqlite.types import builder_name
 
@@ -289,6 +294,40 @@ class _SchemaWriter:
         # Domains, composites, ranges, extension types...: the type as the database prints it.
         return self.factory(sql_type, kwargs, custom=True)
 
+    def mysql_factory(self, sql_type: str, kwargs: str) -> str:
+        from mizzle.dialects.mysql.types import builder
+
+        if sql_type in self.enum_classes:
+            name, args = "mysql_enum", [self.enum_classes[sql_type]]
+        else:
+            name, args = builder(sql_type)
+        self.pg_imports.add(name)
+        call = "json[object]" if name == "json" else name
+        return f"{call}({', '.join([*args, kwargs] if kwargs else args)})"
+
+    def mysql_enums(self) -> list[str]:
+        """A class for each list of ENUM labels. MySQL has no name for it: the first column
+        that uses it gives one."""
+        from mizzle.dialects.mysql.migrations import enum_labels
+
+        code: list[str] = []
+        for table in self.snapshot["tables"].values():
+            for column in table["columns"].values():
+                sql_type = column["type"]
+                labels = enum_labels(sql_type)
+                if labels is None or sql_type in self.enum_classes:
+                    continue
+                owner = _singular(_words(table["name"])[-1])
+                cls = _unique(_class_name(f"{owner}_{column['name']}"), self.taken)
+                self.taken.add(cls)
+                self.enum_classes[sql_type] = cls
+                self.used_enums.add(sql_type)
+                self.enum_values[sql_type] = labels
+                names = self.enum_members[sql_type] = _idents(labels, set(), _member)
+                members = "\n".join(f"    {names[v]} = {v!r}" for v in labels)
+                code.append(f"class {cls}(enum.StrEnum):\n{members}")
+        return code
+
     def column(self, table: TableSnap, column: ColumnSnap, attr: str) -> str:
         code = self.factory(column["type"], self.name_kwarg(attr, column["name"]))
         if collation := column.get("collation"):
@@ -308,6 +347,7 @@ class _SchemaWriter:
             column["not_null"]
             and identity is None
             and column["type"] not in ("serial", "bigserial", "smallserial")
+            and not column["type"].endswith(" auto_increment")
         ):
             code += ".not_null()"
         if identity is not None:
@@ -343,6 +383,8 @@ class _SchemaWriter:
             code += f".unique({', '.join(u_opts)})" if u_opts else ".unique()"
         if column["default"] is not None:
             code += f".default({self.default(column)})"
+        if column.get("on_update"):
+            code += ".on_update_now()"
         fk = table["foreign_keys"].get(f"{tname}_{cname}_fkey")
         if fk is not None and fk["columns"] == [cname] and len(fk["ref_columns"]) == 1:
             target = self.table_classes.get(f"{fk['ref_schema']}.{fk['ref_table']}")
@@ -364,6 +406,21 @@ class _SchemaWriter:
         default = column["default"]
         assert default is not None
         cls = self.enum_classes.get(column["type"])
+        if self.snapshot["dialect"] == "mysql":
+            from mizzle.dialects.mysql.text import one_form, skip, unquote
+
+            text = one_form(default)
+            if text.startswith("'") and skip(text, 0) == len(text):
+                value = unquote(text)
+                if cls is not None and value in self.enum_values[column["type"]]:
+                    return f"{cls}.{self.enum_members[column['type']][value]}"
+                if column["type"] == "tinyint(1)" and value in ("0", "1"):
+                    return repr(value == "1")
+                if column["type"].startswith(("int", "bigint", "smallint")) and value.isdigit():
+                    return value
+                if re.match(r"(var)?char|(tiny|medium|long)?text", column["type"]):
+                    return repr(value)
+            return _sql(text)
         match = re.fullmatch(r"'((?:[^']|'')*)'(?:::(.+))?", default)
         # A label alone or cast right to this enum; 'abc'::varchar(1)::status is 'a' (S23).
         # A cast to integer differs from one to the enum "integer" (S32).
@@ -507,7 +564,8 @@ class _SchemaWriter:
         for c in table["checks"].values():
             not_valid = ", not_valid=True" if c.get("not_valid") else ""
             items.append(f"check({c['name']!r}, {_sql(c['expression'])}{not_valid})")
-        items += [_index_item(i, attrs) for i in table["indexes"].values()]
+        make = _mysql_index_item if self.snapshot["dialect"] == "mysql" else _index_item
+        items += [make(i, attrs) for i in table["indexes"].values()]
         if rls := table.get("rls"):
             args = [] if rls["enabled"] else ["enabled=False"]
             items.append(f"rls({', '.join([*args, 'force=True'] if rls['force'] else args)})")
@@ -552,7 +610,7 @@ class _SchemaWriter:
         return "\n".join(lines)
 
     def render(self) -> str:
-        enums_code: list[str] = []
+        enums_code = self.mysql_enums() if self.snapshot["dialect"] == "mysql" else []
         for enum in self.snapshot["enums"].values():
             cls = _class_name(enum["name"])
             if cls in self.enum_classes.values():
@@ -583,7 +641,7 @@ class _SchemaWriter:
         for k, table in self.snapshot["tables"].items():
             attrs = self.attrs[k]
             kw = f"name={table['name']!r}"
-            if table["schema"] != ("main" if self.snapshot["dialect"] == "sqlite" else "public"):
+            if table["schema"] != self.default_schema:
                 kw += f", schema={table['schema']!r}"
             if comment := table.get("comment"):
                 kw += f", comment={comment!r}"
@@ -682,6 +740,7 @@ class _SchemaWriter:
         body = "\n\n\n".join(blocks)
         mizzle_names: set[str] = {
             "Table",
+            *(["desc"] if re.search(r"\bdesc\(", body) else []),
             *(["sql"] if re.search(r"\bsql\(", body) else []),  # unused imports fail strict checks
             *uses_config,
             *self.uses_relations,
@@ -693,7 +752,7 @@ class _SchemaWriter:
             mizzle_names.add("Constraint")
         header.append(f"from mizzle import {', '.join(sorted(mizzle_names))}")
         if self.pg_imports:
-            module = "sqlite" if self.snapshot["dialect"] == "sqlite" else "pg"
+            module = {"sqlite": "sqlite", "mysql": "mysql"}.get(self.snapshot["dialect"], "pg")
             header.append(f"from mizzle.{module} import {', '.join(sorted(self.pg_imports))}")
         return "\n".join(header) + "\n\n\n" + body + "\n"
 
@@ -722,6 +781,18 @@ def _index_item(i: IndexSnap, attrs: dict[str, str]) -> str:
     if i["where"]:
         code += f".where({_sql(i['where'])})"
     return code
+
+
+def _mysql_index_item(i: IndexSnap, attrs: dict[str, str]) -> str:
+    from mizzle.dialects.mysql.introspect import index_parts
+
+    if "expression" not in i:
+        return _index_item(i, attrs)
+    keys: list[str] = []
+    for text, plain, descending in index_parts(i["expression"]):
+        item = f"cls.{attrs[text]}" if plain else _sql(text)
+        keys.append(f"desc({item})" if descending else item)
+    return f"{'unique_index' if i['unique'] else 'index'}({i['name']!r}).on({', '.join(keys)})"
 
 
 def _policy_item(p: PolicySnap) -> str:

@@ -110,9 +110,17 @@ def parse_sql(text: str, dialect: str = "postgresql") -> list[Statement]:
             return not split_sql(chunk)
 
         comments, empty = sqlite_comments, nothing_sqlite
+    elif dialect == "mysql":
+        from mizzle.dialects.mysql.text import standalone_comments as mysql_comments
+
+        comments = mysql_comments
 
     def append(chunk: str) -> None:
-        if not empty(chunk):
+        if dialect == "mysql":  # it takes one statement at a time
+            from mizzle.dialects.mysql.text import split_sql
+
+            statements.extend(map(Statement, split_sql(chunk)))
+        elif not empty(chunk):
             statements.append(Statement(chunk.strip(), transactional))
 
     for left, right in comments(text):
@@ -192,9 +200,10 @@ class Migration:
                 ),
                 None,
             )
-        return next(
-            (w for s in self.statements(dialect) if (w := transaction_control(s.sql))), None
-        )
+        find = transaction_control
+        if dialect == "mysql":
+            from mizzle.dialects.mysql.text import transaction_control as find
+        return next((w for s in self.statements(dialect) if (w := find(s.sql))), None)
 
     def snapshot(self, dialect: str | None = None) -> Snapshot:
         return self.read_snapshot(dialect)[0]

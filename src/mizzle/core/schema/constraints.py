@@ -9,7 +9,7 @@ from typing import Literal
 
 from mizzle.core.errors import SchemaError
 from mizzle.core.schema.column import ColumnBase, ReferentialAction
-from mizzle.core.sql.nodes import Condition, ExprBase
+from mizzle.core.sql.nodes import Condition, ExprBase, OrderBy
 
 _SQL_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)?")
 
@@ -23,7 +23,9 @@ def _sql_name(what: str, name: str) -> str:
 @dataclass(frozen=True)
 class Index:
     name: str
-    columns: tuple[ExprBase, ...] = ()  # columns, or expressions such as sql("lower(email)")
+    columns: tuple[
+        ExprBase | OrderBy, ...
+    ] = ()  # columns, or expressions such as sql("lower(email)")
     unique: bool = False
     predicate: Condition | None = None
     method: str | None = None  # access method; None is btree
@@ -32,7 +34,7 @@ class Index:
     options: tuple[tuple[str, str], ...] = ()  # storage parameters, as text
     nulls_not_distinct: bool = False  # UNIQUE index: NULLs are equal (PostgreSQL 15+)
 
-    def on(self, *keys: ExprBase) -> Index:
+    def on(self, *keys: ExprBase | OrderBy) -> Index:
         return replace(self, columns=keys)
 
     def where(self, condition: Condition) -> Index:

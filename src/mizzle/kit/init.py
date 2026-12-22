@@ -44,6 +44,23 @@ class Users(Table, name="users"):
 '''
 
 
+MYSQL_STARTER = '''"""Database schema. Edit it, then run `mizzle generate` and `mizzle migrate`."""
+
+from typing import final
+
+from mizzle import Table, now
+from mizzle.mysql import serial, timestamp, varchar
+
+
+@final  # tables are never subclassed; also lets strict type checkers skip annotations
+class Users(Table, name="users"):
+    id = serial().primary_key()
+    email = varchar(255).not_null().unique()
+    name = varchar(255)
+    created_at = timestamp().not_null().default(now())
+'''
+
+
 def _module_name(schema_file: Path, root: Path) -> str:
     """``app/db/schema.py`` -> ``app.db.schema`` (must be importable from the project root)."""
     if schema_file.suffix != ".py":
@@ -100,6 +117,9 @@ def init_project(
     if dialect == "sqlite":
         settings = 'dialect = "sqlite"\n' + settings
         starter = SQLITE_STARTER
+    elif dialect == "mysql":
+        settings = 'dialect = "mysql"\n' + settings
+        starter = MYSQL_STARTER
     own = root / "mizzle.toml"
     pyproject = root / "pyproject.toml"
     has_tool_section = pyproject.exists() and "mizzle" in cast(

@@ -52,6 +52,7 @@ class ColumnSnap(TypedDict):
     generated: NotRequired[GeneratedSnap]
     collation: NotRequired[str]  # COLLATE name, when not the database default
     comment: NotRequired[str]  # COMMENT ON COLUMN
+    on_update: NotRequired[bool]  # MySQL: ON UPDATE CURRENT_TIMESTAMP
 
 
 class PrimaryKeySnap(TypedDict):

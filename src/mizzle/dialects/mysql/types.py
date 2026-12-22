@@ -52,11 +52,14 @@ def _split(sql_type: str) -> tuple[str, str]:
 
 
 def storage_type(sql_type: str) -> str:
-    """The type in CREATE TABLE. ``timestamp`` alone would keep no fractional seconds."""
+    """The type in CREATE TABLE, spelled as MySQL prints it. ``timestamp`` alone would keep
+    no fractional seconds."""
     base, size = _split(sql_type)
+    if base in ("enum", "set"):
+        return sql_type
     if base in ("timestamp", "timestamptz", "time"):
         size = size or "(6)"
-    return _STORAGE.get(base, base) + size.replace(", ", ",") if base != "enum" else sql_type
+    return (_STORAGE.get(base, base) + size.replace(", ", ",").lower()).replace("(0)", "")
 
 
 def cast_type(sql_type: str) -> str:
@@ -72,27 +75,52 @@ def cast_type(sql_type: str) -> str:
     return _CAST[base] + size
 
 
-def integer(name: str | None = None) -> Column[int | None]:
-    return Column("integer", (int,), name)
+class Stored[T](Column[T]):
+    """A column whose type in the database is not the one ``sql_type`` stands for."""
+
+    storage: str = ""
 
 
-def smallint(name: str | None = None) -> Column[int | None]:
-    return Column("smallint", (int,), name)
+def _unsigned[T](column: Column[T], storage: str) -> Column[T]:
+    out = Stored[T](
+        column.sql_type,
+        column.accepts,
+        column.name,
+        nullable=column.nullable,
+        generated=column.generated,
+    )
+    out.storage = storage
+    return out
 
 
-def bigint(name: str | None = None) -> Column[int | None]:
-    return Column("bigint", (int,), name)
+def integer(name: str | None = None, *, unsigned: bool = False) -> Column[int | None]:
+    column = Column[int | None]("bigint" if unsigned else "integer", (int,), name)
+    return _unsigned(column, "int unsigned") if unsigned else column
 
 
-def serial(name: str | None = None) -> Column[int]:
+def smallint(name: str | None = None, *, unsigned: bool = False) -> Column[int | None]:
+    column = Column[int | None]("integer" if unsigned else "smallint", (int,), name)
+    return _unsigned(column, "smallint unsigned") if unsigned else column
+
+
+def bigint(name: str | None = None, *, unsigned: bool = False) -> Column[int | None]:
+    """With ``unsigned=True`` too, a value is at most 9223372036854775807."""
+    column = Column[int | None]("bigint", (int,), name)
+    return _unsigned(column, "bigint unsigned") if unsigned else column
+
+
+def serial(name: str | None = None, *, unsigned: bool = False) -> Column[int]:
     """``int AUTO_INCREMENT``: MySQL gives each new row the next number. It must be the
     primary key, or the first column of an index."""
-    return Column("serial", (int,), name, nullable=False, generated=True)
+    kind = "bigserial" if unsigned else "serial"
+    column = Column[int](kind, (int,), name, nullable=False, generated=True)
+    return _unsigned(column, "int unsigned auto_increment") if unsigned else column
 
 
-def bigserial(name: str | None = None) -> Column[int]:
+def bigserial(name: str | None = None, *, unsigned: bool = False) -> Column[int]:
     """``bigint AUTO_INCREMENT``, see ``serial()``."""
-    return Column("bigserial", (int,), name, nullable=False, generated=True)
+    column = Column[int]("bigserial", (int,), name, nullable=False, generated=True)
+    return _unsigned(column, "bigint unsigned auto_increment") if unsigned else column
 
 
 def boolean(name: str | None = None) -> Column[bool | None]:
@@ -289,13 +317,54 @@ def quoted(value: str) -> str:
     return "'" + value.replace("\\", "\\\\").replace("'", "''") + "'"
 
 
+_LABELS = r"\('(?:[^'\\]|''|\\\\)*'(?:,'(?:[^'\\]|''|\\\\)*')*\)"
+_CUSTOM = re.compile(
+    rf"(?:[A-Za-z][A-Za-z0-9_ ]*(?:\([0-9, ]+\))?(?: [A-Za-z][A-Za-z_ ]*)?|(?:enum|set){_LABELS})"
+)
+
+
 class custom(Column[object]):
-    """A column of any other MySQL type: ``custom("year")``. Values are those of the driver."""
+    """A column of any other MySQL type: ``custom("year")``. Values are those of the driver.
+    One with ``auto_increment`` in it gets its value from MySQL."""
 
     def __init__(self, declaration: str, name: str | None = None) -> None:
-        if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_ ]*(\([0-9, ]+\))?( unsigned)?", declaration):
+        if not _CUSTOM.fullmatch(declaration):
             raise SchemaError(f"invalid MySQL type {declaration!r}")
-        super().__init__(declaration.lower(), None, name)
+        kind = declaration if "'" in declaration else declaration.lower()
+        auto = kind.endswith(" auto_increment")
+        super().__init__(kind, None, name, nullable=not auto, generated=auto)
+
+
+_BUILDERS = {
+    "int": "integer",
+    "tinyint(1)": "boolean",
+    "double": "double_precision",
+    **{n: n for n in ("smallint", "bigint", "text", "mediumtext", "longtext", "blob")},
+    **{n: n for n in ("longblob", "date", "json")},
+}
+
+
+def builder(sql_type: str) -> tuple[str, list[str]]:
+    """The function of ``mizzle.mysql`` that makes ``sql_type``, and its arguments."""
+    kind, auto = sql_type.removesuffix(" auto_increment"), sql_type.endswith(" auto_increment")
+    kind, unsigned = kind.removesuffix(" unsigned"), kind.endswith(" unsigned")
+    args = ["unsigned=True"] if unsigned else []
+    if auto and kind in ("int", "bigint"):
+        return ("serial" if kind == "int" else "bigserial"), args
+    if not auto and kind in (("smallint", "int", "bigint") if unsigned else _BUILDERS):
+        return _BUILDERS[kind], args
+    base, size = _split(kind)
+    if not unsigned and not auto:
+        if base in ("varchar", "char", "varbinary", "binary") and size != "(0)":
+            return base, [size[1:-1]]
+        if base == "decimal":
+            return "numeric", [size[1:-1].replace(",", ", ")]
+        if base in ("datetime", "timestamp", "time"):
+            args = ["tz=True"] if base == "timestamp" else []
+            digits = size[1:-1] or "0"
+            args += [] if digits == "6" else [f"precision={digits}"]
+            return ("time" if base == "time" else "timestamp"), args
+    return "custom", [repr(sql_type)]
 
 
 def json_text(column: ColumnBase, ref: str) -> str:

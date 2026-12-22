@@ -2,20 +2,20 @@
 
 from __future__ import annotations
 
-import re
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from typing import NoReturn
 
 from mizzle.core.errors import SchemaError
 from mizzle.core.naming import Casing
 from mizzle.core.schema.column import MISSING, ColumnBase
 from mizzle.core.snapshot import Snapshot
 from mizzle.core.sql.nodes import Node
-from mizzle.core.steps import Statement, Step
 from mizzle.dialects.base import Connection, ResetMode
 from mizzle.dialects.mysql.compiler import DEFAULT_SCHEMA, MAX_IDENTIFIER, MySQLCompiler
+from mizzle.dialects.mysql.ddl import default_text
 from mizzle.dialects.mysql.driver import MySQLDriver
-from mizzle.dialects.mysql.types import storage_type
+from mizzle.dialects.mysql.introspect import introspect, normalize_snapshot, skipped_objects
+from mizzle.dialects.mysql.migrations import MySQLMigrations
+from mizzle.dialects.mysql.types import Stored, storage_type
 
 # Types of mizzle.pg that MySQL does not have, or reads back in another form.
 _FOREIGN = frozenset(
@@ -23,11 +23,7 @@ _FOREIGN = frozenset(
 )
 
 
-def _later() -> NoReturn:
-    raise SchemaError("mizzle does not support MySQL migrations yet: use mysql.create_all()")
-
-
-class MySQLDialect:
+class MySQLDialect(MySQLMigrations):
     name: str = "mysql"
     default_schema: str = DEFAULT_SCHEMA
 
@@ -64,6 +60,8 @@ class MySQLDialect:
         )
 
     def column_type(self, column: ColumnBase) -> str:
+        if isinstance(column, Stored):
+            return column.storage
         base = column.sql_type.partition("(")[0].lower()
         undecoded = base in ("boolean", "json", "timestamptz") and column.decoder is None
         if column.enum is not None or column.item is not None or undecoded or base in _FOREIGN:
@@ -75,16 +73,13 @@ class MySQLDialect:
 
     def column_default(self, column: ColumnBase, casing: Casing | None) -> str | None:
         value = column.default_value
-        if value is MISSING:
+        if value is MISSING or value is None:
             return None
         if isinstance(value, Node):
-            return f"({self.expression(value, casing)})"
-        text = MySQLCompiler(casing, inline_literals=True).literal(column.encode(value))
-        # MySQL takes a plain literal for most types, and for these only an expression. A plain
-        # date has no DATE in front.
-        text = re.sub("^(DATE|TIMESTAMP|TIME)(?=')", "", text)
-        large = column.sql_type.endswith(("text", "blob")) or column.sql_type == "json"
-        return f"({text})" if large else text
+            text = self.expression(value, casing)
+        else:
+            text = MySQLCompiler(casing, inline_literals=True).literal(column.encode(value))
+        return default_text(text, self.column_type(column))
 
     def expression(self, node: Node, casing: Casing | None) -> str:
         return MySQLCompiler(casing, inline_literals=True, qualify_columns=False).compile(node).sql
@@ -97,7 +92,8 @@ class MySQLDialect:
         return name[:MAX_IDENTIFIER]
 
     def normalize_type(self, sql_type: str) -> str:
-        return sql_type.lower()
+        kind, paren, size = sql_type.partition("(")
+        return kind.lower() + paren + size
 
     def same_type(self, a: str, b: str) -> bool:
         return self.normalize_type(a) == self.normalize_type(b)
@@ -107,12 +103,10 @@ class MySQLDialect:
         return text
 
     async def normalize_snapshot(self, conn: Connection, snapshot: Snapshot) -> Snapshot:
-        del conn, snapshot
-        _later()
+        return await normalize_snapshot(conn, snapshot)
 
     async def skipped_objects(self, conn: Connection, schemas: Sequence[str]) -> list[str]:
-        del conn, schemas
-        _later()
+        return await skipped_objects(conn, schemas)
 
     async def introspect(
         self,
@@ -122,37 +116,7 @@ class MySQLDialect:
         *,
         references: Sequence[str] | None = None,
     ) -> Snapshot:
-        del conn, schemas, roles, references
-        _later()
-
-    def render(self, steps: Sequence[Step], *, qualify: bool = False) -> list[Statement]:
-        del steps, qualify
-        _later()
-
-    async def acquire_migration_lock(self, conn: Connection, timeout: float) -> None:
-        del conn, timeout
-        _later()
-
-    async def release_migration_lock(self, conn: Connection) -> None:
-        del conn
-        _later()
-
-    async def ensure_migrations_table(self, conn: Connection, schema: str) -> None:
-        del conn, schema
-        _later()
-
-    async def drop_migrations_table(self, conn: Connection, schema: str) -> None:
-        del conn, schema
-        _later()
-
-    async def applied_migrations(self, conn: Connection, schema: str) -> dict[str, str]:
-        del conn, schema
-        _later()
-
-    def record_migration(self, schema: str, name: str, hash: str) -> tuple[str, list[object]]:
-        del schema, name, hash
-        _later()
-
-    def forget_migration(self, schema: str, name: str) -> tuple[str, list[object]]:
-        del schema, name
-        _later()
+        del references
+        if roles:
+            raise SchemaError("mizzle does not manage MySQL roles")
+        return await introspect(conn, schemas)

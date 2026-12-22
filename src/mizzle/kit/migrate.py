@@ -69,6 +69,7 @@ async def apply_statements(
     (not with ``keep_session``), and an index one of them names must be valid, or ``after``
     does not run.
     """
+    from mizzle.dialects.mysql.driver import MySQLConnection
     from mizzle.dialects.sqlite.driver import SQLiteConnection
 
     if isinstance(conn, SQLiteConnection):
@@ -82,6 +83,11 @@ async def apply_statements(
                     raise MigrationError("SQLite foreign key violation in custom SQL") from exc
         else:
             await apply_sqlite(conn, statements, after)
+        return
+    if isinstance(conn, MySQLConnection):  # no transaction: MySQL commits at each CREATE
+        assert after is None  # mysql.migrations.apply() keeps the history
+        for s in statements:
+            await conn.execute(s.sql, [])
         return
     batch: list[Statement] = []
     settings = [] if keep_session else await session_settings(conn)
@@ -584,8 +590,8 @@ async def run_migrations(
     """Apply every pending migration in order, or only those up to ``target``. Returns the
     names that were applied."""
     migrations = directory.migrations()
-    if dialect.name == "sqlite" and schema == "public":
-        schema = "main"
+    if schema == "public":
+        schema = dialect.default_schema
     async with driver.acquire() as conn, migration_lock(conn, dialect, lock_timeout):
         await dialect.ensure_migrations_table(conn, schema)
         applied = await dialect.applied_migrations(conn, schema)
@@ -605,6 +611,16 @@ async def run_migrations(
                     await conn.execute(*record)
         await refuse_commented_out(conn, dialect, pending, applied)
         building = not applied
+        stopped = None
+        if dialect.name == "mysql":
+            from mizzle.dialects.mysql.migrations import partial
+
+            stopped = await partial(conn, schema)
+            if stopped is not None and (not pending or pending[0].name != stopped.name):
+                raise MigrationError(
+                    f"{stopped.name} stopped after {stopped.done} statement(s), but it is not "
+                    "the next migration to run: put its folder back"
+                )
         done: list[str] = []
         previous = {b.name: a for a, b in pairwise(migrations)}
         for migration in pending:
@@ -612,7 +628,10 @@ async def run_migrations(
                 on_apply(migration)
             record = dialect.record_migration(schema, migration.name, migration.hash())
             statements = migration.statements(dialect.name)
-            if await only_recorded(conn, dialect, migrations, pending, migration, building):
+            begun = stopped is not None and stopped.name == migration.name
+            if not begun and await only_recorded(
+                conn, dialect, migrations, pending, migration, building
+            ):
                 statements = []  # pulled from this database: only recorded (K7)
                 building = False
             elif dialect.name == "sqlite" and not migration.custom and migration.name in previous:
@@ -621,6 +640,11 @@ async def run_migrations(
                 await check_table_drops(
                     conn, statements, previous[migration.name].snapshot(dialect.name)
                 )
-            await apply_statements(conn, statements, record, custom=migration.custom)
+            if dialect.name == "mysql":
+                from mizzle.dialects.mysql.migrations import apply
+
+                await apply(conn, schema, migration.name, migration.hash(), statements)
+            else:
+                await apply_statements(conn, statements, record, custom=migration.custom)
             done.append(migration.name)
         return done

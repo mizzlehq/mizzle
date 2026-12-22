@@ -13,6 +13,7 @@ import os
 import sys
 import uuid
 from collections.abc import Awaitable, Callable, Sequence
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Protocol, cast
 from urllib.parse import parse_qs, unquote, urlparse
@@ -326,9 +327,9 @@ def cmd_generate(config: Config, args: Args) -> int:
     # prompt asks you to confirm it (C29).
     statements = dialect.render(steps)
     _guard_data_loss(steps, args.allow_data_loss)
-    # The hints are about PostgreSQL's locks: a SQLite migration holds the database's write
+    # The hints are about PostgreSQL's locks. A SQLite migration holds the database's write
     # lock from start to end, and has no CREATE INDEX CONCURRENTLY.
-    if dialect.name != "sqlite" and (warnings := lock_warnings(steps)):
+    if dialect.name == "postgresql" and (warnings := lock_warnings(steps)):
         listing = "\n".join(f"  - {w}" for w in warnings)
         print(
             f"warning: on a big table these changes block the app while they run:\n{listing}",
@@ -444,8 +445,12 @@ def _migrate_dry_run(config: Config, args: Args, directory: MigrationsDir) -> in
     return 0
 
 
-def _url_target(url: str) -> tuple[str, str]:
+def _url_target(url: str, dialect: str = "postgresql") -> tuple[str, str]:
     """``(host[:port], database)`` from the URL, without any password."""
+    if dialect == "mysql":
+        from mizzle.dialects.mysql.driver import Target
+
+        return Target(url, 10.0).place
     try:
         parsed = urlparse(url)
         port: int | str | None = parsed.port
@@ -498,7 +503,7 @@ def cmd_reset(config: Config, args: Args) -> int:
         database = database_path(config.url())
         host = "sqlite"
     else:
-        host, database = _url_target(config.url())
+        host, database = _url_target(config.url(), config.dialect_name)
     if not database:
         # The driver would connect to ?dbname=, PGDATABASE or the user name instead, so the
         # name the user confirms could differ from the database dropped (B56).
@@ -536,6 +541,8 @@ def cmd_reset(config: Config, args: Args) -> int:
         ),
         len(migrations),
     )
+    if config.dialect_name == "mysql":  # it commits at each CREATE and DROP
+        first = 0
     one_transaction = first == len(migrations)
     if hand and not one_transaction:
         raise MigrationError(
@@ -585,6 +592,13 @@ def cmd_reset(config: Config, args: Args) -> int:
             )
 
             async def rerun(migration: Migration) -> None:
+                if dialect.name == "mysql":
+                    from mizzle.dialects.mysql.migrations import apply
+
+                    statements = migration.statements(dialect.name)
+                    schema, digest = config.migrations_schema, migration.hash()
+                    await apply(conn, schema, migration.name, digest, statements)
+                    return
                 record = dialect.record_migration(
                     config.migrations_schema, migration.name, migration.hash()
                 )
@@ -592,8 +606,9 @@ def cmd_reset(config: Config, args: Args) -> int:
                     conn, migration.statements(dialect.name), record, custom=migration.custom
                 )
 
+            one = nullcontext() if dialect.name == "mysql" else conn.transaction()
             try:
-                async with conn.transaction():  # all drops, or none
+                async with one:  # all drops, or none
                     for statement in dialect.render(steps):
                         await conn.execute(statement.sql, [])
                     # The history table is not in the schema diff; always clear it so
@@ -611,6 +626,11 @@ def cmd_reset(config: Config, args: Args) -> int:
                     if hand
                     else ""
                 )
+                if dialect.name == "mysql":
+                    raise MigrationError(
+                        f"reset stopped while it dropped the managed objects: {exc}. MySQL "
+                        "cannot undo the drops before it; fix the cause and run reset again"
+                    ) from exc
                 raise MigrationError(
                     f"reset failed and was rolled back; the database is unchanged: {exc}{hint}"
                 ) from exc
@@ -620,7 +640,7 @@ def cmd_reset(config: Config, args: Args) -> int:
             for done, migration in enumerate(migrations[first:], first):
                 try:
                     await rerun(migration)
-                except DatabaseError as exc:
+                except (DatabaseError, MigrationError) as exc:
                     raise MigrationError(
                         f"reset dropped the managed objects and re-ran {done} "
                         f"migration(s), then {migration.name} failed: {exc}. The database "
@@ -1037,9 +1057,10 @@ def cmd_info(config: Config, args: Args) -> int:
     async def inspect(driver: Driver, dialect: Dialect) -> tuple[str, dict[str, str], list[Step]]:
         async with driver.acquire() as conn:
             [row] = await conn.fetch_dicts(
-                "SELECT sqlite_version() AS v"
-                if dialect.name == "sqlite"
-                else "SELECT pg_catalog.current_setting('server_version') AS v",
+                {
+                    "sqlite": "SELECT sqlite_version() AS v",
+                    "mysql": "SELECT VERSION() AS v",
+                }.get(dialect.name, "SELECT pg_catalog.current_setting('server_version') AS v"),
                 [],
             )
             latest = _latest(directory, dialect)
@@ -1074,7 +1095,7 @@ def cmd_info(config: Config, args: Args) -> int:
         partial = None
     except MigrationError as exc:  # migrate refuses this state; say so here too (B62)
         partial = str(exc)
-    engine = "SQLite" if config.dialect_name == "sqlite" else "PostgreSQL"
+    engine = {"sqlite": "SQLite", "mysql": "MySQL"}.get(config.dialect_name, "PostgreSQL")
     print(f"  database:    {engine} {version}")
     print(f"  applied:     {len(migrations) - pending} applied, {pending} pending")
     if changed:
@@ -1218,11 +1239,10 @@ def cmd_init(args: Args) -> int:
         force=args.force,
     ):
         print(f"  {line}")
-    example = (
-        "sqlite:///app.db"
-        if args.dialect == "sqlite"
-        else "postgresql://user:password@localhost:5432/db"
-    )
+    example = {
+        "sqlite": "sqlite:///app.db",
+        "mysql": "mysql://user:password@localhost:3306/db",
+    }.get(args.dialect or "", "postgresql://user:password@localhost:5432/db")
     print(
         f"\nNext:\n  export {args.url_env}={example}\n"
         "  mizzle generate   # write the first migration from your schema\n"
@@ -1271,7 +1291,7 @@ def _parser() -> argparse.ArgumentParser:
         p.add_argument("--allow-data-loss", action="store_true")
 
     p = sub.add_parser("init", help="set up mizzle in this project")
-    p.add_argument("--dialect", choices=("postgresql", "sqlite"))
+    p.add_argument("--dialect", choices=("postgresql", "sqlite", "mysql"))
     p.add_argument("--schema", default="db/schema.py", help="schema module file to create")
     p.add_argument("--out", default="migrations", help="migrations folder")
     p.add_argument("--url-env", default="DATABASE_URL", help="env var with the database URL")

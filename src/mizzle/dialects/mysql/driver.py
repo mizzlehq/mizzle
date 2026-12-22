@@ -781,6 +781,8 @@ class Target:
         if options.get("ssl-ca") and "ssl-mode" not in options:
             self.mode = "VERIFY_CA"  # as the mysql client does
         self.timeout = connect_timeout
+        where = options.get("socket") or f"{host or 'localhost'}:{port or 3306}"
+        self.place: tuple[str, str] = where, database  # without the user and password
         self._arguments: dict[str, object] = {
             "host": host or "localhost",
             "port": port or 3306,
