@@ -402,22 +402,26 @@ class Studio:
     def write_state(self) -> bool:
         if self.state_path is None:
             return True
-        target = self.state_path.resolve()  # a symlink stays one
-        part = target.with_name(f"{target.name}.{os.getpid()}")
+        # Never written through a symlink: a project from someone else could point it at any
+        # file of the user. One at state_path is replaced, not followed.
+        part = self.state_path.with_name(f"{self.state_path.name}.{os.getpid()}")
         try:
             # The history holds whatever SQL was run, passwords included (C6): keep the file
             # private to this user, and the folder out of version control.
             folder = self.state_path.parent
             folder.mkdir(parents=True, exist_ok=True)
-            ignore = folder / ".gitignore"
-            if not ignore.exists():
-                ignore.write_text("# mizzle Studio state: query history may hold secrets\n*\n")
+            with (
+                contextlib.suppress(FileExistsError),
+                (folder / ".gitignore").open("x", encoding="utf-8") as f,
+            ):
+                f.write("# mizzle Studio state: query history may hold secrets\n*\n")
             payload = json.dumps({"history": self.history, "saved": self.saved}, indent=2)
             # Through a file of its own, so that another Studio never reads half of it.
-            flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+            part.unlink(missing_ok=True)
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
             with os.fdopen(os.open(part, flags, 0o600), "w", encoding="utf-8") as f:
                 f.write(payload + "\n")
-            part.replace(target)
+            part.replace(self.state_path)
         except OSError:
             log.warning("could not write Studio state %s", self.state_path)
             with contextlib.suppress(OSError):

@@ -2,6 +2,7 @@ import asyncio
 import csv
 import io
 import json
+import os
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -1264,9 +1265,8 @@ def test_a_save_after_a_failed_one_keeps_what_another_studio_saved(
 def test_a_state_file_that_cannot_be_read_is_kept(
     pg_url: str, driver: PostgresDriver, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    real, state = tmp_path / "real.json", tmp_path / "studio.json"
-    state.symlink_to(real)
-    real.write_text(json.dumps({"saved": {"keep": "select 1"}}))
+    state = tmp_path / "studio.json"
+    state.write_text(json.dumps({"saved": {"keep": "select 1"}}))
     read = Path.read_text
 
     def denied(self: Path, *args: Any, **kwargs: Any) -> str:
@@ -1281,14 +1281,33 @@ def test_a_state_file_that_cannot_be_read_is_kept(
     with monkeypatch.context() as patch:
         patch.setattr(Path, "read_text", denied)
         save("lost")
-    assert json.loads(real.read_text())["saved"] == {"keep": "select 1"}
+    assert json.loads(state.read_text())["saved"] == {"keep": "select 1"}
     save("new")
-    assert set(json.loads(real.read_text())["saved"]) == {"keep", "new"}
-    assert state.is_symlink()
+    assert set(json.loads(state.read_text())["saved"]) == {"keep", "new"}
     typo = '{"saved": {"keep": "select 1"},}'  # a mistake in an edit by hand
     state.write_text(typo)
     save("next")
     assert (tmp_path / "studio.json.bad").read_text() == typo
+
+
+def test_the_state_is_never_written_through_a_symlink(
+    pg_url: str, driver: PostgresDriver, tmp_path: Path
+) -> None:
+    # A project from someone else can hold links to files of the user.
+    folder = tmp_path / ".mizzle"
+    folder.mkdir()
+    settings, other, missing = (tmp_path / n for n in ("settings.json", "other", "missing"))
+    settings.write_text('{"mine": 1}')
+    other.write_text("mine")
+    state = folder / "studio.json"
+    state.symlink_to(settings)
+    (folder / f"studio.json.{os.getpid()}").symlink_to(other)
+    (folder / ".gitignore").symlink_to(missing)
+    with make_client(pg_url, state_path=state) as client:
+        client.put("/api/queries/saved/a", json={"sql": "select 1"}, headers=AUTH)
+    assert settings.read_text() == '{"mine": 1}' and other.read_text() == "mine"
+    assert not missing.exists()
+    assert not state.is_symlink() and set(json.loads(state.read_text())["saved"]) == {"a"}
 
 
 def test_contains_after_a_collation_changed_outside_studio(pg_url: str, client: TestClient) -> None:
