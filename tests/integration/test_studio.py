@@ -1,3 +1,4 @@
+import asyncio
 import csv
 import io
 import json
@@ -11,6 +12,8 @@ from starlette.datastructures import URL
 from starlette.testclient import TestClient
 from starlette.types import Receive, Scope, Send
 
+from mizzle import Database
+from mizzle import sql as raw_sql
 from mizzle.core.errors import MigrationError, MizzleError
 from mizzle.dialects.postgres import PostgresDialect
 from mizzle.dialects.postgres.driver import PostgresDriver
@@ -1194,6 +1197,44 @@ def test_contains_with_a_nondeterministic_collation(client: TestClient) -> None:
         assert [r["id"] for r in got["rows"]] == [1], got
     finally:
         run("drop table st_ci; drop collation st_nocase")
+
+
+def test_contains_keeps_the_collation_of_a_column(pg_url: str) -> None:
+    async def prepare() -> None:
+        async with await Database.connect(pg_url) as db:
+            await db.execute(raw_sql("DROP DATABASE IF EXISTS st_plain_c"))
+            await db.execute(raw_sql("CREATE DATABASE st_plain_c TEMPLATE template0 LOCALE 'C'"))
+
+    asyncio.run(prepare())
+    with make_client(pg_url.rpartition("/")[0] + "/st_plain_c") as client:
+        statement = (
+            "drop table if exists st_co; "
+            'create table st_co (id int primary key, v text collate "en-x-icu"); '
+            "insert into st_co values (1, 'ÉCOLE')"
+        )
+        client.post("/api/sql", json={"sql": statement}, headers=AUTH)
+        filters = json.dumps([{"column": "v", "op": "ilike", "value": "%école%"}])
+        got = client.get(
+            "/api/tables/public/st_co/rows", params={"filters": filters}, headers=AUTH
+        ).json()
+        assert [r["id"] for r in got["rows"]] == [1], got  # the C locale folds only ASCII
+
+
+def test_a_state_file_that_cannot_be_saved_loses_no_queries(
+    pg_url: str, driver: PostgresDriver, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state = tmp_path / "studio.json"
+    with make_client(pg_url, state_path=state) as client:
+        client.put("/api/queries/saved/old", json={"sql": "select 1"}, headers=AUTH)
+
+        def full(*_: object) -> None:
+            raise OSError("No space left on device")
+
+        monkeypatch.setattr(Path, "replace", full)
+        client.put("/api/queries/saved/new", json={"sql": "select 2"}, headers=AUTH)
+        client.post("/api/sql", json={"sql": "select 3"}, headers=AUTH)
+        saved = client.get("/api/queries/saved", headers=AUTH).json()["saved"]
+    assert {q["name"] for q in saved} == {"old", "new"}
 
 
 def test_studio_state_file_is_private(pg_url: str, driver: PostgresDriver, tmp_path: Path) -> None:

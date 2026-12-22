@@ -235,6 +235,9 @@ class Studio:
     ops: dict[tuple[str, str], dict[str, Ops]] = field(default_factory=dict)
     history: list[dict[str, object]] = field(default_factory=list)
     saved: dict[str, str] = field(default_factory=dict)
+    unsaved: bool = False  # the last write of the state file failed
+    # Columns with a nondeterministic collation.
+    loose: dict[tuple[str, str], list[str]] = field(default_factory=dict)
     state_path: Path | None = None
     encoding: str = "UTF-8"  # of a SQLite database's text
 
@@ -287,7 +290,7 @@ class Studio:
                 (t["schema"], t["name"]): t for s in snapshots for t in s["tables"].values()
             }
             self.enums = {k: e for s in snapshots for k, e in s["enums"].items()}
-            self.bases, self.composites, self.texts, self.ops = {}, {}, {}, {}
+            self.bases, self.composites, self.texts, self.ops, self.loose = {}, {}, {}, {}, {}
             for row in rows:
                 k, column = (str(row["schema"]), str(row["table"])), str(row["name"])
                 self.bases.setdefault(k, {})[column] = str(row["base"])
@@ -295,6 +298,8 @@ class Studio:
                     self.composites.setdefault(k, []).append(column)
                 if row["extension"]:
                     self.texts.setdefault(k, []).append(column)
+                if row["loose"]:
+                    self.loose.setdefault(k, []).append(column)
                 if row["ops"] is not None:
                     opcast = row["opcast"]
                     self.ops.setdefault(k, {})[column] = (
@@ -393,12 +398,15 @@ class Studio:
             with os.fdopen(os.open(part, flags, 0o600), "w", encoding="utf-8") as f:
                 f.write(payload + "\n")
             part.replace(self.state_path)
+            self.unsaved = False
         except OSError:
+            self.unsaved = True
             log.warning("could not write Studio state %s", self.state_path)
 
     def refresh_state(self) -> None:
-        """Before a change: another Studio of this project may have written the file."""
-        if not self.read_only:
+        """Before a change: another Studio of this project may have written the file. Not
+        after a write that failed: what is only in memory would be lost."""
+        if not self.read_only and not self.unsaved:
             self.load_state()
 
     def record_history(self, sql: str, *, ok: bool) -> None:
@@ -518,6 +526,10 @@ SELECT n.nspname AS schema, c.relname AS table, r.name,
        pg_catalog.format_type(r.oid, r.typmod)
          OPERATOR(pg_catalog.||) pg_catalog.repeat('[]', r.dims) AS base,
        t.typtype {_EQ} 'c' AS composite,
+       EXISTS (SELECT FROM pg_catalog.pg_attribute a
+         JOIN pg_catalog.pg_collation co ON co.oid {_EQ} a.attcollation
+         WHERE a.attrelid {_EQ} r.rel AND a.attname {_EQ} r.name::pg_catalog.name
+           AND NOT co.collisdeterministic) AS loose,
        -- a base type no built-in one (16384: FirstNormalObjectId), an extension's
        t.typtype {_EQ} 'b' AND t.oid OPERATOR(pg_catalog.>=) 16384 AS extension,
        -- an operator outside pg_catalog: both sides are cast to its exact input type
@@ -820,8 +832,9 @@ def _where(
             params.append(pattern)
             like = "~~" if op == "like" else "~~*"
             pattern = f"${len(params)}::pg_catalog.text"
-            # The default collation: ILIKE refuses a nondeterministic one.
-            text = f'{ref}::pg_catalog.text COLLATE pg_catalog."default"'
+            text = f"{ref}::pg_catalog.text"
+            if column["name"] in studio.loose.get((table["schema"], table["name"]), []):
+                text += ' COLLATE pg_catalog."default"'  # ILIKE refuses a nondeterministic one
             match = f"{text} OPERATOR(pg_catalog.{like}) {pattern}"
             grid = _shown(ref, b)
             if grid and column["name"] not in studio.text_columns(table):
