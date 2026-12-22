@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from typing import NoReturn
 
@@ -15,6 +16,11 @@ from mizzle.dialects.base import Connection, ResetMode
 from mizzle.dialects.mysql.compiler import DEFAULT_SCHEMA, MAX_IDENTIFIER, MySQLCompiler
 from mizzle.dialects.mysql.driver import MySQLDriver
 from mizzle.dialects.mysql.types import storage_type
+
+# Types of mizzle.pg that MySQL does not have, or reads back in another form.
+_FOREIGN = frozenset(
+    ("uuid", "jsonb", "bytea", "interval", "inet", "cidr", "macaddr", "money", "xml", "citext")
+)
 
 
 def _later() -> NoReturn:
@@ -58,7 +64,9 @@ class MySQLDialect:
         )
 
     def column_type(self, column: ColumnBase) -> str:
-        if column.enum is not None or column.item is not None:
+        base = column.sql_type.partition("(")[0].lower()
+        undecoded = base in ("boolean", "json", "timestamptz") and column.decoder is None
+        if column.enum is not None or column.item is not None or undecoded or base in _FOREIGN:
             raise SchemaError(
                 f"{column.qualified_name}: MySQL has no {column.sql_type} type; "
                 "use the columns of mizzle.mysql"
@@ -72,7 +80,9 @@ class MySQLDialect:
         if isinstance(value, Node):
             return f"({self.expression(value, casing)})"
         text = MySQLCompiler(casing, inline_literals=True).literal(column.encode(value))
-        # MySQL takes a plain literal for most types, and for these only an expression.
+        # MySQL takes a plain literal for most types, and for these only an expression. A plain
+        # date has no DATE in front.
+        text = re.sub("^(DATE|TIMESTAMP|TIME)(?=')", "", text)
         large = column.sql_type.endswith(("text", "blob")) or column.sql_type == "json"
         return f"({text})" if large else text
 

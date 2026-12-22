@@ -12,11 +12,16 @@ from decimal import Decimal
 import pytest
 
 from mizzle import (
+    CheckViolation,
     Column,
+    Constraint,
     Database,
     DatabaseError,
+    ForeignKeyViolation,
     QueryError,
+    SchemaError,
     Table,
+    UniqueViolation,
     alias,
     and_,
     array_agg,
@@ -24,6 +29,7 @@ from mizzle import (
     between,
     case_,
     cast,
+    check,
     coalesce,
     concat,
     contains,
@@ -45,20 +51,25 @@ from mizzle import (
     has_key,
     ilike,
     in_,
+    index,
     is_distinct_from,
     json_agg,
     jsonb_build_array,
     jsonb_build_object,
     left,
     like,
+    lower,
     lpad,
     many,
     max_,
     not_in,
+    not_like,
     now,
     nullif,
     one,
+    pg,
     placeholder,
+    primary_key,
     regexp_replace,
     right,
     row_number,
@@ -70,6 +81,7 @@ from mizzle import (
     string_agg,
     strpos,
     sum_,
+    unique,
 )
 from mizzle import mysql as my
 
@@ -575,3 +587,130 @@ async def test_functions_agree_with_the_other_databases(people: Database) -> Non
     for missing in (split_part(email, "@", 1), array_agg(Users.id)):
         with pytest.raises(QueryError, match="MySQL does not support"):
             await db.select(missing).from_(Users)
+
+
+class Teams(Table, name="my_teams"):
+    id = my.integer().primary_key()
+    lead_id = my.integer().references(lambda: Workers.id, on_delete="set null")
+    name = my.varchar(30).not_null().default("it's \\ 100%").comment("the team's \\ name")
+    note = my.text().default("a 'long' \\ note")
+    data = my.json[dict[str, object]]().default({"a": ["it's", 1.5, True]})
+    raw = my.blob().default(b"\x00'\\")
+    price = my.numeric(8, 3).default(Decimal("-1.250"))
+    ratio = my.double_precision().default(0.1)
+    day = my.date().default(dt.date(2024, 2, 29))
+    at = my.timestamp().default(dt.datetime(2024, 2, 29, 1, 2, 3, 4))
+    seen = my.timestamp(tz=True).default(now())
+    mood = my.mysql_enum(Mood).default(Mood.SAD)
+    size = my.integer().not_null().default(sql("(1 + 2)"))
+    twice = my.integer().generated_always_as(sql("`size` * 2"))
+
+    @classmethod
+    def config(cls) -> list[Constraint]:
+        return [
+            unique(cls.name, cls.day, name="my_teams_name"),
+            index("my_teams_price").on(cls.price, cls.ratio),
+            index("my_teams_lower").on(lower(cls.name)),
+            check("my_teams_size", gt(cls.size, 0)),
+            check("my_teams_text", not_like(cls.name, "%'\\\\%")),
+        ]
+
+
+class Workers(Table, name="my_workers"):
+    id = my.integer().primary_key()
+    team_id = my.integer().references(lambda: Teams.id, on_delete="cascade")
+    boss_id = my.integer().references(lambda: Workers.id)
+
+
+class Links(Table, name="my_links"):
+    a = my.integer()
+    b = my.varchar(5)
+    n = my.integer()
+
+    @classmethod
+    def config(cls) -> list[Constraint]:
+        return [primary_key(cls.a, cls.b)]
+
+
+async def test_create_all(db: Database) -> None:
+    async with await Database.connect(
+        os.environ["MIZZLE_TEST_MYSQL_URL"], schema=[Workers, Teams, Links]
+    ) as other:
+
+        async def drop() -> None:
+            async with other.driver.acquire() as conn:
+                await conn.execute("SET foreign_key_checks = 0", [])
+                await conn.execute("DROP TABLE IF EXISTS my_teams, my_workers, my_links", [])
+                await conn.execute("SET foreign_key_checks = 1", [])
+
+        await drop()
+        try:
+            await my.create_all(other)
+            await my.create_all(other)
+            await check_teams(other)
+        finally:
+            await drop()
+
+
+async def check_teams(db: Database) -> None:
+    [team] = await db.insert(Teams).values(id=1).returning()
+    assert team.name == "it's \\ 100%"
+    assert team.note == "a 'long' \\ note"
+    assert team.data == {"a": ["it's", 1.5, True]}
+    assert team.raw == b"\x00'\\"
+    assert (team.price, team.ratio) == (Decimal("-1.250"), 0.1)
+    assert (team.day, team.at) == (dt.date(2024, 2, 29), dt.datetime(2024, 2, 29, 1, 2, 3, 4))
+    assert team.seen is not None
+    assert (team.mood, team.size, team.twice) == (Mood.SAD, 3, 6)
+    with pytest.raises(UniqueViolation) as caught:
+        await db.insert(Teams).values(id=2)
+    assert caught.value.constraint == "my_teams_name"
+    with pytest.raises(CheckViolation, match="my_teams_size"):
+        await db.insert(Teams).values(id=2, name="b", size=0)
+    with pytest.raises(ForeignKeyViolation):
+        await db.insert(Workers).values(id=1, team_id=9)
+    await db.insert(Workers).values([{"id": 1, "team_id": 1}, {"id": 2, "boss_id": 1}])
+    await db.update(Teams).set(lead_id=2).where(eq(Teams.id, 1))
+    [link] = await db.insert(Links).values(a=1, b="x").returning()
+    assert (link.a, link.b, link.n) == (1, "x", None)
+    twice = [{"a": 2, "b": "x"}, {"a": 1, "b": "y"}]
+    links = await db.insert(Links).values(twice).returning(Links.a, Links.b)
+    assert links == [(2, "x"), (1, "y")]
+    # The foreign key checks are on again.
+    with pytest.raises(ForeignKeyViolation):
+        await db.insert(Teams).values(id=5, name="c", lead_id=77)
+
+
+async def test_tables_that_mysql_cannot_create(db: Database) -> None:
+    class LongKey(Table, name="my_bad"):
+        id = my.text().primary_key()
+
+    class Partial(Table, name="my_bad"):
+        id = my.integer().primary_key()
+
+        @classmethod
+        def config(cls) -> list[Constraint]:
+            return [index("i").on(cls.id).where(gt(cls.id, 1))]
+
+    class Arrays(Table, name="my_bad"):
+        id = my.integer().primary_key()
+        tags = pg.array(pg.text())
+
+    class Elsewhere(Table, name="my_bad"):
+        id = pg.uuid().primary_key()
+
+    class Undecoded(Table, name="my_bad"):
+        id = my.integer().primary_key()
+        flag = pg.boolean()
+
+    for table, words in (
+        (LongKey, "varchar"),
+        (Partial, "partial"),
+        (Arrays, "mizzle.mysql"),
+        (Elsewhere, "mizzle.mysql"),
+        (Undecoded, "mizzle.mysql"),
+    ):
+        url = os.environ["MIZZLE_TEST_MYSQL_URL"]
+        async with await Database.connect(url, schema=[table]) as other:
+            with pytest.raises(SchemaError, match=words):
+                await my.create_all(other)

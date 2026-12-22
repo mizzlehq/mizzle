@@ -186,7 +186,11 @@ def _hidden(message: str) -> str:
 
     def quoted(match: re.Match[str]) -> str:
         before = message[: match.start()].rstrip().lower()
-        return match[0] if before.endswith(("column", "key", "field")) else "(value hidden)"
+        return (
+            match[0]
+            if before.endswith(("column", "constraint", "key", "field"))
+            else "(value hidden)"
+        )
 
     return _QUOTED.sub(quoted, message)
 
