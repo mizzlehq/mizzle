@@ -1536,6 +1536,18 @@ def test_only_operator_classes_take_a_schema() -> None:
         ("table users {\n users int\n}\ntable b {\n a int\n @@index(a) @name(users)\n}\n", 6),
         ("table a {\n x int @id\n}\ntable b {\n x int\n @@unique(x) @name(a_pkey)\n}\n", 6),
         ("table a_b {\n c int @unique\n}\ntable a {\n b_c int @unique\n}\n", 4),
+        (  # the same name for a check, and in another schema, is no clash
+            "table a {\n x int\n @@index(x) @name(n)\n}\n"
+            "table c {\n x int\n @@index(x) @name(n)\n}\n"
+            "table d {\n x int\n @@check(x > 0) @name(n)\n}\n",
+            7,
+        ),
+        ("enum s.st { a }\ntable s.st {\n a int\n}\n\ntable st {\n a int\n}\n", 2),
+        (
+            "table `terms of use` {\n a int\n @@index(a)\n}\n"
+            "table `terms of use_a_idx` {\n a int\n}\n",
+            5,
+        ),
     ],
 )
 def test_a_name_used_twice_has_a_line(source: str, line: int) -> None:
@@ -1568,3 +1580,33 @@ def test_format_of_stdin(
     assert run(b"table t {\n  a int\n}\n", "--check") == 0
     assert run(b"\xff") == 1
     assert "stdin.mizzle: a .mizzle file must be UTF-8" in capsys.readouterr().err
+
+
+def test_a_default_cast_to_bpchar_keeps_its_meaning() -> None:
+    snapshot = to_snapshot('table t {\n  id int @id\n  a text @default("x")\n}\n')
+    column = snapshot["tables"]["public.t"]["columns"]["a"]
+    column["default"] = "'a\nb   '::bpchar"  # a text column gets no spaces from it
+    with pytest.raises(SchemaError, match="cannot write"):
+        to_mizzle(snapshot)
+    column["type"] = "character(9)"
+    assert '@default("a\\nb   ")' in to_mizzle(snapshot)
+
+
+def test_format_of_stdin_is_utf8(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from mizzle.kit.cli import main
+
+    out = io.BytesIO()
+    monkeypatch.setattr("sys.stdin", io.TextIOWrapper(io.BytesIO("// é 用户\n".encode())))
+    monkeypatch.setattr("sys.stdout", io.TextIOWrapper(out, encoding="cp1252"))
+    assert main(["format", "-"]) == 0
+    assert out.getvalue().decode() == "// é 用户\n"
+
+
+@pytest.mark.parametrize("option", ["self", "class"])
+def test_index_options_named_like_python_words(option: str) -> None:
+    source = f"table t {{\n  a int\n  @@index(a) @name(i) @with({option}: 1)\n}}\n"
+    names: dict[str, object] = {}
+    exec(to_python(source), names)
+    assert to_snapshot(source)["tables"]["public.t"]["indexes"]["i"].get("options") == {option: "1"}

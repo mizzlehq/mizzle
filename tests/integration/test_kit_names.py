@@ -6,9 +6,12 @@ from pathlib import Path
 
 import pytest
 
+from mizzle import Database
+from mizzle.dialects.base import Connection
+from mizzle.kit import migrate
 from tests.integration.test_kit_cli import cli, kit_url
 from tests.integration.test_kit_push_pull import assert_settled, home, pushed
-from tests.integration.test_kit_settles import declare_python, doctor, migrated
+from tests.integration.test_kit_settles import custom, declare_python, doctor, migrated
 from tests.integration.test_kit_unmanaged import execute, fetch_one
 
 __all__ = ["home", "kit_url"]  # fixtures
@@ -284,6 +287,64 @@ async def test_a_unique_on_the_primary_key_is_no_difference(
     await assert_settled(capsys)
 
 
+@pytest.mark.parametrize("command", ["generate", "push"])
+@pytest.mark.parametrize(
+    ("steps", "expected"),
+    [
+        (["id a|unique(cls.a, name='uq')"], ["uq"]),  # its name on another column
+        (["id a b|", "a id b|"], None),  # removed, then the key moves
+        (["id a b|unique(cls.id, name='uq')", "a id b|unique(cls.id, name='uq')"], ["uq"]),
+    ],
+)
+async def test_a_unique_on_the_primary_key_is_not_forgotten(
+    home: Path,
+    kit_url: str,
+    capsys: Output,
+    command: str,
+    steps: list[str],
+    expected: list[str] | None,
+) -> None:
+    await execute(
+        kit_url,
+        "CREATE TABLE t (id int PRIMARY KEY, a int NOT NULL); "
+        "ALTER TABLE t ADD CONSTRAINT uq UNIQUE (id)",
+    )
+    await pulled(home, capsys)
+    await migrated(capsys)
+    for step in steps:
+        names, _, config = step.partition("|")
+        first, second, *more = names.split()
+        columns = [f"{first} = integer().primary_key()", f"{second} = integer().not_null()"]
+        declare_python(
+            home, table("t", *columns, *(f"{n} = integer()" for n in more), config=config)
+        )
+        if command == "generate":
+            assert await cli("generate", "--allow-data-loss") == 0
+            await migrated(capsys)
+        else:
+            await pushed(capsys, "--allow-data-loss")
+    assert (await fetch_one(kit_url, _UNIQUES))[0] == expected
+    await assert_settled(capsys)
+
+
+async def test_a_unique_that_an_older_version_left_out_can_go(
+    home: Path, kit_url: str, capsys: Output
+) -> None:
+    for config in (
+        "unique(cls.a, name='x'), unique(cls.id, name='y')",
+        "",
+        "unique(cls.b, name='y')",
+    ):
+        a = "a = integer().unique()"
+        declare_python(home, table("t", ID, a, "b = integer()", config=config))
+        assert await cli("generate") == 0
+        await migrated(capsys)
+        if "'x'" in config:  # as CREATE TABLE of an older version
+            await execute(kit_url, "ALTER TABLE t DROP CONSTRAINT x, DROP CONSTRAINT y")
+    assert (await fetch_one(kit_url, _UNIQUES))[0] == ["t_a_key", "y"]
+    await assert_settled(capsys)
+
+
 async def test_an_older_history_with_a_repeated_unique(
     home: Path, kit_url: str, capsys: Output
 ) -> None:
@@ -293,7 +354,7 @@ async def test_an_older_history_with_a_repeated_unique(
     declare_python(home, source)
     assert await cli("generate") == 0
     await migrated(capsys)
-    assert (await fetch_one(kit_url, _UNIQUES))[0] is None
+    await execute(kit_url, "ALTER TABLE t DROP CONSTRAINT t_id_key")  # as an older version
     assert "drift:       none" in await doctor(capsys)
     await assert_settled(capsys)
 
@@ -425,3 +486,20 @@ async def test_a_constraint_with_the_name_of_a_not_null(
     await emptied(kit_url)
     await pushed(capsys)
     await assert_settled(capsys)
+
+
+async def test_a_temp_table_with_deferred_checks_and_an_on_connect_hook(
+    home: Path, kit_url: str
+) -> None:
+    async def hook(conn: Connection) -> None:
+        await conn.execute("SET lock_timeout = '5s'", [])
+
+    declare_python(home, table("t", ID))
+    assert await cli("generate") == 0
+    await custom(
+        home,
+        "CREATE TEMP TABLE x (id int PRIMARY KEY, r int REFERENCES x DEFERRABLE INITIALLY "
+        "DEFERRED);\nINSERT INTO x VALUES (1, 2), (2, 1);\nINSERT INTO t SELECT id FROM x;",
+    )
+    async with await Database.connect(kit_url, on_connect=hook) as db:
+        assert len(await migrate(db, home / "migrations")) == 2

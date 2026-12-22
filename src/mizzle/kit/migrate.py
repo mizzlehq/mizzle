@@ -144,6 +144,8 @@ async def restore_session(conn: Connection, settings: list[tuple[object, ...]]) 
 
     await conn.execute("RESET SESSION AUTHORIZATION; RESET ROLE; RESET ALL", [])
     if isinstance(conn, PostgresConnection):
+        if conn.has_on_connect():  # its DISCARD TEMP refuses tables with checks to come
+            await check_constraints_now(conn)
         await conn.run_on_connect()
         now = await session_settings(conn)
         if now == settings:

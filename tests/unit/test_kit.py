@@ -556,9 +556,26 @@ def test_a_body_ends_after_any_case(value: str) -> None:
     assert transaction_control(f"{body}; COMMIT; SELECT 1") == "COMMIT"
 
 
-def test_a_body_without_a_clear_end_hides_no_commit() -> None:
-    body = "CREATE FUNCTION f() RETURNS int BEGIN ATOMIC SELECT a case; END"
-    assert transaction_control(f"{body}; COMMIT") is not None
+@pytest.mark.parametrize(
+    "body",
+    [
+        "SELECT a case;",
+        "SELECT a end FROM u;",
+        "SELECT CASE WHEN true THEN u.as END FROM u;",
+        "SELECT CASE WHEN true THEN 1 END end; SELECT 2;",
+        "",
+    ],
+)
+def test_names_like_keywords_do_not_move_the_end_of_a_body(body: str) -> None:
+    function = f"CREATE FUNCTION f() RETURNS int LANGUAGE sql BEGIN ATOMIC {body} END"
+    other = "CREATE FUNCTION g() RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT 1; END"
+    assert split_statements(f"{function}; {other}; SELECT 1") == [function, other, "SELECT 1"]
+    assert transaction_control(f"{function}; COMMIT; {other};") == "COMMIT"
+
+
+def test_a_body_without_an_end_hides_no_commit() -> None:
+    body = "CREATE FUNCTION f() RETURNS int BEGIN ATOMIC SELECT 1"
+    assert transaction_control(f"{body}; COMMIT") == "COMMIT"
 
 
 def test_commit_after_a_breakpoint_is_transaction_control(tmp_path: Path) -> None:

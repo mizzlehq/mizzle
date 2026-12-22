@@ -118,27 +118,26 @@ _WITH_BODY = re.compile(r"CREATE (?:OR REPLACE )?(FUNCTION|PROCEDURE|RULE)")
 def _statement_ends(text: str, start: int = 0, bodies: bool = True) -> Iterator[int]:
     """Offsets of the semicolons that end a statement, as psql finds them: not one inside the
     ``BEGIN ATOMIC ... END`` body of a function, or the ``DO (a; b)`` of a rule. Words are
-    read only outside quotes and comments (K3), and a ``CASE ... END`` inside the body does
-    not close it (K2)."""
+    read only outside quotes and comments (K3). Each statement in a body ends in a semicolon,
+    so the END that closes it follows one: any other is a name or ends a CASE."""
     words: list[str] = []  # the statement's first four, which name what it creates
     prev, body = "", ""  # the last word or character, and what _WITH_BODY found
     parens = 0
-    depth: int | None = None  # CASE nesting inside a BEGIN ATOMIC body; None outside one
-    opened = 0  # where that body starts
+    opened: int | None = None  # where the BEGIN ATOMIC body starts; None outside one
     i, n = start, len(text)
     while i < n:
         if (end := _skip(text, i)) is not None:
             if _comment_end(text, i) is None:
-                prev = text[i]  # t."name" END: this END follows a name, not a dot
+                prev = text[i]
             i = end
             continue
         ch = text[i]
         if not _is_ident_char(text, i):
-            if ch == ";" and depth is None and not (parens and body == "RULE"):
+            if ch == ";" and opened is None and not (parens and body == "RULE"):
                 yield i
                 words, body, parens = [], "", 0
             parens = max(0, parens + (ch == "(") - (ch == ")"))
-            if not ch.isspace() and not (ch == "." and prev[:1].isdigit()):  # the number 1.
+            if not ch.isspace():
                 prev = ch
             i += 1
             continue
@@ -150,19 +149,14 @@ def _statement_ends(text: str, start: int = 0, bodies: bool = True) -> Iterator[
             words.append(word)
             if (match := _WITH_BODY.fullmatch(" ".join(words))) is not None:
                 body = match.group(1)
-        if prev in ("AS", "."):  # a column label or name: "AS end", "t.case"
-            pass
-        elif depth is not None:
-            if word == "CASE":
-                depth += 1
-            elif word == "END":
-                depth = None if depth == 0 else depth - 1
+        if opened is not None:
+            if word == "END" and prev in (";", "ATOMIC"):
+                opened = None
         elif bodies and word == "ATOMIC" and prev == "BEGIN" and body and not parens:
-            depth, opened = 0, j
+            opened = j
         prev, i = word, j
-    if depth is not None:
-        # No end found (a column named "case" without AS, say): better to split too much than
-        # to miss a COMMIT after the body.
+    if opened is not None:
+        # No end found: better to split too much than to miss a COMMIT after the body.
         yield from _statement_ends(text, opened, bodies=False)
 
 

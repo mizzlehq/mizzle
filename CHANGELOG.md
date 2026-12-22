@@ -54,6 +54,23 @@
 - Fixed: two uniques on the same columns, and names that clash with a serial's sequence or a
   `NOT NULL` of PostgreSQL 18.
 - `mizzle format - --check` works.
+- Fixed: a `UNION` inside a grouped query, sorted by the text of a group key, could give
+  wrong rows.
+- Fixed on SQLite: a byte order mark in the middle of a migration, seed or raw statement hid
+  the statement after it from the safety checks.
+- Fixed: a SQLite default with a CRLF line end is written as `char(13, 10)`, so `pull`,
+  `generate` and `squash` work with it.
+- Fixed on SQLite: old rows with a broken foreign key stopped a change of the primary key.
+- Fixed: `listen()` read with short timeouts did not notice a dead connection, and
+  `copy_to()` to a file that hangs ignored its timeout.
+- A `host` or `port` option next to a host in the database URL is an error; it was ignored.
+- Fixed in Studio: two Studios at once lost each other's history and saved queries; the last
+  digits of floats could be missing; Enter in a Japanese, Chinese or Korean input saved the
+  cell too early.
+- `index(...).with_()` accepts every option name.
+- If `push` makes the same change each time after the update, run `mizzle pull --update`
+  once. This can occur when the role's `search_path` starts with a schema other than
+  `public` and both schemas have a table or enum of the same name.
 - After the update, the first `generate` on SQLite can rebuild a table or index whose
   expression mixes dates and timestamps, or integers and floats.
 

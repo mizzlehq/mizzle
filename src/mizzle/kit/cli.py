@@ -13,14 +13,13 @@ import os
 import sys
 import uuid
 from collections.abc import Awaitable, Callable, Sequence
-from dataclasses import replace
 from pathlib import Path
 from typing import Protocol, cast
 from urllib.parse import parse_qs, unquote, urlparse
 
 from mizzle.core.errors import DatabaseError, DataLossBlocked, MigrationError, MizzleError
 from mizzle.core.snapshot import Snapshot, empty_snapshot
-from mizzle.core.steps import CreateTable, Statement, Step
+from mizzle.core.steps import CreateTable, Step
 from mizzle.dialects.base import Connection, Dialect, Driver
 from mizzle.kit.codegen import render_schema_module, render_types_module
 from mizzle.kit.config import Config, load_config
@@ -341,7 +340,7 @@ def cmd_generate(config: Config, args: Args) -> int:
     print(f"Created {migration.sql_path} ({len(steps)} changes)")
     types_path = _types_path(config)
     if types_path.exists():
-        types_path.write_text(render_types_module(tables), encoding="utf-8")
+        types_path.write_text(render_types_module(tables), encoding="utf-8", newline="\n")
         print(f"Updated {types_path}")
     return 0
 
@@ -769,15 +768,6 @@ def cmd_push(config: Config, args: Args) -> int:
     return asyncio.run(_with_driver(config, run))
 
 
-def _pulled(config: Config, steps: Sequence[Step]) -> list[Statement]:
-    statements = config.dialect().render(steps)
-    if config.dialect_name != "sqlite":
-        return statements
-    from mizzle.dialects.sqlite.introspect import spell_carriage_returns
-
-    return [replace(s, sql=spell_carriage_returns(s.sql)) for s in statements]
-
-
 def cmd_pull(config: Config, args: Args) -> int:
     # A new project gets the pulled tables as its schema module. An existing schema module
     # is never overwritten (the result goes next to it, to compare and copy from), unless
@@ -841,11 +831,11 @@ def cmd_pull(config: Config, args: Args) -> int:
     # The file before the record (S04): a write that failed after the migration was recorded
     # left the file old, and the next pull --update said "Up to date with the database."
     out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(text, encoding="utf-8")
+    out.write_text(text, encoding="utf-8", newline="\n")
     print(f"Wrote {out} ({len(snapshot['tables'])} tables)")
     if update:
         snapshot["id"], snapshot["prev_id"] = str(uuid.uuid4()), previous["id"]
-        statements = _pulled(config, steps)
+        statements = config.dialect().render(steps)
         migration = directory.write(args.name or "pull", statements, snapshot, PULLED_HEADER)
         print(f"Recorded {migration.path} ({len(steps)} changes, already in the database)")
     if not directory.migrations():
@@ -857,7 +847,7 @@ def cmd_pull(config: Config, args: Args) -> int:
             f"{BASELINE}\n-- Pulled from an existing database. migrate records it as applied "
             "where these objects exist, and creates them on an empty database.\n"
         )
-        migration = directory.write("pull", _pulled(config, steps), snapshot, header)
+        migration = directory.write("pull", config.dialect().render(steps), snapshot, header)
         print(f"Created baseline {migration.path}")
     return 0
 
@@ -1119,7 +1109,7 @@ def cmd_drop(config: Config, args: Args) -> int:
 def cmd_typegen(config: Config, args: Args) -> int:
     tables = config.load_tables()
     path = Path(args.out) if args.out else _types_path(config)
-    path.write_text(render_types_module(tables), encoding="utf-8")
+    path.write_text(render_types_module(tables), encoding="utf-8", newline="\n")
     print(f"Wrote {path}")
     return 0
 
@@ -1167,7 +1157,7 @@ def cmd_schema(args: Args) -> int:
         dialect=_schema_dialect(args),
         casing=config.casing if config else None,
     )
-    out.write_text(text, encoding="utf-8")
+    out.write_text(text, encoding="utf-8", newline="\n")
     print(f"Wrote {out}")
     return 0
 
@@ -1183,7 +1173,8 @@ def cmd_format(args: Args) -> int:
             if formatted != text:
                 print("Would format stdin.mizzle")
             return int(formatted != text)
-        sys.stdout.write(formatted)
+        sys.stdout.flush()
+        sys.stdout.buffer.write(formatted.encode())  # UTF-8 like the file, not the locale's
         return 0
     changed: list[str] = []
     for name in args.files:

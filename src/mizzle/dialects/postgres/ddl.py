@@ -1037,8 +1037,9 @@ def render_step(step: Step) -> Statement:
             )
         case AddForeignKey(schema=schema, table=table, foreign_key=fk):
             return alter(schema, table, f"ADD {_foreign_key(fk)}")
-        case DropConstraint(schema=schema, table=table, name=name):
-            return alter(schema, table, f"DROP CONSTRAINT {quote(name)}")
+        case DropConstraint(schema=schema, table=table, name=name, if_exists=if_exists):
+            maybe = "IF EXISTS " if if_exists else ""
+            return alter(schema, table, f"DROP CONSTRAINT {maybe}{quote(name)}")
         case ValidateConstraint(schema=schema, table=table, name=name):
             return alter(schema, table, f"VALIDATE CONSTRAINT {quote(name)}")
         case RenameConstraint(schema=schema, table=table, old=old, new=new):

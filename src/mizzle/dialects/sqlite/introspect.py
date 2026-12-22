@@ -20,8 +20,9 @@ from mizzle.dialects.base import Connection
 from mizzle.dialects.sqlite.migrations import trimmed
 from mizzle.dialects.sqlite.types import identifier_key, rowid_column
 
+# SQLite skips a byte order mark at the start of a token; inside a word it is a letter.
 _TOKEN = re.compile(
-    r"""--[^\n]*|/\*.*?\*/|'(?:''|[^'])*'|"(?:""|[^"])*"|`(?:``|[^`])*`|\[[^\]]*\]|[\w$\x80-\U0010ffff]+|[^\s]""",
+    r"""--[^\n]*|/\*.*?\*/|'(?:''|[^'])*'|"(?:""|[^"])*"|`(?:``|[^`])*`|\[[^\]]*\]|\ufeff|[\w$\x80-\U0010ffff]+|[^\s]""",
     re.S,
 )
 
@@ -71,6 +72,11 @@ def spell_carriage_returns(sql: str) -> str:
         return "(" + text.replace("\r\n", "' || char(13, 10) || '") + ")"
 
     return _TOKEN.sub(spell, sql)
+
+
+def one_form(sql: str) -> str:
+    """``sql`` with the line ends that a migration file can hold."""
+    return spell_carriage_returns(newlines(sql))
 
 
 def numbered_parameters(sql: str) -> str:

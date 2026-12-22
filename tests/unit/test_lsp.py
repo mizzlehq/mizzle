@@ -203,6 +203,31 @@ def complete(line: str) -> set[str]:
     return {cast(str, item["label"]) for item in items}
 
 
+def complete_after(text: str) -> dict[object, object]:
+    """What is written for each suggestion at the | in ``text``."""
+    before, _, after = text.partition("|")
+    position = {"line": before.count("\n"), "character": len(before.rpartition("\n")[2])}
+    request = {"textDocument": {"uri": URI}, "position": position}
+    _, got = session(
+        opened(before + after),
+        {"id": 1, "method": "textDocument/completion", "params": request},
+    )
+    items = cast(list[dict[str, object]], got[-1]["result"])
+    return {item["label"]: item.get("insertText", item["label"]) for item in items}
+
+
+def test_completion_of_names_in_a_schema_after_an_open_backtick() -> None:
+    tables = "table shop.orders {\n  id int @id\n}\ntable shop.`o o` {\n  id int @id\n}\n"
+    refer = "table a {\n  id int @id\n  x int -> "
+    written = complete_after(f"{tables}{refer}`|\n}}\n")
+    assert written["shop.orders"] == "shop`.`orders`"
+    assert complete_after(f"{tables}{refer}`|`\n}}\n")["shop.o o"] == "shop`.`o o"
+    for text in ("  x int @`|", "  x int -> b.id @on_delete(`|", "  @@index(`id`|)", "  x `i|"):
+        assert not {"id", "cascade", "integer", "`id`"} & set(
+            complete_after(f"{refer}a.id\n{text}\n}}\n")
+        )
+
+
 def test_completion_after_an_open_backtick() -> None:
     for rest, end in (("", "`"), ("`", "")):
         text = f"table `Odd T` {{\n  id int @id\n}}\ntable a {{\n  x int -> `Odd{rest}\n}}\n"

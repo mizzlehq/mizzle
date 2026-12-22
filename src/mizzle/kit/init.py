@@ -116,17 +116,19 @@ def init_project(
         separator = (
             "" if not text or text.endswith("\n\n") else ("\n" if text.endswith("\n") else "\n\n")
         )
-        pyproject.write_text(f"{text}{separator}[tool.mizzle]\n{settings}", encoding="utf-8")
+        pyproject.write_text(
+            f"{text}{separator}[tool.mizzle]\n{settings}", encoding="utf-8", newline="\n"
+        )
         done.append("added [tool.mizzle] to pyproject.toml")
     else:
-        own.write_text(settings, encoding="utf-8")
+        own.write_text(settings, encoding="utf-8", newline="\n")
         done.append("wrote mizzle.toml")
 
     if schema_file.exists():
         done.append(f"kept existing {schema_file.relative_to(root)}")
     else:
         schema_file.parent.mkdir(parents=True, exist_ok=True)
-        schema_file.write_text(starter, encoding="utf-8")
+        schema_file.write_text(starter, encoding="utf-8", newline="\n")
         done.append(f"wrote starter schema {schema_file.relative_to(root)}")
 
     migrations = root / out

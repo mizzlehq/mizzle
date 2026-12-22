@@ -244,8 +244,8 @@ def build_snapshot(
                     if constraint.enabled or constraint.force:
                         snap["rls"] = RlsSnap(enabled=constraint.enabled, force=constraint.force)
 
-        # CREATE TABLE drops a UNIQUE that repeats the key, so diff() ignores one too.
-        if pk := snap["primary_key"]:
+        # SQLite makes no index for a UNIQUE that repeats the key.
+        if dialect.name == "sqlite" and (pk := snap["primary_key"]):
             snap["uniques"] = {
                 n: u for n, u in snap["uniques"].items() if u["columns"] != pk["columns"]
             }
@@ -273,33 +273,54 @@ def build_snapshot(
     return snapshot
 
 
+type _Item = tuple[str, str, str, str]
+
+
+class SharedNameError(SchemaError):
+    """Two items of a schema need one name. ``items`` holds the (kind, schema, table, name)
+    of both, so that the .mizzle reader finds their lines."""
+
+    def __init__(self, message: str, *items: _Item) -> None:
+        super().__init__(message)
+        self.items: tuple[_Item, ...] = items
+
+
 def _check_shared_names(snapshot: Snapshot) -> None:
     """In a PostgreSQL schema, tables, views and indexes (a key makes one too) share their
     names, and each table and view also makes a type, as an enum does."""
-    relations: dict[tuple[str, str], str] = {}
+    relations: dict[tuple[str, str], tuple[str, _Item]] = {}
 
-    def claim(schema: str, name: str, what: str) -> None:
+    def claim(schema: str, name: str, what: str, kind: str, owner: str) -> None:
+        item = (kind, schema, owner, name)
         if other := relations.get((schema, name)):
-            raise SchemaError(
-                f"{other} and {what} are both named {name!r} in schema {schema!r}; "
-                "PostgreSQL needs a name for each: rename one"
+            raise SharedNameError(
+                f"{other[0]} and {what} are both named {name!r} in schema {schema!r}; "
+                "PostgreSQL needs a name for each: rename one",
+                other[1],
+                item,
             )
-        relations[schema, name] = what
+        relations[schema, name] = what, item
 
     relatives = [*snapshot["tables"].values(), *snapshot.get("views", {}).values()]
     for relation in relatives:
-        claim(relation["schema"], relation["name"], f"{relation['name']} itself")
+        claim(
+            relation["schema"],
+            relation["name"],
+            f"{relation['name']} itself",
+            "table",
+            relation["name"],
+        )
     for enum_type in snapshot["enums"].values():
         if (enum_type["schema"], enum_type["name"]) in relations:
-            claim(enum_type["schema"], enum_type["name"], "an enum type")
+            claim(enum_type["schema"], enum_type["name"], "an enum type", "enum", "")
     for relation in relatives:
         schema, owner = relation["schema"], relation["name"]
         for name in relation.get("indexes", {}):
-            claim(schema, name, f"an index of {owner}")
+            claim(schema, name, f"an index of {owner}", "index", owner)
     for table in snapshot["tables"].values():
         pk = table["primary_key"]
         for name in [*table["uniques"], *([pk["name"]] if pk else [])]:
-            claim(table["schema"], name, f"a key of {table['name']}")
+            claim(table["schema"], name, f"a key of {table['name']}", "key", table["name"])
         kinds: dict[str, str] = {}
         for name, kind in constraint_names(table):
             if name in kinds:

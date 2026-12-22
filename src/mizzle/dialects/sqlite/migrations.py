@@ -106,26 +106,26 @@ def temporary_name(base: str, occupied: set[str]) -> str:
 
 def trimmed(table: TableSnap) -> TableSnap:
     """``table`` with expressions as SQLite stores and introspection reads them: without
-    surrounding whitespace, with plain line ends (a CRLF script made the table), and without
-    a UNIQUE that repeats the primary key, as build_snapshot. Snapshots keep the model's
-    text, older ones included."""
-    from mizzle.dialects.sqlite.introspect import key_parts, newlines, unquote
+    surrounding whitespace, with line ends that a migration file can hold, and without a
+    UNIQUE that repeats the primary key, as build_snapshot. Snapshots keep the model's text,
+    older ones included."""
+    from mizzle.dialects.sqlite.introspect import key_parts, one_form, unquote
 
     table = copy.deepcopy(table)
     for column in table["columns"].values():
         if column["default"] is not None:
-            column["default"] = newlines(column["default"].strip())
+            column["default"] = one_form(column["default"].strip())
         if generated := column.get("generated"):
-            generated["expression"] = newlines(generated["expression"].strip())
+            generated["expression"] = one_form(generated["expression"].strip())
     for check in table["checks"].values():
-        check["expression"] = newlines(check["expression"].strip())
+        check["expression"] = one_form(check["expression"].strip())
     names = {identifier_key(n): n for n in table["columns"]}
     for index in table["indexes"].values():
         if index["where"] is not None:
             # SQLite drops the last semicolon of a statement, also one that ends a comment.
-            index["where"] = newlines(index["where"].strip().rstrip("; \t\r\n"))
+            index["where"] = one_form(index["where"].strip().rstrip("; \t\r\n"))
         if "expression" in index:
-            index["expression"] = newlines(index["expression"].strip())
+            index["expression"] = one_form(index["expression"].strip())
             # sql("name") as a key is that column.
             keys = list(key_parts(f"({index['expression']}\n)"))
             columns = [names.get(identifier_key(unquote(k[0]))) for k in keys if len(k) == 1]
@@ -262,7 +262,11 @@ def _conversion(ref: str, new: str, source: str, target: str) -> tuple[str, str]
             offset = f"substr(rtrim({ref}), -6)"
             utc = f"ifnull(date(substr({ref}, 1, 19) || {offset}), date({ref}))"
             zoned = f"substr({ref}, 11) GLOB '*:*' AND {offset} GLOB '[-+][0-9][0-9]:[0-9][0-9]'"
-            date = f"CASE WHEN {zoned} THEN {utc} ELSE {day} END"
+            midnight = f"ltrim(substr({ref}, 11), ' T') LIKE '24:%'"  # it is of the next day
+            date = (
+                f"CASE WHEN {zoned} THEN {utc} "
+                f"WHEN {midnight} THEN date({day}, '+1 day') ELSE {day} END"
+            )
             return (
                 f"CASE WHEN {valid} THEN {date} ELSE {ref} END",
                 f"date({new}) = {new} AND {new} > '0001'",
@@ -419,12 +423,14 @@ def split_sql(text: str) -> list[str]:
 
 # child, parent, and a description or the rowid (None without one) and columns of the row
 type ForeignKeyProblem = tuple[str, str, str | tuple[object, str]]
+# The tables, the broken foreign keys, and each child table's INTEGER PRIMARY KEY, if any.
+type ForeignKeyState = tuple[set[str], list[ForeignKeyProblem], dict[str, str | None]]
 
 _MISSING = "missing table"
 _MISMATCH = "foreign key mismatch"  # SQLite's text names both tables, which can be renamed
 
 
-async def foreign_key_problems(conn: Connection) -> tuple[set[str], list[ForeignKeyProblem]]:
+async def foreign_key_problems(conn: Connection) -> ForeignKeyState:
     """The tables of the database, and the foreign keys that are broken in it."""
     names = await conn.fetch("SELECT name FROM main.sqlite_schema WHERE type='table'", [])
     tables = {identifier_key(str(name)) for (name,) in names}
@@ -432,12 +438,16 @@ async def foreign_key_problems(conn: Connection) -> tuple[set[str], list[Foreign
     children: dict[str, dict[object, str]] = {}  # child -> foreign key id -> its columns
     # foreign_key_check only lists broken rows. An empty child table can
     # still refer to a dropped parent, making subsequent inserts fail.
-    for child, parent, number, seq, column in await conn.fetch(
-        """SELECT child.name, fk."table", fk.id, fk.seq, fk."from" FROM main.sqlite_schema AS child
+    numbered: dict[str, str | None] = {}
+    for child, parent, number, seq, column, key in await conn.fetch(
+        """SELECT child.name, fk."table", fk.id, fk.seq, fk."from",
+           (SELECT max(name) FROM pragma_table_info(child.name, 'main') WHERE pk
+            HAVING count(*) = 1 AND upper(max(type)) = 'INTEGER') FROM main.sqlite_schema AS child
            JOIN pragma_foreign_key_list(child.name, 'main') AS fk
            WHERE child.type='table' ORDER BY child.name, fk.id, fk.seq""",
         [],
     ):
+        numbered[identifier_key(str(child))] = None if key is None else identifier_key(str(key))
         columns = children.setdefault(str(child), {})
         columns[number] = columns.get(number, "") + quote(identifier_key(str(column)))
         if seq == 0 and identifier_key(str(parent)) not in tables:
@@ -452,17 +462,18 @@ async def foreign_key_problems(conn: Connection) -> tuple[set[str], list[Foreign
             problems.append((child, "", _MISMATCH if _MISMATCH in reason else reason))
         else:
             problems += [(child, str(p), (rowid, columns[n])) for _, rowid, p, n in rows]
-    return tables, problems
+    return tables, problems, numbered
 
 
-async def check_foreign_keys(
-    conn: Connection, before: tuple[set[str], list[ForeignKeyProblem]]
-) -> None:
+async def check_foreign_keys(conn: Connection, before: ForeignKeyState) -> None:
     """Refuse the foreign keys broken since ``before``; older ones are not the migration's."""
-    tables, problems = await foreign_key_problems(conn)
+    tables, problems, numbered = await foreign_key_problems(conn)
     moved = tables ^ before[0]  # a renamed table keeps its broken rows
-    # Rows without a rowid are only counted: a table can change to WITHOUT ROWID.
+    # Rows whose rowid is gone or can be another one are only counted: the table changed to
+    # WITHOUT ROWID, to another INTEGER PRIMARY KEY, or its name.
     unnumbered = {identifier_key(c) for c, _, w in (*problems, *before[1]) if w[0] is None}
+    unnumbered |= {c for c in numbered if numbered[c] != before[2].get(c)}
+    unnumbered |= moved
 
     def key(problem: ForeignKeyProblem) -> ForeignKeyProblem:
         child, parent, what = problem

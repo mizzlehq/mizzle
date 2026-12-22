@@ -716,7 +716,9 @@ def _index_item(i: IndexSnap, attrs: dict[str, str]) -> str:
         code += f".using({method!r}{f', {opclass!r}' if opclass else ''})"
     code += f".on({keys})"
     if storage := i.get("options"):
-        code += f".with_({', '.join(f'{k}={v!r}' for k, v in storage.items())})"
+        plain = not any(map(keyword.iskeyword, storage))
+        given = ", ".join(f"{k}={v!r}" for k, v in storage.items())
+        code += f".with_({given if plain else f'**{dict(storage)!r}'})"
     if i["where"]:
         code += f".where({_sql(i['where'])})"
     return code

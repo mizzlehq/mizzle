@@ -570,6 +570,7 @@ class DropConstraint(Step):
     table: str
     name: str
     kind: ConstraintKind
+    if_exists: bool = False  # a UNIQUE that an older CREATE TABLE may have left out
 
     @override
     def describe(self) -> str:

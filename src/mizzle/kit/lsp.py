@@ -453,15 +453,21 @@ def _completion(text: str, line: int, character: int) -> list[Json]:
     if not items or not 0 <= line < len(lines):
         return items
     src = lines[line].encode("utf-16-le")
-    before = src[: character * 2].decode("utf-16-le", errors="ignore")
-    if not re.search(r"`\w*$", before):
+    prefix = src[: character * 2].decode("utf-16-le", errors="ignore")
+    if not (tick := re.search(r"`[A-Za-z0-9_]*$", prefix)):
         return items
-    # The name is opened by a backtick already: only close it.
+    before = "\n".join([*lines[:line], prefix[: tick.start() + 1]])
+    toks, _, _ = _before(before)
+    if toks and toks[-1][3] == len(before):
+        return []  # right after a closed name
+    # A backtick opened the name already: write the rest of it, with one at the end.
     end = "" if src[character * 2 :].decode("utf-16-le", errors="ignore").startswith("`") else "`"
-    for item in items:
+    names = [item for item in items if item["kind"] in (_FIELD, _CLASS, _ENUM)]
+    for item in names:
         written = str(item.get("insertText", item["label"]))
-        item["insertText"] = written.removeprefix("`").removesuffix("`") + end
-    return items
+        parts = [m[1] or m[2] for m in re.finditer(r"`((?:[^`]|``)*)`|([^.`]+)", written)]
+        item["insertText"] = "`.`".join(parts) + end
+    return names
 
 
 def _completions(text: str, line: int, character: int) -> list[Json]:

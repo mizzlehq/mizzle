@@ -1756,7 +1756,7 @@ def test_split_sql_reads_a_long_string_once() -> None:
 
 
 def test_sqlite_line_ends_in_a_schema(tmp_path: Path) -> None:
-    """A CRLF script made the table: no rebuild. A CRLF in a string cannot be in a file."""
+    """A CRLF script made the table: no rebuild. A CRLF in a string is spelled in a file."""
     rows(tmp_path, "CREATE TABLE t (a INTEGER, b INTEGER, CHECK (a > 0\r\n  AND b > 0))")
     cli(tmp_path, "init", "--dialect", "sqlite")
     (tmp_path / "db/schema.py").unlink()
@@ -1765,8 +1765,9 @@ def test_sqlite_line_ends_in_a_schema(tmp_path: Path) -> None:
     (tmp_path / "db/schema.py").write_text(text_.replace("\\r\\n", "\\n"))
     assert "up to date" in cli(tmp_path, "push", "--dry-run")
     schema(tmp_path, 'table u {\n id int @id\n a text @default("x\\r\\ny")\n}\n')
-    refused = cli(tmp_path, "generate", "--allow-data-loss", "--no-renames", fails=True)
-    assert "char(13, 10)" in refused
+    cli(tmp_path, "generate", "--allow-data-loss", "--no-renames")
+    script = max(tmp_path.glob("**/migration.sql"))
+    assert "('x' || char(13, 10) || 'y')" in script.read_text()
 
 
 ENTRY = """
@@ -1796,7 +1797,8 @@ def evolve_entry(root: Path, before: str, rows: str, after: str, *, strict: bool
 def test_a_timestamp_becomes_its_own_day_on_any_sqlite(tmp_path: Path) -> None:
     rows = (
         "('2024-12-31 23:59:59.999999'), ('2024-12-31T23:59:59.9999+00:00'),"
-        "('2024-12-31T23:59:59-02:00'), ('2024-12-31T23:59-02:00'), ('2024-12-31 10:00:00')"
+        "('2024-12-31T23:59:59-02:00'), ('2024-12-31T23:59-02:00'), ('2024-12-31 10:00:00'),"
+        "('2024-12-31T24:00:00Z'), ('9999-12-31  23:59:59.9999999')"
     )
     evolve_entry(tmp_path, "v=text()", rows, "v=date()")
     # SQLite 3.46 rounded date('... 23:59:59.9995') to the next day: such a call must not
@@ -1806,7 +1808,8 @@ def test_a_timestamp_becomes_its_own_day_on_any_sqlite(tmp_path: Path) -> None:
     cli(tmp_path, "migrate")
     with sqlite3.connect(tmp_path / "data.db") as db:
         found = [v for (v,) in db.execute("SELECT v FROM entry ORDER BY id")]
-    assert found == ["2024-12-31", "2024-12-31", "2025-01-01", "2025-01-01", "2024-12-31"]
+    assert found[:3] == ["2024-12-31", "2024-12-31", "2025-01-01"]
+    assert found[3:] == ["2025-01-01", "2024-12-31", "2025-01-01", "9999-12-31"]
 
 
 def test_any_outside_strict_asks_before_it_changes_text(tmp_path: Path) -> None:
@@ -1823,6 +1826,48 @@ def test_pull_of_a_carriage_return_in_a_string(tmp_path: Path) -> None:
     with sqlite3.connect(tmp_path / "new.db") as db:
         db.execute("INSERT INTO t (id) VALUES (1)")
         assert db.execute("SELECT a FROM t").fetchall() == [("it's\r\ny",)]
+    for name in ("data.db", "new.db"):  # both match the snapshot, so both can be rebuilt
+        assert "drift:       none" in cli(tmp_path, "doctor", db=name)
+    with sqlite3.connect(tmp_path / "data.db") as db:
+        db.execute("ALTER TABLE t ADD COLUMN b text DEFAULT 'x\r\ny'")
+    cli(tmp_path, "pull", "--update")
+    # SQLite refuses that default in ADD COLUMN when the table has rows.
+    assert "ADD COLUMN" not in max(tmp_path.glob("**/migration.sql")).read_text()
+    cli(tmp_path, "migrate", db="third.db")
+    cli(tmp_path, "migrate")
+    cli(tmp_path, "squash")
+
+
+def test_a_byte_order_mark_inside_a_script_hides_nothing(tmp_path: Path) -> None:
+    evolve_entry(tmp_path, "v=text()", "('a')", "v=text()")
+    cli(tmp_path, "generate", "--custom", "--name", "c")
+    [script] = tmp_path.glob("migrations/0002_c/migration.sql")
+    script.write_text("UPDATE entry SET v = 'b';\n\ufeffCOMMIT;\n", encoding="utf-8")
+    assert "contains COMMIT" in cli(tmp_path, "migrate", fails=True)
+    with sqlite3.connect(tmp_path / "data.db") as db:
+        assert db.execute("SELECT v FROM entry").fetchall() == [("a",)]
+
+
+def test_an_old_orphan_row_stays_when_the_rows_get_new_numbers(tmp_path: Path) -> None:
+    source = """
+from mizzle import Table
+from mizzle.sqlite import *
+class U(Table,name="u"):
+    id=integer().primary_key()
+class E(Table,name="e"):
+    a=integer().{}()
+    b=integer().{}()
+    u=integer().references(lambda: U.id)
+"""
+    (tmp_path / "mizzle.toml").write_text('dialect="sqlite"\nschema=["schema"]\n')
+    (tmp_path / "schema.py").write_text(source.format("primary_key", "not_null"))
+    cli(tmp_path, "generate")
+    cli(tmp_path, "migrate")
+    with sqlite3.connect(tmp_path / "data.db") as db:
+        db.execute("INSERT INTO e VALUES (1, 10, 99)")
+    (tmp_path / "schema.py").write_text(source.format("not_null", "primary_key"))
+    cli(tmp_path, "generate")
+    cli(tmp_path, "migrate")
 
 
 def test_an_index_condition_that_ends_in_a_comment_settles(tmp_path: Path) -> None:

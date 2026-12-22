@@ -19,12 +19,12 @@ from mizzle.core.snapshot import (
     PolicySnap,
     Snapshot,
     TableSnap,
-    UniqueSnap,
     ViewSnap,
     constraint_names,
     key,
     keyword_default,
     not_null_name,
+    repeated_uniques,
 )
 from mizzle.core.steps import (
     AddCheck,
@@ -515,6 +515,17 @@ def _without_columns(table: TableSnap, names: list[str]) -> TableSnap:
     return out
 
 
+def _on_primary_key(table: TableSnap) -> list[str]:
+    """The uniques of the primary key's columns."""
+    pk = table["primary_key"]
+    return [n for n, u in table["uniques"].items() if pk and u["columns"] == pk["columns"]]
+
+
+def _drop_constraint(table: TableSnap, name: str, kind: ConstraintKind) -> DropConstraint:
+    maybe = kind == "unique" and name in [u["name"] for u in repeated_uniques(table)]
+    return DropConstraint(table["schema"], table["name"], name, kind, if_exists=maybe)
+
+
 def _diff_named[T: Mapping[str, object]](
     old: Mapping[str, T],
     new: Mapping[str, T],
@@ -645,7 +656,7 @@ def _diff_table(
         ]
         for kind, was, now in groups:
             bucket = plan.drop_fks if kind == "foreign_key" else plan.drop_constraints
-            bucket += [DropConstraint(schema, name, n, kind) for n in was if n not in now]
+            bucket += [_drop_constraint(old, n, kind) for n in was if n not in now]
         plan.drop_indexes += [
             DropIndex(schema, n) for n in old["indexes"] if n not in kept["indexes"]
         ]
@@ -759,7 +770,7 @@ def _diff_table(
 
     def drop(kind: ConstraintKind) -> Callable[[str], None]:
         bucket = plan.drop_fks if kind == "foreign_key" else plan.drop_constraints
-        return lambda n: bucket.append(DropConstraint(schema, name, n, kind))
+        return lambda n: bucket.append(_drop_constraint(old, n, kind))
 
     # A type change makes PostgreSQL store the checks and index expressions using the column
     # with casts (`(c)::numeric >= (0)::numeric`): drop them first and add them again after
@@ -821,15 +832,22 @@ def _diff_table(
         rename,
     )
 
-    def uniques(table: TableSnap) -> dict[str, UniqueSnap]:
-        """Without those that repeat the primary key, before and after: build_snapshot leaves
-        them out, but a pulled snapshot or the database can have one."""
-        keys = [t["primary_key"] and t["primary_key"]["columns"] for t in (old, new)]
-        return {n: u for n, u in table["uniques"].items() if keys != [u["columns"]] * 2}
-
+    # A database that an older version made lacks a UNIQUE that repeats the primary key
+    # (CREATE TABLE left it out): that is no difference. When it no longer repeats it, it is
+    # made again, whether it is there or not.
+    old_uniques, new_uniques = dict(old["uniques"]), dict(new["uniques"])
+    for n in _on_primary_key(old):
+        if n in _on_primary_key(new) and same(old["uniques"][n], new["uniques"][n]):
+            del new_uniques[n]
+        else:
+            drop("unique")(n)
+        del old_uniques[n]
+    for n in _on_primary_key(new):
+        if n not in old["uniques"]:
+            del new_uniques[n]
     _diff_named(
-        uniques(old),
-        uniques(new),
+        old_uniques,
+        new_uniques,
         same,
         drop("unique"),
         lambda u: plan.add_constraints.append(AddUnique(schema, name, u)),
@@ -1180,7 +1198,7 @@ def _order_reused_names(old: Snapshot, old_tables: Mapping[str, TableSnap], plan
                     plan.drop_early.append(DropIndex(step.schema, n))
                 else:
                     kind: ConstraintKind = "unique" if n in table["uniques"] else "primary_key"
-                    plan.drop_early.append(DropConstraint(step.schema, step.name, n, kind))
+                    plan.drop_early.append(_drop_constraint(table, n, kind))
 
 
 type _Name = tuple[str, ...]

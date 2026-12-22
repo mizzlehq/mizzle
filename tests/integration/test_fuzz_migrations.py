@@ -1388,8 +1388,12 @@ def test_regressions_found_by_fuzzing() -> None:
     snap = snapshot_of(pair())
     # "no action" is the default: introspection reports None, so the snapshot must too.
     assert snap["tables"]["public.beta"]["foreign_keys"]["beta_p_fkey"]["on_update"] is None
-    # CREATE TABLE silently drops a UNIQUE that repeats the primary key.
-    assert snap["tables"]["public.alpha"]["uniques"] == {}
+    # A UNIQUE that repeats the primary key is kept, to be dropped when it no longer does. A
+    # database of an older version lacks it: no difference.
+    older = snapshot_of(pair())
+    assert list(older["tables"]["public.alpha"]["uniques"]) == ["alpha_id_key"]
+    older["tables"]["public.alpha"]["uniques"] = {}
+    assert diff(older, snap) == []
 
     # A table-level primary key makes its columns NOT NULL in the database.
     composite = Spec([], [Tbl("gamma", None, [Col("a", "text"), Col("b", "integer")], ["a", "b"])])
@@ -1422,6 +1426,7 @@ def test_regressions_found_by_fuzzing() -> None:
     assert _steps(pair(), unique_only) == [
         "drop foreign key beta_p_fkey",
         "drop primary key alpha_pkey",
+        "drop unique alpha_id_key",
         "add unique alpha_id_key",
         "add foreign key beta_p_fkey",
     ]

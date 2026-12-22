@@ -67,7 +67,7 @@ One column per line: a name, a type, then attributes.
 | `@id` | primary key; `@id(deferrable, initially_deferred)` |
 | `@unique` | unique; `@unique(nulls_not_distinct, deferrable, initially_deferred)` |
 | `@default(...)` | SQL: `@default(now())`, `@default(0)`; text: `@default("hi")`; an enum value: `@default(admin)` |
-| `@identity` | `GENERATED ALWAYS AS IDENTITY`; `@identity(by_default, start: 100, increment: 5, min_value: 1, max_value: 9, cache: 10, cycle)` |
+| `@identity` | `GENERATED ALWAYS AS IDENTITY`; `@identity(by_default, start: 100, increment: 5, min_value: 1, max_value: 9999, cache: 10, cycle)` |
 | `@generated(a * 2)` | a stored generated column; add `@virtual` for a virtual one (PostgreSQL 18+) |
 | `@collate("C")` | the column's collation |
 | `@comment("...")` | a comment on the column |

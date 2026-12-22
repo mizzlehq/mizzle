@@ -1926,3 +1926,10 @@ async def test_sqlite_reads_timestamp_text(
     assert await kinds.select(Kinds.at, Kinds.tz, later).from_(Kinds) == [
         (expected, aware, expected)
     ]
+
+
+async def test_a_byte_order_mark_does_not_hide_a_commit(tmp_path: Path) -> None:
+    async with await Database.connect(f"sqlite:///{tmp_path / 'bom.db'}") as db:
+        with pytest.raises(DatabaseError, match="cannot run COMMIT"):
+            async with db.transaction() as tx:
+                await tx.execute(sql("\ufeffCOMMIT"))

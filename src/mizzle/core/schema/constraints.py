@@ -59,7 +59,7 @@ class Index:
             return list(self.opclass)
         return [self.opclass] * keys
 
-    def with_(self, **options: int | float | str | bool) -> Index:
+    def with_(self, /, **options: int | float | str | bool) -> Index:
         """Storage parameters: ``.with_(m=16, ef_construction=64)``."""
 
         def text(value: int | float | str | bool) -> str:

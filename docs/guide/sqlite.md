@@ -72,7 +72,8 @@ Use `get_field(document, "$.name")` to read a literal key named `$.name`. To rea
 nested values, use `get_path(document, ["people", "0", "name"])`. On an array,
 `"0"` selects the first item and `"-1"` selects the last. On an object, each
 segment selects the key with that exact name. The `get_field_text()` and
-`get_path_text()` variants return text or `None`. SQLite compares
+`get_path_text()` variants return text or `None`. On a JSON number, text or boolean,
+`get_field(document, 0)` gives `None`; PostgreSQL gives the value itself. SQLite compares
 keys only up to the first NUL character. Mizzle rejects NULs in object keys on
 typed writes and lookups. Check existing documents imported through raw SQL
 for such keys before using these helpers.
