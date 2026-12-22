@@ -11,7 +11,8 @@ import struct
 import uuid as _uuid
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from decimal import Decimal
-from typing import Never, Protocol, cast, overload, override, runtime_checkable
+from types import UnionType
+from typing import Never, Protocol, cast, get_origin, overload, override, runtime_checkable
 
 from asyncpg import BitString, Line, Point
 
@@ -512,9 +513,11 @@ def custom(
     a ``bool``, an ``int``, a ``Decimal`` for other numbers, a ``str``, a ``dict`` for a
     composite...).
     """
+    # dict[str, int] is checked as a dict: isinstance() takes no parameters.
+    origin = cast(object, get_origin(py_type))
     column = CustomColumn[object](
         sql_type,
-        (py_type or object,),
+        (origin if isinstance(origin, type) and origin is not UnionType else py_type or object,),
         name,
         encoder=cast(Callable[[object], object] | None, encode),
         decoder=cast(Callable[[object], object] | None, decode),

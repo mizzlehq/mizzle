@@ -138,6 +138,43 @@ def array_type_of(values: Iterable[object]) -> str:
     return (kinds[0] if kinds else "text") + "[]"
 
 
+_DATE: ColumnBase = Column[datetime.date]("date", (datetime.date,))
+_TIMESTAMPTZ: ColumnBase = Column[datetime.datetime]("timestamptz", (datetime.datetime,))
+
+
+def _holds_dates(column: ColumnBase) -> bool:
+    accepts = column.accepts
+    return (
+        column.item is None
+        and accepts is not None
+        and any(issubclass(t, datetime.date) for t in accepts)
+        and not any(issubclass(t, datetime.datetime) for t in accepts)
+    )
+
+
+def operand_column(node: ExprBase) -> ColumnBase | None:
+    """``column_of``, and for a date that no column gives (``current_date()``, a subquery's
+    computed column) a date column: the driver would drop the time of a datetime next to it."""
+    column = column_of(node)
+    return _DATE if column is None and _is_date(node) else column
+
+
+def _is_date(node: object) -> bool:
+    match node:
+        case Nullable():
+            return _is_date(node.expr)
+        case Fragment(parts=("CURRENT_DATE",)) | Func(name="to_date", opaque=False):
+            return True
+        case CteColumn():
+            return node.type_ is datetime.date or _is_date(node.cte.source_expression(node.name))
+        case Func(keeps_type=True) if node.name != "date_trunc":
+            return any(_is_date(arg) for arg in node.args)
+        case CaseBase():
+            return any(_is_date(value) for _, value in node.whens) or _is_date(node.default)
+        case _:
+            return False
+
+
 def column_of(node: object) -> ColumnBase | None:
     """The column whose type ``node`` has, if known. It encodes values used next to
     ``node`` and decodes ``node``'s value when selected (e.g. back into an enum)."""
@@ -161,6 +198,9 @@ def column_of(node: object) -> ColumnBase | None:
         case Func(name="unnest", keeps_type=True):  # one element of the array (C31)
             column = _first_column(node.args)
             return None if column is None else column.item
+        case Func(name="date_trunc", keeps_type=True):  # of a date it is a timestamptz
+            column = _first_column(node.args)
+            return _TIMESTAMPTZ if column is not None and _holds_dates(column) else column
         case Func(keeps_type=True):
             return _first_column(node.args)
         case Over():

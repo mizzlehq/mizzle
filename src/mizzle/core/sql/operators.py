@@ -20,6 +20,7 @@ from mizzle.core.sql.functions import (
     check_array_operand,
     column_of,
     membership_values,
+    operand_column,
     path_keys,
     sql_type_of,
     typed_case,
@@ -60,7 +61,7 @@ def _wrap(value: object, like: ExprBase) -> Node:
     """Turn a Python value into a Param; the column on the other side encodes it."""
     # Anything with a column's type encodes as it: a CTE or subquery column (Q6-8, Q8-1),
     # nullable(), coalesce(), max_(), greatest() over the column (Q9-3).
-    column = column_of(like)
+    column = operand_column(like)
     if isinstance(value, Placeholder) and column is not None and value.column is None:
         return replace(value, column=column)
     if isinstance(value, Node):

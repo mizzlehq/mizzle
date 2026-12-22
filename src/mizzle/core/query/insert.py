@@ -63,7 +63,10 @@ def _fits(column: ColumnBase, value: object) -> bool:
     if value is None or column.accepts is None:
         return True
     if column.item is not None and isinstance(value, list | tuple):
-        return all(_fits(column.item, v) for v in cast(Sequence[object], value))
+        item = column.item  # a list the element does not take is one more dimension
+        return all(
+            _fits(column if item.nests(v) else item, v) for v in cast(Sequence[object], value)
+        )
     return column.takes(value)
 
 

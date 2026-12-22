@@ -221,12 +221,12 @@ class ColumnBase(ExprBase):
     def _check_elements(self, values: Iterable[object], name: str) -> None:
         """Check this element column's values in an array; NULL elements are allowed."""
         for value in values:
-            if self._nests(value):
+            if self.nests(value):
                 self._check_elements(cast(Iterable[object], value), name)
             elif value is not None:
                 self._check(value, name)
 
-    def _nests(self, value: object) -> bool:
+    def nests(self, value: object) -> bool:
         """Whether ``value``, in an array of this column, is an extra dimension. A list that
         the element itself accepts (e.g. a vector) is still one value (B24). custom()
         without py_type accepts object: there a list is a dimension."""
@@ -257,7 +257,7 @@ class ColumnBase(ExprBase):
 
         def convert(values: object, leaf: Callable[[object], object]) -> list[object]:
             return [
-                convert(v, leaf) if item._nests(v) else leaf(v)
+                convert(v, leaf) if item.nests(v) else leaf(v)
                 for v in cast(Iterable[object], values)
             ]
 

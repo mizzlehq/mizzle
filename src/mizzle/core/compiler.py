@@ -222,7 +222,8 @@ def _as_ints(value: object) -> object:
 
 def _name(column: ColumnBase) -> str:
     """``column``'s name, or its element's for the array type of a scalar column."""
-    return (column if column.table is not None else column.base_column()).qualified_name
+    named = column if column.table is not None else column.base_column()
+    return named.qualified_name if named.table is not None else f"a {named.sql_type} expression"
 
 
 def _list_values(column: ColumnBase | None, value: object) -> Sequence[object]:
@@ -283,8 +284,8 @@ def _check_coercion(column: ColumnBase, accepts: tuple[type, ...], value: object
             _check_coercion(column, accepts, item)
     elif (
         (isinstance(value, bool) and bool not in accepts)
-        or (isinstance(value, float) and float not in accepts)
-        or (isinstance(value, datetime.datetime) and datetime.datetime not in accepts)
+        or (isinstance(value, float) and not isinstance(value, accepts))
+        or (isinstance(value, datetime.datetime) and not column.base_column().takes(value))
     ):
         expected = " | ".join(t.__name__ for t in accepts)
         raise QueryError(f"{_name(column)} expects {expected}; got {type(value).__name__}")
@@ -384,7 +385,7 @@ class _AliasClash(Exception):
 
 class _LiftWith(Exception):
     """The second query of a UNION reads a CTE of the first one: compile again with that
-    WITH in front of the UNION. ``arm`` is the id() of the second query."""
+    WITH in front of the UNION. ``arm`` is the id() of that UNION."""
 
     arm: int
 
@@ -409,6 +410,7 @@ _LONG_CONDITION = 50
 _LONG_UNION = 400
 
 _EXCLUDED = "excluded"  # what exposes the name ``excluded`` in ON CONFLICT
+_SEVERAL = "several"  # what exposes a name that more than one FROM item has
 
 
 # A column as written: the name before the dot, the column, its owner (see _check_capture).
@@ -455,9 +457,9 @@ class Compiler:
     # the columns it takes from them. _outer_refs keeps these columns by id() of the CTE.
     _bodies: list[tuple[Cte, int, list[_Ref]]]
     _outer_refs: dict[int, list[_Ref]]
-    # UNIONs whose WITH goes in front (see _LiftWith), by id() of their second query; the
-    # selects whose WITH was written there; and, while a second query compiles, the CTEs of
-    # the first one, which it could read if they were lifted.
+    # UNIONs whose WITH goes in front (see _LiftWith), by id(); the selects
+    # whose WITH was written there; and, while a second query compiles, the CTEs of the
+    # first one, which it could read if they were lifted.
     _lift: set[int]
     _lifted: list[int]
     _liftable: list[tuple[int, Sequence[Cte]]]
@@ -781,6 +783,8 @@ class Compiler:
             label, written = column.qualified_name, self.column_name(column)
         if found is _EXCLUDED:
             what = "the row of excluded()"
+        elif found is _SEVERAL:
+            what = "more than one table or query"
         elif isinstance(found, type):
             table = cast("type[Table]", found)
             what = "an alias of " if issubclass(table, TableAlias) else ""
@@ -884,10 +888,12 @@ class Compiler:
             return self.source(source)
 
     def _exposed(self, sources: Iterable[Source]) -> dict[str, object]:
-        return {
-            self.name_key(s.__table__.name if isinstance(s, type) else (s.alias or s.name)): s
-            for s in sources
-        }
+        names: dict[str, object] = {}
+        for s in sources:
+            key = self.name_key(s.__table__.name if isinstance(s, type) else (s.alias or s.name))
+            # Tables of one name in two schemas: neither can be meant by it, in any order.
+            names[key] = s if names.get(key, s) is s else _SEVERAL
+        return names
 
     @contextmanager
     def _visible(self, sources: Sequence[Source]) -> Generator[None]:
@@ -1227,7 +1233,7 @@ class Compiler:
         if query.order_by_ or query.limit_ is not None or query.offset_ is not None:
             return False
         if isinstance(query, CompoundBase):
-            return id(query.right) not in self._lift
+            return id(query) not in self._lift
         return not query.ctes or id(query) in self._lifted
 
     def visit_CompoundBase(self, node: CompoundBase) -> str:
@@ -1239,7 +1245,7 @@ class Compiler:
         # The first query's WITH covers that query only, unless the rest reads it (Q6).
         prefix, depth, lifted = "", len(self._ctes), len(self._lifted)
         own = bool(first.ctes) and id(first) not in self._lifted
-        if own and id(node.right) in self._lift:
+        if own and id(node) in self._lift:
             prefix = self._with_ctes(first.ctes)
             self._lifted.append(id(first))
         # a UNION b UNION c ... nests one level per query: a loop, not a recursion.
@@ -1253,7 +1259,10 @@ class Compiler:
         texts = ["(" * (len(chain) - 1)] if self.nests_unions else []
         texts.append(self.compound_arm(chain[-1].left, bool(node.order_by_)))
         for part in reversed(chain):
-            self._liftable.append((id(part.right), () if prefix or not own else first.ctes))
+            # In a long chain the WITH goes in front of all of it at once: lifted one query
+            # further by each retry, it nested a level per query and ran out of stack.
+            arm = node if len(chain) > _LONG_CONDITION else part
+            self._liftable.append((id(arm), () if prefix or not own else first.ctes))
             texts.append(f" {part.op} {self.compound_arm(part.right)}")
             if part is not node:
                 self._liftable.pop()
