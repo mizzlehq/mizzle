@@ -2933,6 +2933,7 @@ def test_deeply_nested_json_is_a_clear_error(client: TestClient) -> None:
         ("box[]", "{(1,1),(0,0)}"),
         ("point[]", '{"(1,2)"}'),
         ("path[]", '{"((0,0),(1,1))"}'),
+        ("st_json_domain[]", '{"{\\"a\\": 1}"}'),
         ("int2vector", "1 2"),
         ("oidvector", "1 2"),
     ],
@@ -2943,6 +2944,8 @@ async def test_a_key_of_a_type_without_an_order(
     # The table could not be opened: "could not identify an ordering operator".
     async with driver.acquire() as conn:
         await conn.execute("DROP TABLE IF EXISTS st_odd_key", [])
+        await conn.execute("DROP DOMAIN IF EXISTS st_json_domain", [])
+        await conn.execute("CREATE DOMAIN st_json_domain AS json", [])
         await conn.execute(f"CREATE TABLE st_odd_key (k {sql_type} PRIMARY KEY, n int)", [])
         await conn.execute(f"INSERT INTO st_odd_key VALUES ('{value}', 1)", [])
     url = "/api/tables/public/st_odd_key/rows"
@@ -2963,3 +2966,4 @@ async def test_a_key_of_a_type_without_an_order(
     finally:
         async with driver.acquire() as conn:
             await conn.execute("DROP TABLE st_odd_key", [])
+            await conn.execute("DROP DOMAIN st_json_domain", [])

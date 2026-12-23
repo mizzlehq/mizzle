@@ -107,6 +107,25 @@ async def test_a_generated_column_that_names_its_table_settles(home: Path, capsy
     await assert_settled(capsys)
 
 
+@pytest.mark.parametrize("schema", ["", "public."])
+async def test_a_table_named_like_a_type_settles(home: Path, capsys: Output, schema: str) -> None:
+    # A temporary table of that name hides the type, so the cast failed there.
+    t = f"{schema}date"
+    declare(
+        home,
+        f"""table date {{
+  id integer @id
+  a text?
+  g integer? @generated(extract(year from ({t}.id + '2020-01-01'::date))::integer)
+  @@check({t}.id + '2020-01-01'::date > '2000-01-01'::date) @name("k")
+  @@index(({t}.id + '2020-01-01'::date)) @name("i")
+  @@index(id) @where({t}.id + '2020-01-01'::date > '2000-01-01'::date) @name("w")
+}}""",
+    )
+    await pushed(capsys)
+    await assert_settled(capsys)
+
+
 # -- varchar IN (...) (KIT-2) ------------------------------------------------------------------
 
 _IN = """table t {

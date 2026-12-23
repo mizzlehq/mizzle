@@ -1012,23 +1012,23 @@ async def _normalize_indexes(
         for view in snapshot.get("views", {}).values()
         if "indexes" in view
     ]
-    from mizzle.kit.sqltext import without_schema  # mizzle.kit imports the dialects
+    from mizzle.kit.sqltext import rename_table  # mizzle.kit imports the dialects
 
     widen = await _opclass_path(read_back)
     for schema, relation, indexes, body in relations:
         for index in indexes.values():
             if "opclasses" not in index and "expression" not in index and index["where"] is None:
                 continue
-            temp_index = copy.copy(index)
-            temp_index["name"] = f"{_NORM}_index"  # not the table's name
-            if "expression" in temp_index:
-                keys = without_schema(temp_index["expression"], schema, relation)
-                temp_index["expression"] = keys
-            if temp_index["where"] is not None:
-                temp_index["where"] = without_schema(temp_index["where"], schema, relation)
             row = None
             names = _names_for(relation, index.get("expression"), index["where"])
             for name, path in [(n, p) for p in dict.fromkeys(("", widen)) for n in names]:
+                temp_index = copy.copy(index)
+                temp_index["name"] = f"{_NORM}_index"  # not the table's name
+                if "expression" in temp_index:
+                    keys = rename_table(temp_index["expression"], schema, relation, name)
+                    temp_index["expression"] = keys
+                if (where := temp_index["where"]) is not None:
+                    temp_index["where"] = rename_table(where, schema, relation, name)
                 rel = f"pg_catalog.to_regclass({literal(f'pg_temp.{quote(name)}')})"
                 row = row or await read_back(
                     [
@@ -1193,6 +1193,8 @@ async def _normalize_column_expressions(snapshot: Snapshot, read_back: _ReadBack
     table holding that column. Compared as written, ``1e-7`` never matched ``0.0000001``
     nor ``'1 day 5 seconds'::interval`` its printed form, so push repeated them forever and
     doctor reported drift right after migrate (C24)."""
+    from mizzle.kit.sqltext import rename_table  # mizzle.kit imports the dialects
+
     for table in snapshot["tables"].values():
         plain = {
             name: f"{quote(name)} {SERIAL_TYPES.get(c['type'], c['type'])}"
@@ -1201,20 +1203,25 @@ async def _normalize_column_expressions(snapshot: Snapshot, read_back: _ReadBack
         for name, column in table["columns"].items():
             generated, default = column.get("generated"), column["default"]
             if generated is not None:
-                extra = f" GENERATED ALWAYS AS ({generated['expression']}) STORED"
+                extra = ""  # it can name the table: below
             elif default is not None:
                 extra = f" DEFAULT {default_sql(default)}"
             else:
                 continue
             # Only the columns it can use (K4): one of a type made later (a new enum) failed
             # the whole table, so every other expression kept its text and showed as drift.
-            columns = ", ".join(
-                sql + (extra if n == name else "")
+            used = {
+                n: sql
                 for n, sql in plain.items()
                 if n == name or (generated is not None and _mentions(generated["expression"], n))
-            )
+            }
             row = None
             for temp in _names_for(table["name"], generated and generated["expression"]):
+                if generated is not None:
+                    text = generated["expression"]
+                    text = rename_table(text, table["schema"], table["name"], temp)
+                    extra = f" GENERATED ALWAYS AS ({text}) STORED"
+                columns = ", ".join(sql + (extra if n == name else "") for n, sql in used.items())
                 rel = f"pg_catalog.to_regclass({literal(f'pg_temp.{quote(temp)}')})"
                 row = row or await read_back(
                     [f"CREATE TEMP TABLE {quote(temp)} ({columns})"],

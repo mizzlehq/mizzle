@@ -19,8 +19,11 @@
 - PostgreSQL: a new table or index can have the name of a serial column's sequence, and a new
   constraint the name of a key column's `NOT NULL`. `migrate` failed.
 - PostgreSQL: a broken index counted as "being built" while `VACUUM` ran.
-- PostgreSQL: an index expression that names its table with the schema (`lower(public.t.a)`) no
-  longer makes a new index on every `push`.
+- PostgreSQL: an index expression that names its table with the schema (`lower(public.t.a)`), or
+  a table with the name of a type (`date`), no longer makes a change on every `push`.
+- PostgreSQL: a statement of an `on_connect` hook that takes too long also stops in the server.
+- Studio opens tables with a key of a type without an order (`json[]`, `point[]`), and edits
+  `int2vector` cells.
 - `pull` warns about what it leaves out of a table: the storage options of a key's index, column
   `STORAGE` and `COMPRESSION`, and the sequence name of an identity column.
 - `.mizzle`: names with Hindi or Thai marks work in `@@check(...)`. More errors name their line.

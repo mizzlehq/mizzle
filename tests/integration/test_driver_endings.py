@@ -461,6 +461,25 @@ async def test_no_host_has_the_wanted_attributes(pg_url: str, hosts: int) -> Non
                 pass
 
 
+async def test_a_hook_that_is_too_slow_ends_in_the_server_too(
+    db: Database, pg_url: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(driver_module, "_HOOK_TIMEOUT", 0.3)
+
+    async def hook(conn: Connection) -> None:
+        await conn.execute("SELECT pg_sleep(5) /* slow hook */", [])
+
+    with pytest.raises(ConnectionError, match="on_connect hook did not finish"):
+        await Database.connect(pg_url, on_connect=hook)
+    left = "SELECT 1 FROM pg_stat_activity WHERE query LIKE 'SELECT pg_sleep(5) /* slow%'"
+    rows: object = None
+    for _ in range(20):  # the server ends the session a moment later
+        if not (rows := await db.execute(sql(left))):
+            break
+        await asyncio.sleep(0.05)
+    assert rows == []
+
+
 @pytest.mark.parametrize("where", ["connect", "listen"])
 async def test_a_hook_on_a_frozen_server_ends(
     link: Proxy, monkeypatch: pytest.MonkeyPatch, where: str

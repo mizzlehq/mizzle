@@ -1194,7 +1194,15 @@ async def _run_hook(
     limit = asyncio.timeout(_HOOK_TIMEOUT)
     try:
         async with limit:
-            await hook(PostgresConnection(conn))
+            try:
+                await hook(PostgresConnection(conn))
+            except BaseException:
+                # The caller closes the connection, and asyncpg then drops a cancel it did not
+                # send yet: the statement went on in the server.
+                if _is_cancelling(conn):
+                    sent = conn._protocol._wait_for_cancellation()  # type: ignore[attr-defined]
+                    await asyncio.wait([asyncio.ensure_future(sent)], timeout=CANCEL_WAIT)
+                raise
     except TimeoutError:
         if not limit.expired():
             raise  # the hook's own

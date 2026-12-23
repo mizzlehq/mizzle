@@ -240,6 +240,28 @@ plain select. A `transaction_timeout` on a single query is a `QueryTimeout`.
   written while another session holds a lock on the table, so `doctor` may report it once
   as changed. Write the column without the table name (`owner`).
 
+## Migrations
+
+- A migration names the tables of `public` without their schema, so PostgreSQL makes them in the
+  first schema of the `search_path`. With a path such as `app, public` they go to `app`. Run
+  migrations with a role or a URL whose `search_path` starts with `public`.
+- PostgreSQL cannot undo `SET CONSTRAINTS ALL`. A migration that uses it also changes the
+  constraints that later migrations in the same `migrate` or `reset` make.
+- A role that cannot make temporary tables compares an expression as written, so `doctor` can
+  report a check or a default that did not change. Give the role the `TEMPORARY` right.
+- SQLite: after a custom migration, mizzle looks for new rows without a parent. In a
+  `WITHOUT ROWID` or a renamed table it only counts them: a migration that repairs one such row
+  and makes another passes.
+
+## Time limits on a server that does not answer
+
+mizzle waits 5 more seconds for the answer to a `ROLLBACK`, or to the cancel of an
+`executemany`. Then it closes the connection. So a timeout or a cancel can take that much
+longer when the server is frozen.
+
+If you stop the event loop while `copy_to()` still writes, the driver can log an error. The file
+is not complete. Wait for the task, or cancel it and wait for it, before the loop ends.
+
 ## Schemas other roles can write to
 
 mizzle's own SQL names PostgreSQL's built-ins with their schema. Your queries, and the

@@ -202,8 +202,9 @@ def transaction_control(text: str) -> str | None:
 _FOLD_NAME = str.maketrans(ascii_uppercase, ascii_lowercase)
 
 
-def without_schema(text: str, schema: str, table: str) -> str:
-    """``lower(public.t.a)`` -> ``lower("t".a)``: ``table`` named without its schema."""
+def rename_table(text: str, schema: str, table: str, name: str) -> str:
+    """``lower(public.t.a || t.b)`` -> ``lower("name".a || "name".b)``: the columns of
+    ``table`` as those of ``name``."""
 
     def one(name: str) -> str:
         quoted = '"' + name.replace('"', '""') + '"'
@@ -211,13 +212,13 @@ def without_schema(text: str, schema: str, table: str) -> str:
             return re.escape(quoted)
         return rf"(?:{re.escape(quoted)}|(?i:{re.escape(name)})(?![\w$]))"
 
-    named = re.compile(rf"{one(schema)}\s*\.\s*{one(table)}(?=\s*\.)")
+    named = re.compile(rf"(?:{one(schema)}\s*\.\s*)?{one(table)}(?=\s*\.)")
     out: list[str] = []
     i = 0
     while i < len(text):
         starts = not _is_ident_char(text, i - 1) and not text[:i].rstrip().endswith(".")
         if starts and (m := named.match(text, i)) is not None:
-            out.append('"' + table.replace('"', '""') + '"')
+            out.append('"' + name.replace('"', '""') + '"')
             i = m.end()
             continue
         end = _skip(text, i) or i + 1
