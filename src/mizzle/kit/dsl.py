@@ -116,7 +116,7 @@ _SQL_TOKEN = re.compile(
         "COMMENT",
         rf"""(?P<sql>\$(?P<tag>(?:[^\W\d]\w*)?)\$(?s:.*?)(?:\$(?P=tag)\$|\Z)|{_BLOCK}
             |[Ee]'(?:[^'\\\n]|\\.|'')*')|(?P<comment>--[^\n]*)""",
-    ).replace("NAME", r"[^\W\d][\w$]*"),
+    ).replace("NAME", r"[^\W\d](?:[\w$]|[^\x00-\x7f\s])*"),  # Hindi and Thai have marks, not in \w
     re.VERBOSE,
 )
 # Common short names for the builders in mizzle.pg.
@@ -317,6 +317,10 @@ def _found(tok: _Tok) -> str:
 class _Parser:
     def __init__(self, text: str, path: str, line: int = 1, depth: int = 0) -> None:
         text = text.removeprefix("\ufeff")  # (F40)
+        if "\0" in text:  # PostgreSQL and MySQL cannot store it
+            raise SchemaError(
+                f"{path}:{line + text[: text.index(chr(0))].count(chr(10))}: a NUL character"
+            )
         self.text: str = text
         self.path: str = path
         self.pos: int = 0
@@ -676,6 +680,10 @@ class _Builder:
             return exc
         if line is not None:
             return self.error(line, message)
+        if m := re.match(r"schema '(.*)': names containing", message):
+            tables = [(s.schema, s.line) for s in self.specs.values()]
+            enums = [(schema, at) for schema, _, _, at in self.parsed.enums.values()]
+            return self.error(min(at for s, at in tables + enums if s == m[1]), message)
         if isinstance(exc, SharedNameError):
             return self.error(max(self.item_line(*item) for item in exc.items), message)
         # A name or a role by its whole quoted name, a table by its schema too (G08).
@@ -688,9 +696,12 @@ class _Builder:
         # OrderItems.b ..., OrderItems: ... or order_items: ...; a whole name, which may
         # hold a space or a dot (H27).
         found: list[tuple[str, SchemaError]] = []
-        twice = re.search(r": two indexes are both named '(.*)';", message)
+        twice = re.search(r": two [a-z ]+ are both named '(.*)';", message)
         for key, spec in self.specs.items():
-            at = self.index_lines.get((key, twice.group(1)), spec.line) if twice else spec.line
+            at = spec.line
+            if twice:
+                lines = [d.line for d in spec.directives if self.names_it(d, twice[1])]
+                at = self.index_lines.get((key, twice[1]), max(lines, default=at))
             cls = self.classes[key].__name__
             for table in (cls, spec.name):
                 if message.startswith(f"{table}:"):
@@ -706,6 +717,10 @@ class _Builder:
             found_at = self.index_lines.get((self.building, m.group(1)))
             return exc if found_at is None else self.error(found_at, message)
         return exc
+
+    def names_it(self, d: _Directive, name: str) -> bool:
+        given = d.attrs.get("name")
+        return given is not None and _string(given, self.path, d.line, "@name") == name
 
     def item_line(self, kind: str, schema: str, table: str, name: str) -> int:
         """The line that gives an item of a SharedNameError its name, else its table's."""
@@ -1709,6 +1724,7 @@ class _Writer:
         self.snapshot: Snapshot = snapshot
         self.missing: list[str] = []
         self.out: list[str] = []
+        self.labels: dict[str, list[str]] = {}  # the same type -> its values
         self.enum_types: dict[str, str] = {}  # type as SQL prints it -> .mizzle name
         self.default_schema: str = _DEFAULT_SCHEMAS.get(snapshot["dialect"], "public")
         self.mysql: bool = snapshot["dialect"] == "mysql"
@@ -1757,6 +1773,7 @@ class _Writer:
         printed = enum_type(e["schema"], e["name"])
         name = self.key(e["schema"], e["name"])
         self.enum_types[printed] = name
+        self.labels[printed] = e["values"]
         values = ", ".join(v if _PLAIN.fullmatch(v) else _text(v) for v in e["values"])
         self.out += [f"enum {name} {{ {values} }}" if values else f"enum {name} {{ }}", ""]
 
@@ -1987,7 +2004,9 @@ class _Writer:
             plain = _STRING.fullmatch(default) if _TEXT_TYPE.fullmatch(c["type"]) else None
             if plain and plain[2] and not re.match(r"char(acter)?(\(|$)", c["type"]):
                 plain = None  # the cast from bpchar drops the spaces at the end
-            if plain and not _fits(default):
+            if default.lower() == "null" and default in self.labels.get(c["type"], ()):
+                attrs.append(f"@default(({default}))")  # the bare word is the enum's label
+            elif plain and not _fits(default):
                 value = plain[1].replace("''", "'")
                 attrs.append(f"@default({_text(value)})") if self.ok(value, text=True) else None
             else:

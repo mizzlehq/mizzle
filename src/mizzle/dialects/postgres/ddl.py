@@ -59,6 +59,7 @@ from mizzle.core.steps import (
     DropRole,
     DropTable,
     DropView,
+    FreeName,
     RenameColumn,
     RenameConstraint,
     RenameEnum,
@@ -978,6 +979,8 @@ def render_step(step: Step) -> Statement:
             return alter(schema, old, f"RENAME TO {quote(new)}")
         case SetTableSchema(schema=schema, name=name, new_schema=new_schema):
             return alter(schema, name, f"SET SCHEMA {quote(new_schema)}")
+        case FreeName():
+            return Statement(_free_name(step))
         case SetTableLogged(schema=schema, table=table, unlogged=unlogged):
             return alter(schema, table, "SET UNLOGGED" if unlogged else "SET LOGGED")
         case AlterTableStorage(
@@ -1263,6 +1266,43 @@ def _rebuild_guard(step: DropColumn) -> str:
     silently (K6-7). What mizzle manages on it (keys, indexes, views) is gone by then."""
     table = qualified(step.schema, step.table)
     return f"DO $mizzle$ BEGIN\n{_unmanaged_check(table, step.table, step.name)}END $mizzle$"
+
+
+def _free_name(step: FreeName) -> str:
+    """Rename a column's own sequence, or a NOT NULL, to the first free name with a number. Not
+    a sequence that was made by hand: the next statement then says that the name is taken."""
+    name = literal(step.name)
+    if step.table is None:
+        found = (
+            f"SELECT 1 FROM pg_catalog.pg_depend d WHERE d.classid {EQ} {PG_CLASS} "
+            f"AND d.objid {EQ} pg_catalog.to_regclass({literal(qualified(step.schema, step.name))})"
+            f" AND d.refclassid {EQ} {PG_CLASS} AND d.refobjsubid {NE} 0 AND EXISTS ("
+            f"SELECT 1 FROM pg_catalog.pg_sequence s WHERE s.seqrelid {EQ} d.objid)"
+        )
+        schema = f"{quote(step.schema)}." if step.schema != DEFAULT_SCHEMA else ""
+        taken = (
+            f"pg_catalog.to_regclass(pg_catalog.concat({literal(schema)}, "
+            f"pg_catalog.quote_ident(pg_catalog.concat({name}, n)))) IS NOT NULL"
+        )
+        change = f"ALTER SEQUENCE {qualified(step.schema, step.name)} RENAME TO"
+    else:
+        table = qualified(step.schema, step.table)
+        own = (
+            "SELECT 1 FROM pg_catalog.pg_constraint c "
+            f"WHERE c.conrelid {EQ} {literal(table)}{REGCLASS}"
+        )
+        found = f"{own} AND c.contype {EQ} 'n' AND c.conname {EQ} {name}"
+        taken = f"EXISTS ({own} AND c.conname {EQ} pg_catalog.concat({name}, n))"
+        change = f"ALTER TABLE {table} RENAME CONSTRAINT {quote(step.name)} TO"
+    return (
+        "DO $mizzle$ DECLARE n pg_catalog.int4 := 1; BEGIN\n"
+        f"IF EXISTS ({found}) THEN\n"
+        f"  WHILE {taken} LOOP n := n OPERATOR(pg_catalog.+) 1; END LOOP;\n"
+        f"  EXECUTE pg_catalog.concat({literal(change + ' ')}, "
+        f"pg_catalog.quote_ident(pg_catalog.concat({name}, n)));\n"
+        "END IF;\n"
+        "END $mizzle$"
+    )
 
 
 def _unmanaged_check(table: str, name: str, column: str, restored: str = "") -> str:

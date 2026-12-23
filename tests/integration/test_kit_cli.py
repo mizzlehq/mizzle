@@ -669,12 +669,17 @@ async def test_pull_warns_about_what_it_skips(
         "CREATE TABLE ev (id int, at date, PRIMARY KEY (id, at)) PARTITION BY RANGE (at);"
         "CREATE TABLE ev_2026 PARTITION OF ev FOR VALUES FROM ('2026-01-01') TO ('2027-01-01');"
         "CREATE FUNCTION f_one() RETURNS int LANGUAGE sql AS 'SELECT 1';"
-        "CREATE DOMAIN posint AS integer CHECK (VALUE > 0)"
+        "CREATE DOMAIN posint AS integer CHECK (VALUE > 0);"
+        "CREATE TABLE packed (id int GENERATED ALWAYS AS IDENTITY (SEQUENCE NAME packed_no),"
+        " a text, b text COMPRESSION pglz, c serial, d int GENERATED ALWAYS AS"
+        " IDENTITY, CONSTRAINT packed_key PRIMARY KEY (id) WITH (fillfactor = 70));"
+        "ALTER TABLE packed ALTER a SET STORAGE EXTERNAL"
     )
     await conn.close()
     assert await cli("pull") == 0
     err = capsys.readouterr().err
     assert "ev_2026_pkey" not in err, err  # its index is no partition (K4-10)
+    assert "column packed.c" not in err and "column packed.d" not in err, err
     for what in [
         "procedure p_noop()",
         "function f_one()",
@@ -683,6 +688,10 @@ async def test_pull_warns_about_what_it_skips(
         "table inheritance child_t of base_t",
         "partition ev_2026 of ev",
         "grants on base_t",
+        "the storage options of packed_key (the index of a key)",
+        "STORAGE of column packed.a",
+        "COMPRESSION of column packed.b",
+        "the sequence name of column packed.id",
     ]:
         assert f"warning: pull skips {what} (not managed by mizzle)" in err, err
 

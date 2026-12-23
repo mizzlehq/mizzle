@@ -408,9 +408,18 @@ A = "a = integer()"
             table("u", A, "id = serial()", config='index("u_id_seq").on(cls.a)'),
         ],
         [table("u_id_seq", ID), table("u_id_seq", ID) + table("u", SERIAL)],
+        [table("u", SERIAL), table("u", SERIAL) + table("u_id_seq", SERIAL)],
+        [table("u", SERIAL), table("u", SERIAL) + table("u_id_seq", ID) + table("u_id_seq1", ID)],
+        [
+            table("u", SERIAL, A, schema="s 1"),
+            table("u", SERIAL, A, schema="s 1", config='index("u_id_seq").on(cls.a)'),
+        ],
         [table("u", SERIAL, A, config='check("u_id_seq", gt(cls.a, 1))')],
     ],
-    ids=["tables", "key", "schema", "index-first", "table-first", "check"],
+    ids=[
+        *("tables", "key", "schema", "index-first", "table-first"),
+        *("later", "twice", "later-index", "check"),
+    ],
 )
 async def test_a_sequence_takes_another_name(home: Path, capsys: Output, steps: list[str]) -> None:
     for source in steps:
@@ -472,6 +481,8 @@ _FULL = "b = integer().not_null().default(1)"
             ),
         ],
         [table("t", ID, A), table("t", ID, A, config=_CHECK), table("t", ID, _SET, config=_CHECK)],
+        [table("t", ID), table("t", ID, config='check("t_id_not_null", gt(cls.id, 0))')],
+        [table("t", _FULL), table("t", _FULL, config='primary_key(cls.b, name="t_b_not_null")')],
     ],
 )
 async def test_a_constraint_with_the_name_of_a_not_null(

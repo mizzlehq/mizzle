@@ -1,3 +1,4 @@
+import enum
 import importlib.util
 import inspect
 import io
@@ -7,12 +8,13 @@ import pytest
 from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
 
-from mizzle import Table
+from mizzle import Table, sql
 from mizzle.core.errors import SchemaError
 from mizzle.core.snapshot import Snapshot
 from mizzle.dialects.postgres import PostgresDialect
 from mizzle.kit.dsl import format_mizzle, load, to_mizzle, to_python, to_snapshot
 from mizzle.kit.snapshot import build_snapshot
+from mizzle.pg import integer, pg_enum
 from tests.integration.test_fuzz_migrations import Spec, sanitize, schemas, snapshot_of
 
 EXAMPLE = Path(__file__).parents[2] / "examples" / "schema-language"
@@ -801,7 +803,7 @@ def test_lists_inside_parens_span_lines() -> None:
         ("table order_items {\n  a int\n  b text @identity\n}", "x.mizzle:3: order_items.b"),
         (
             'table t {\n  a int\n  @@check(a > 0)\n  @@check(a < 9) @name("t_check")\n}',
-            "x.mizzle:1: t: two checks",
+            "x.mizzle:4: t: two checks",
         ),
         (
             "table t {\n  a int\n  @@index(a) @ops(default, text_pattern_ops)\n}",
@@ -811,7 +813,7 @@ def test_lists_inside_parens_span_lines() -> None:
         (
             "table t {\n  a int\n}\n\ntable shop.t {\n  a int\n  @@check(a > 0)\n"
             '  @@check(a < 9) @name("t_check")\n}',
-            "x.mizzle:5: shop.t: two checks",
+            "x.mizzle:8: shop.t: two checks",
         ),
         (f"table name {{\n  id int\n}}\n\ntable t {{\n  {LONG} int\n}}", "x.mizzle:6: name 'a"),
         (f'table t {{\n  id int\n\n  @@index(id) @name("{LONG}")\n}}', "x.mizzle:4: name 'a"),
@@ -944,11 +946,11 @@ def test_non_ascii_names_inside_parens() -> None:
         (
             'table my {\n  a int\n}\ntable `my t` {\n  a int\n  @@check(a > 0) @name("c")\n'
             '  @@check(a < 9) @name("c")\n}',
-            "x.mizzle:4: `my t`: two checks",
+            "x.mizzle:7: `my t`: two checks",
         ),
         (
             'table `x.y` {\n  a int\n  @@check(a > 0) @name("c")\n  @@check(a < 9) @name("c")\n}',
-            "x.mizzle:1: `x.y`: two checks",
+            "x.mizzle:4: `x.y`: two checks",
         ),
         (f"table t {{\n  id int\n\n  @@policy(p) @to({LONG})\n}}", f"x.mizzle:4: name '{LONG}'"),
         # H28: a missing comma made one value of two options.
@@ -1612,3 +1614,51 @@ def test_index_options_named_like_python_words(option: str) -> None:
     names: dict[str, object] = {}
     exec(to_python(source), names)
     assert to_snapshot(source)["tables"]["public.t"]["indexes"]["i"].get("options") == {option: "1"}
+
+
+@pytest.mark.parametrize(
+    ("line", "source"),
+    [
+        (4, "table t {\n  id integer @id\n}\ntable `a.b`.t {\n  id integer @id\n}\n"),
+        (4, "table t {\n  id integer @id\n}\nenum `a.b`.e { a }\n"),
+        (3, 'table t {\n  id integer @id\n  a text @default("x\0")\n}\n'),
+        (3, "table t {\n  id integer @id\n  @@check(id <> '\0')\n}\n"),
+        (
+            4,
+            'table t {\n  id integer @id\n  @@check(id > 0) @name("c")\n'
+            '  @@check(id > 1) @name("c")\n}\n',
+        ),
+    ],
+)
+def test_these_errors_name_their_line_too(line: int, source: str) -> None:
+    with pytest.raises(SchemaError, match=rf"^s\.mizzle:{line}: "):
+        to_snapshot(source, "s.mizzle")
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "\u0939\u093f\u0928\u094d\u0926\u0940",
+        "\u0e0a\u0e37\u0e48\u0e2d",
+    ],
+)
+def test_a_name_with_combining_marks_in_a_check(name: str) -> None:
+    source = f"table t {{\n  id     integer @id\n  `{name}` integer\n\n  @@check({name} > 0)\n}}\n"
+    [table] = to_snapshot(source)["tables"].values()
+    assert [c["expression"] for c in table["checks"].values()] == [f"{name} > 0"]
+    assert f"@@check({name} > 0)" in format_mizzle(source)
+
+
+def test_a_null_default_of_an_enum_with_a_label_null() -> None:
+    class Answer(enum.StrEnum):
+        NULL = "null"
+
+    for default, text in [(sql("null"), "null"), (Answer.NULL, "'null'")]:
+
+        class T(Table, name="t"):
+            id = integer().primary_key()
+            a = pg_enum(Answer, type_name="answer").default(default)
+
+        snapshot = build_snapshot([T], PostgresDialect())
+        [table] = to_snapshot(to_mizzle(snapshot))["tables"].values()
+        assert table["columns"]["a"]["default"] == text

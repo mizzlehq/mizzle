@@ -641,6 +641,30 @@ async def test_an_invalid_index_with_a_long_name(
     assert "is INVALID" in capsys.readouterr().err
 
 
+@pytest.mark.usefixtures("failed_index")
+async def test_a_broken_index_is_not_being_built_while_vacuum_runs(
+    kit_url: str, capsys: Output, caplog: pytest.LogCaptureFixture
+) -> None:
+    # VACUUM holds the lock that CREATE INDEX CONCURRENTLY holds, so push left the index.
+    await execute(kit_url, "INSERT INTO t SELECT i, i FROM generate_series(10, 50000) i")
+    vacuum = await asyncpg.connect(kit_url)
+    try:
+        await vacuum.execute("SET vacuum_cost_delay = 100; SET vacuum_cost_limit = 1")
+        running = asyncio.create_task(vacuum.execute("VACUUM t"))
+        count = "SELECT count(*) FROM pg_stat_progress_vacuum WHERE relid = 't'::regclass"
+        for _ in range(100):
+            if (await fetch_one(kit_url, count))[0]:
+                break
+            await asyncio.sleep(0.05)
+        assert "drop index i" in await doctor(capsys)
+        assert "CREATE INDEX CONCURRENTLY failed" in caplog.text
+        assert (await fetch_one(kit_url, count))[0] == 1
+    finally:
+        vacuum.terminate()
+    with pytest.raises((asyncpg.PostgresError, asyncpg.InterfaceError, OSError)):
+        await running
+
+
 async def test_an_index_being_built_is_left_alone(home: Path, kit_url: str, capsys: Output) -> None:
     declare(home, _T.replace("MORE", ""))
     await pushed(capsys)

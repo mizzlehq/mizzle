@@ -61,6 +61,7 @@ _NEXTVAL = re.compile(r"nextval\('.*'::regclass\)")
 # Arrays come back as text[]: on a name[] or int2[] result asyncpg first runs its own type
 # lookup, which calls current_setting() and set_config() unqualified.
 _GT = "OPERATOR(pg_catalog.>)"
+_LT = "OPERATOR(pg_catalog.<)"
 
 
 def _chars(*kinds: str) -> str:
@@ -240,13 +241,15 @@ SELECT i.indrelid AS table_oid, ic.relname AS name, i.indisunique AS unique,
        coalesce(ic.reloptions, '{{}}') AS options,
        i.indnullsnotdistinct AS nulls_not_distinct,
        -- Left by a failed CREATE INDEX CONCURRENTLY, or being built by one right now: that
-       -- holds this lock on the table (VACUUM does too). An index on a partitioned table is
-       -- invalid while a partition lacks it: partitions are not managed.
+       -- holds this lock on the table (VACUUM and ANALYZE do too). An index on a partitioned table
+       -- is invalid while a partition lacks it: partitions are not managed.
        i.indisvalid OR ic.relkind {EQ} 'I' AS valid,
        NOT i.indisvalid AND EXISTS (SELECT 1 FROM pg_catalog.pg_locks l
+         LEFT JOIN pg_catalog.pg_stat_progress_vacuum v ON v.pid {EQ} l.pid
+         LEFT JOIN pg_catalog.pg_stat_progress_analyze an ON an.pid {EQ} l.pid
          WHERE l.locktype {EQ} 'relation' AND l.relation {EQ} i.indrelid AND l.granted
            AND l.mode {EQ} 'ShareUpdateExclusiveLock'
-           AND l.pid {NE} pg_catalog.pg_backend_pid()
+           AND l.pid {NE} pg_catalog.pg_backend_pid() AND v.pid IS NULL AND an.pid IS NULL
            AND l.database {EQ} (SELECT db.oid FROM pg_catalog.pg_database db
                                 WHERE db.datname {EQ} pg_catalog.current_database())) AS building
 FROM pg_catalog.pg_index i
@@ -349,6 +352,29 @@ SELECT pg_catalog.concat('the PARTITION BY of table ', c.oid{_REL})
 FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid {EQ} c.relnamespace
 WHERE c.relkind {EQ} 'p' AND {_IN_SCHEMAS} AND NOT {_unmanaged_relation("c.oid")}
   AND {_HAS_COLUMNS}
+UNION ALL
+SELECT pg_catalog.concat('the storage options of ', con.conindid{_REL}, ' (the index of a key)')
+FROM pg_catalog.pg_constraint con JOIN pg_catalog.pg_class c ON c.oid {EQ} con.conindid
+JOIN pg_catalog.pg_namespace n ON n.oid {EQ} c.relnamespace
+WHERE con.contype {_chars("p", "u")} AND c.reloptions IS NOT NULL AND {_IN_SCHEMAS}
+  AND {_NOT_EXTENSION.format(catalog="pg_class", oid="con.conrelid")}
+UNION ALL
+SELECT pg_catalog.concat(o.what, ' of column ', c.oid{_REL}, '.',
+                         pg_catalog.quote_ident(a.attname))
+FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_class c ON c.oid {EQ} a.attrelid
+JOIN pg_catalog.pg_namespace n ON n.oid {EQ} c.relnamespace
+JOIN pg_catalog.pg_type t ON t.oid {EQ} a.atttypid
+LEFT JOIN pg_catalog.pg_class s ON a.attidentity {NE} '' AND s.oid {EQ}
+  pg_catalog.pg_get_serial_sequence(c.oid{_REL}, a.attname){REGCLASS}
+CROSS JOIN LATERAL (VALUES
+  ('STORAGE', a.attstorage {NE} t.typstorage),
+  ('COMPRESSION', a.attcompression {NE} ''),
+  ('the sequence name', pg_catalog.strpos(s.relname,
+    pg_catalog.concat(c.relname, '_', a.attname, '_seq')) {NE} 1
+    AND pg_catalog.length(pg_catalog.concat(c.relname, '_', a.attname)) {_LT} 58)
+) o(what, differs)
+WHERE c.relkind {_chars("r", "p")} AND {_IN_SCHEMAS} AND a.attnum {_GT} 0 AND o.differs
+  AND NOT a.attisdropped AND NOT {_unmanaged_relation("c.oid")}
 UNION ALL
 SELECT pg_catalog.concat('table ', c.oid{_REL}, ' (it has no columns)')
 FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid {EQ} c.relnamespace
@@ -547,7 +573,7 @@ def _index(row: _Row, relation: str) -> IndexSnap:
             "mizzle: index %s on %s is INVALID: %s",
             index["name"],
             relation,
-            "another session is building it now, or is busy on the table (VACUUM)"
+            "another session is building it now"
             if building
             else "CREATE INDEX CONCURRENTLY failed, so queries do not use it and a unique one "
             "does not guarantee uniqueness; drop it and create it again",

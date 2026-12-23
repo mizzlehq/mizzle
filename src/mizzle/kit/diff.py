@@ -58,6 +58,7 @@ from mizzle.core.steps import (
     DropRole,
     DropTable,
     DropView,
+    FreeName,
     RenameColumn,
     RenameConstraint,
     RenameEnum,
@@ -1043,6 +1044,8 @@ def diff(
     steps = plan.steps()
     if compare_expressions or written is not None:  # generate or push: a declared schema
         _check_sequence_names(old, new, steps)
+    if old["tables"]:
+        steps = _free_names(steps)
     return steps if written is None else [_as_written(s, written) for s in steps]
 
 
@@ -1132,6 +1135,41 @@ def _order_sequence_names(plan: _Plan) -> None:
     first = [s for s in plan.create_tables if _creates(s) & names]
     first.sort(key=lambda s: -len(s.table["name"]) if isinstance(s, CreateTable) else 0)
     plan.create_tables = first + [s for s in plan.create_tables if s not in first]
+
+
+def _free_names(steps: Sequence[Step]) -> list[Step]:
+    """A new relation can have the name of a sequence that an earlier migration made, and a new
+    constraint that of a NOT NULL (PostgreSQL 18)."""
+    out = list[Step]()
+    handled = {(s.table["schema"], s.table["name"]) for s in steps if isinstance(s, CreateTable)}
+    later = {
+        (s.schema, s.table, f"{s.table}_{s.column}_not_null")
+        for s in steps
+        if isinstance(s, AlterColumnNullability)
+    }
+    for step in steps:
+        renamed = (_names(step) or ((), (), ()))[2]
+        relations = _creates(step) | {(n[1], n[2]) for n in renamed if n[0] == "rel"}
+        out += [
+            FreeName(schema, None, name)
+            for schema, name in sorted(relations)
+            if re.search(r"_seq\d*$", name)
+        ]
+        match step:
+            case (
+                AddCheck(schema=schema, table=table, check={"name": name})
+                | AddUnique(schema=schema, table=table, unique={"name": name})
+                | AddForeignKey(schema=schema, table=table, foreign_key={"name": name})
+                | AddPrimaryKey(schema=schema, table=table, primary_key={"name": name})
+                | RenameConstraint(schema=schema, table=table, new=name)
+            ) if re.search(r"_not_null\d*$", name) and (
+                (schema, table) not in handled and (schema, table, name) not in later
+            ):
+                out.append(FreeName(schema, table, name))
+            case _:
+                pass
+        out.append(step)
+    return out
 
 
 def _check_sequence_names(old: Snapshot, new: Snapshot, steps: Sequence[Step]) -> None:

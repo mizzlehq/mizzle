@@ -16,6 +16,12 @@
   `string_agg()` give wrong results. It also refuses `autocommit`, `completion_type`, `time_zone`
   and character sets: with `autocommit = 0`, writes were lost without an error.
 - `mizzle init` writes nothing when it cannot make its files, and `--url-env` refuses a URL.
+- PostgreSQL: a new table or index can have the name of a serial column's sequence, and a new
+  constraint the name of a key column's `NOT NULL`. `migrate` failed.
+- PostgreSQL: a broken index counted as "being built" while `VACUUM` ran.
+- `pull` warns about what it leaves out of a table: the storage options of a key's index, column
+  `STORAGE` and `COMPRESSION`, and the sequence name of an identity column.
+- `.mizzle`: names with Hindi or Thai marks work in `@@check(...)`. More errors name their line.
 
 ## 0.4.6
 

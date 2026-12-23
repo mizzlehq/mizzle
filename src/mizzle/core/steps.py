@@ -401,6 +401,20 @@ class SetTableLogged(Step):
 
 
 @dataclass(frozen=True)
+class FreeName(Step):
+    """Rename what PostgreSQL named ``name`` by itself, because a later step takes that name:
+    the sequence of a serial or identity column, or (with ``table``) a NOT NULL."""
+
+    schema: str
+    table: str | None
+    name: str
+
+    @override
+    def describe(self) -> str:
+        return f"free the name {self.name}"
+
+
+@dataclass(frozen=True)
 class AlterTableStorage(Step):
     """Change a table's storage parameters: ``SET (...)`` for the new or changed ones and
     ``RESET (...)`` for the removed ones."""
