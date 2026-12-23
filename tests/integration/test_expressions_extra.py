@@ -463,7 +463,8 @@ async def test_a_json_text_next_to_an_aggregate(db: Database) -> None:
     await db.execute(sql("DROP TABLE IF EXISTS json_texts"))
     await db.execute(sql("CREATE TABLE json_texts (id int PRIMARY KEY, j jsonb)"))
     await db.insert(JsonTexts).values([{"id": 1, "j": "abc"}, {"id": 2, "j": "123"}])
-    value = coalesce(jsonb_agg(JsonTexts.id).filter(lt(JsonTexts.id, 0)), JsonTexts.j)
+    none = jsonb_agg(JsonTexts.id).filter(lt(JsonTexts.id, 0))
+    value = coalesce(cast(Expr[object], none), cast(Expr[object], JsonTexts.j))
     rows = await (
         db.select(value).from_(JsonTexts).group_by(JsonTexts.id, JsonTexts.j).order_by(JsonTexts.id)
     )

@@ -820,8 +820,9 @@ async def test_large_rows_in_a_relation(more: Database) -> None:
     size = 300_000  # more than the sort buffer
     for _ in range(3):
         await more.insert(Things).values(box_id=box.id, body="x" * size)
-    options = {"things": {"order_by": desc(Things.id), "limit": 2}}
-    [loaded] = await more.query(Boxes).find_many(with_=options)
+    [loaded] = await more.query(Boxes).find_many(
+        with_={"things": {"order_by": desc(Things.id), "limit": 2}}
+    )
     assert [(t.id, len(t.body or "")) for t in loaded.things] == [(3, size), (2, size)]
 
 
