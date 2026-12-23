@@ -172,9 +172,13 @@ MySQL's own:
   you can also type its text, such as `POINT(1 2)`.
 - `=` follows the collation of the column, so `ada` finds `Ada`. "Contains" ignores case, but not
   accents.
+- The SQL console shows a `FLOAT` with 6 digits, as MySQL prints it. The table view and exports
+  show all of them.
+- Studio leaves out a table that Mizzle cannot manage, such as one with the primary key
+  `(name(10))`. The log says why.
 - A table without a primary key can be read, but its rows can be changed only with SQL.
 - `mizzle studio --read-only` runs only `SELECT`, `WITH`, `TABLE`, `VALUES`, `SHOW`, `DESCRIBE` and
-  `EXPLAIN`. It refuses to start for a user with the `FILE` privilege, such as `root`: that user can
+  `EXPLAIN`, without `FOR UPDATE`, `FOR SHARE` and `/*! ... */`. It refuses to start for a user with the `FILE` privilege, such as `root`: that user can
   read files of the server. Create a plain one:
 
 ```sql
@@ -185,7 +189,8 @@ GRANT SELECT ON my_database.* TO studio_ro;
 ## Inserts
 
 MySQL has no `RETURNING`. On `insert().values(...)`, Mizzle makes `returning()` work with a
-second query in the same transaction. The table needs a primary key, and each row must either
+second query in the same transaction. It raises an error when that query does not find each new
+row, as when a trigger changes the key. The table needs a primary key, and each row must either
 give it or leave it to `serial()`. On an update, a delete, an upsert or `from_select()`,
 `returning()` raises `QueryError`: select the rows in the same transaction.
 

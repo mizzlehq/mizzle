@@ -49,7 +49,7 @@ from contextlib import aclosing, asynccontextmanager, contextmanager
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
-from typing import ClassVar, Protocol, cast, override
+from typing import ClassVar, Protocol, cast, final, override
 from urllib.parse import unquote
 
 from starlette.applications import Starlette
@@ -60,7 +60,7 @@ from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse, Response, StreamingResponse
 from starlette.routing import BaseRoute, Mount, Route
 from starlette.staticfiles import StaticFiles
-from starlette.types import ASGIApp
+from starlette.types import ASGIApp, Receive, Scope, Send
 
 from mizzle.core.errors import DatabaseError, MigrationError, MizzleError
 from mizzle.core.query.base import Row
@@ -69,6 +69,7 @@ from mizzle.dialects.base import Connection, Dialect, Driver
 from mizzle.dialects.mysql.ddl import quote as mysql_quote
 from mizzle.dialects.mysql.ddl import table_sql as mysql_table
 from mizzle.dialects.mysql.driver import MySQLConnection
+from mizzle.dialects.mysql.introspect import introspect as read_mysql
 from mizzle.dialects.postgres.ddl import SERIAL_TYPES, enum_type, literal, quote
 from mizzle.kit.config import Config
 from mizzle.kit.migrate import apply_statements, migration_lock
@@ -305,10 +306,15 @@ class Studio:
             async with self.pool().acquire() as conn, conn.transaction(readonly=True):
                 # One schema at a time: within one, the "schema.name" key cannot collide.
                 # Foreign keys into the other shown schemas are still read (F10).
+                unreadable: list[str] = []
                 snapshots = [
-                    await self.dialect.introspect(conn, [s], references=self.schemas)
+                    await read_mysql(conn, [s], unreadable)
+                    if self.mysql
+                    else await self.dialect.introspect(conn, [s], references=self.schemas)
                     for s in self.schemas
                 ]
+                if unreadable:
+                    log.warning("mizzle: Studio does not show %s", "; ".join(unreadable))
                 if self.mysql:
                     rows = [
                         {**row, "schema": s}
@@ -1463,15 +1469,40 @@ async def export_rows(studio: Studio, request: Request) -> Response:
     async def rest() -> AsyncGenerator[bytes]:
         # A later failure raises out of the response, so the connection is cut instead of
         # ending the file cleanly.
-        try:
-            yield first_chunk
-            async for part in stream:
-                yield part
-        finally:
-            await stream.aclose()
+        yield first_chunk
+        async for part in stream:
+            yield part
 
     media = "text/csv; charset=utf-8" if fmt == "csv" else "application/json"
-    return StreamingResponse(rest(), media_type=media, headers=headers)
+    return _Export(rest(), stream, media_type=media, headers=headers)
+
+
+@final
+class _Export(StreamingResponse):
+    """Gives the connection back when the browser stops the download: Starlette cancels the
+    response and leaves the generators open."""
+
+    def __init__(
+        self,
+        content: AsyncGenerator[bytes],
+        rows: AsyncGenerator[bytes],
+        *,
+        media_type: str,
+        headers: Mapping[str, str],
+    ) -> None:
+        super().__init__(content, media_type=media_type, headers=headers)
+        self._generators = content, rows
+
+    @override
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            await asyncio.shield(asyncio.create_task(self._close()))
+
+    async def _close(self) -> None:
+        for generator in self._generators:
+            await generator.aclose()
 
 
 def _csv_chunk(rows: Iterable[Sequence[str]]) -> bytes:
@@ -2407,6 +2438,12 @@ def create_app(
                 on_connect=None if studio.sqlite or studio.mysql else _exact_floats,
             )
         try:
+            if studio.mysql:  # the database of the URL has one name
+                async with studio.driver.acquire() as conn:
+                    [(current,)] = await conn.fetch("SELECT DATABASE()", [])
+                default = dialect.default_schema
+                names = [default if s == current else s for s in studio.schemas]
+                studio.schemas = list(dict.fromkeys(names))
             if read_only and not studio.sqlite:
                 async with studio.driver.acquire() as conn:
                     _refuse_privileged(await _privileged(conn))

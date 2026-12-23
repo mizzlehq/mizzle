@@ -10,6 +10,7 @@ import pytest
 from mizzle import (
     Database,
     QueryError,
+    Table,
     age,
     all_,
     any_,
@@ -20,6 +21,7 @@ from mizzle import (
     at_time_zone,
     bool_and,
     ceil,
+    coalesce,
     collate,
     contains,
     count,
@@ -34,19 +36,23 @@ from mizzle import (
     is_distinct_from,
     is_not_distinct_from,
     json_agg,
+    jsonb_agg,
     jsonb_build_object,
     jsonb_set,
     left,
     localtime,
+    lt,
     make_interval,
     mod,
     mode,
     percentile_cont,
     percentile_disc,
+    pg,
     power,
     random,
     regexp_match,
     replace,
+    sql,
     stddev,
     string_agg,
     strpos,
@@ -58,6 +64,11 @@ from mizzle import (
 )
 from mizzle.core.sql.nodes import Expr
 from tests.models import Posts, Role, Users
+
+
+class JsonTexts(Table, name="json_texts"):
+    id = pg.integer().primary_key()
+    j = pg.jsonb[object]()
 
 
 async def seed(db: Database) -> None:
@@ -445,3 +456,16 @@ async def test_numbers_next_to_integer_columns(db: Database) -> None:
         insert = tx.insert(Nums).values(n=placeholder("v")).prepare()
         with pytest.raises(QueryError, match="integer"):
             await insert.execute(v=1.9)
+
+
+async def test_a_json_text_next_to_an_aggregate(db: Database) -> None:
+    # The driver has decoded it: "123" in the column must not become the number 123.
+    await db.execute(sql("DROP TABLE IF EXISTS json_texts"))
+    await db.execute(sql("CREATE TABLE json_texts (id int PRIMARY KEY, j jsonb)"))
+    await db.insert(JsonTexts).values([{"id": 1, "j": "abc"}, {"id": 2, "j": "123"}])
+    value = coalesce(jsonb_agg(JsonTexts.id).filter(lt(JsonTexts.id, 0)), JsonTexts.j)
+    rows = await (
+        db.select(value).from_(JsonTexts).group_by(JsonTexts.id, JsonTexts.j).order_by(JsonTexts.id)
+    )
+    assert rows == [("abc",), ("123",)]
+    await db.execute(sql("DROP TABLE json_texts"))

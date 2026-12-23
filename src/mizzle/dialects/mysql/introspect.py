@@ -8,7 +8,8 @@ import re
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field
 
-from mizzle.core.errors import DatabaseError, SchemaError
+from mizzle.core.errors import ConnectionError as DbConnectionError
+from mizzle.core.errors import DatabaseError, MizzleError, SchemaError
 from mizzle.core.snapshot import (
     CheckSnap,
     ColumnSnap,
@@ -31,6 +32,7 @@ from mizzle.dialects.mysql.types import quoted
 MIGRATIONS_TABLE = "__mizzle_migrations"
 _PROBE = "__mizzle_probe"
 _TYPE_WORDS = ("unsigned", "zerofill")
+_QUOTED = re.compile(r"'(?:[^'\\]|''|\\.)*'|`(?:[^`]|``)*`", re.DOTALL)
 _ORDER = re.compile(r"(`(?:[^`]|``)+`)( DESC)?", re.IGNORECASE)
 
 
@@ -153,12 +155,13 @@ def parse_table(text: str, schema: str, current: str, defaults: Defaults) -> Fou
     plain: list[IndexSnap] = []
     for item in split(text[start + 1 : end - 1], ","):
         words = list(tokens(item))
+        marks = _QUOTED.sub("", item)
         if words[0][0] == "`":
             column = _column(words, collation, defaults)
             table["columns"][column["name"]] = column
-            if "INVISIBLE */" in item and not item.rstrip().endswith("'"):
+            if "INVISIBLE */" in marks:
                 found.skipped.append(f"INVISIBLE of column {name}.{column['name']}")
-            if re.search(r"/\*!\d+ SRID \d+ \*/", item):
+            if re.search(r"/\*!\d+ SRID \d+ \*/", marks):
                 found.skipped.append(f"SRID of column {name}.{column['name']}")
             continue
         kind = words[0].upper()
@@ -174,7 +177,7 @@ def parse_table(text: str, schema: str, current: str, defaults: Defaults) -> Fou
             iname, group = unquote(words[1]), words[2]
             parts = [p.strip() for p in split(group[1:-1], ",")]
             prefix = any(p[0] == "`" and not _ORDER.fullmatch(p) for p in parts)
-            hidden = "INVISIBLE */" in item
+            hidden = "INVISIBLE */" in marks
             if prefix or hidden:
                 what = "INVISIBLE" if hidden else "prefix"
                 found.skipped.append(f"{what} index {iname} on {name}")
@@ -261,7 +264,11 @@ async def _defaults(conn: Connection, schema: str) -> tuple[str, Defaults]:
     )
 
 
-async def read(conn: Connection, schemas: Sequence[str]) -> list[Found]:
+async def read(
+    conn: Connection, schemas: Sequence[str], unreadable: list[str] | None = None
+) -> list[Found]:
+    """The tables of ``schemas``. With ``unreadable``, a table that mizzle cannot manage or
+    the user cannot see is left out, and the reason goes into the list."""
     [(current,)] = await conn.fetch("SELECT DATABASE()", [])
     found: list[Found] = []
     for schema in dict.fromkeys(DEFAULT_SCHEMA if s == current else s for s in schemas):
@@ -272,14 +279,21 @@ async def read(conn: Connection, schemas: Sequence[str]) -> list[Found]:
             [database, MIGRATIONS_TABLE],
         )
         for (name,) in rows:
-            [row] = await conn.fetch(f"SHOW CREATE TABLE {table_sql(schema, str(name))}", [])
-            found.append(parse_table(str(row[1]), schema, str(current), defaults))
+            try:
+                [row] = await conn.fetch(f"SHOW CREATE TABLE {table_sql(schema, str(name))}", [])
+                found.append(parse_table(str(row[1]), schema, str(current), defaults))
+            except MizzleError as exc:
+                if unreadable is None or isinstance(exc, DbConnectionError):
+                    raise
+                unreadable.append(f"table {name}: {exc}")
     return found
 
 
-async def introspect(conn: Connection, schemas: Sequence[str]) -> Snapshot:
+async def introspect(
+    conn: Connection, schemas: Sequence[str], unreadable: list[str] | None = None
+) -> Snapshot:
     snapshot = empty_snapshot("mysql")
-    for item in await read(conn, schemas):
+    for item in await read(conn, schemas, unreadable):
         table = item.table
         snapshot["tables"][key(table["schema"], table["name"])] = table
         if table["schema"] != DEFAULT_SCHEMA and table["schema"] not in snapshot["schemas"]:

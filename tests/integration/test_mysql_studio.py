@@ -5,7 +5,8 @@ import io
 import json
 import os
 import re
-from collections.abc import Iterator
+from collections.abc import Iterator, MutableMapping
+from contextlib import suppress
 from typing import cast
 from urllib.parse import quote
 
@@ -15,6 +16,7 @@ from starlette.testclient import TestClient
 
 from mizzle.core.errors import MigrationError
 from mizzle.mysql import MySQLDialect
+from mizzle.studio.mysql import refuse_writes
 from mizzle.studio.server import create_app
 
 URL = os.environ.get("MIZZLE_TEST_MYSQL_URL", "")
@@ -326,12 +328,12 @@ def test_read_only(c: TestClient) -> None:
             "SET SESSION TRANSACTION READ WRITE",
             "CREATE TABLE x (id int)",
             "SELECTED",
-        ):
-            run(reader, sql, 403)
-        for sql in (
             # The quote is in a comment for some readers, and starts a string for MySQL.
             "SELECT /*!80000 '*/ ' */ ; COMMIT; INSERT INTO items VALUES (5); SELECT ' '",
             "SELECT 1 /*!80000 ; COMMIT; INSERT INTO items VALUES (6) */",
+        ):
+            run(reader, sql, 403)
+        for sql in (
             "WITH x AS (SELECT 1) DELETE FROM items",
             "WITH x AS (SELECT 1) UPDATE items SET id = 4",
             "EXPLAIN ANALYZE DELETE items FROM items JOIN items AS b",
@@ -429,3 +431,101 @@ def test_structure_changed_by_another(c: TestClient) -> None:
     assert refused.status_code == 400 and "referenced by a foreign key" in refused.text
     outside = c.post("/api/ddl/apply", json={**drop, "schema": "mysql"})
     assert outside.status_code == 403
+
+
+def test_a_stopped_export_gives_its_connection_back(c: TestClient) -> None:
+    run(
+        c,
+        "CREATE TABLE items (id int PRIMARY KEY, v varchar(400)); SET SESSION "
+        "cte_max_recursion_depth = 99999; INSERT INTO items WITH RECURSIVE r (n) AS "
+        "(SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 9000) SELECT n, REPEAT('x', 400) FROM r",
+    )
+    app = c.app
+    path = ROWS.removesuffix("/rows") + "/export"
+
+    async def export() -> None:
+        async def receive() -> dict[str, object]:
+            return {"type": "http.request", "body": b"", "more_body": False}
+
+        async def send(message: MutableMapping[str, object]) -> None:
+            if message["type"] == "http.response.body":
+                raise OSError("the browser has gone")
+
+        headers = [(b"host", b"testserver"), (b"authorization", b"Bearer test-token")]
+        scope = {
+            **{"type": "http", "http_version": "1.1", "method": "GET", "scheme": "http"},
+            **{"path": path, "raw_path": path.encode(), "root_path": "", "query_string": b""},
+            **{"headers": headers, "client": None, "server": ("testserver", 80)},
+        }
+        with suppress(BaseException):
+            await app(scope, receive, send)  # type: ignore[arg-type]
+
+    assert c.portal is not None
+    for _ in range(5):  # one more than the pool has
+        c.portal.call(export)
+    assert run(c, "SELECT 1 AS a")["rows"] == [[1]]
+
+
+def test_read_only_takes_no_locks(c: TestClient) -> None:
+    run(c, "CREATE TABLE items (id int PRIMARY KEY)")
+    for text in (
+        "SELECT * FROM items FOR SHARE",
+        "SELECT * FROM items FOR /* x */ update",
+        "SELECT * FROM items LOCK IN SHARE MODE",
+        "SELECT * FROM (SELECT * FROM items FOR UPDATE) AS i",
+        "SELECT * FROM items /*!80000 FOR SHARE */",
+    ):
+        assert "read-only Studio" in (refuse_writes([text]) or ""), text
+    for text in ("SELECT 'a FOR SHARE /*! '", "SELECT `for`, `share` FROM items -- FOR UPDATE"):
+        assert refuse_writes([text]) is None, text
+
+
+def test_invisible_column_with_a_comment(c: TestClient) -> None:
+    run(
+        c,
+        "CREATE TABLE items (id int PRIMARY KEY, a int INVISIBLE COMMENT 'x', "
+        "b int COMMENT 'INVISIBLE */')",
+    )
+    change = {"operation": "alter_column", "table": "items", "type": "bigint"}
+    refused = c.post("/api/ddl/apply", json={**change, "name": "a"})
+    assert refused.status_code == 400 and "INVISIBLE of column items.a" in refused.text
+    ok(c.post("/api/ddl/apply", json={**change, "name": "b"}))
+
+
+def test_exports_keep_the_digits(c: TestClient) -> None:
+    run(
+        c,
+        "CREATE TABLE items (id int PRIMARY KEY, f float, d decimal(6,2) zerofill);"
+        "INSERT INTO items VALUES (1, 16777215, 1.5), (2, 0.1, 0)",
+    )
+    path = ROWS.removesuffix("/rows") + "/export"
+    rows = ok(c.get(path, params={"format": "json"}))
+    assert rows == [{"id": 1, "f": 16777215.0, "d": 1.5}, {"id": 2, "f": 0.1, "d": 0.0}]
+    assert "16777215" in c.get(path, params={"format": "csv"}).text
+
+
+def test_a_table_that_studio_cannot_read_is_left_out(c: TestClient) -> None:
+    run(
+        c,
+        "CREATE TABLE items (id int PRIMARY KEY); "
+        "CREATE TABLE odd (a varchar(500), PRIMARY KEY (a(10)))",
+    )
+    tables = cast(list[dict[str, object]], ok(c.get("/api/tables"))["tables"])
+    assert [t["name"] for t in tables] == ["items"]
+    assert page(c) == []
+
+
+def test_the_name_of_the_database_as_schema(c: TestClient) -> None:
+    run(c, "CREATE TABLE items (id int PRIMARY KEY)")
+    app = create_app(
+        dialect=MySQLDialect(),
+        url=re.sub(r"/[^/]*$", f"/{NAME}", URL),
+        schemas=[NAME],
+        token="test-token",
+        allowed_hosts={"testserver"},
+    )
+    with TestClient(app, headers={"Authorization": "Bearer test-token"}) as own:
+        column = {"name": "q", "type": "int"}
+        add = {"operation": "add_column", "table": "items", "name": "q", "column": column}
+        ok(own.post("/api/ddl/preview", json=add))
+        assert page(own) == []

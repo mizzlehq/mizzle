@@ -40,7 +40,8 @@ from mizzle.core.sql.nodes import (
     Raw,
     Star,
 )
-from mizzle.dialects.mysql.types import cast_type, encode_json, json_text, quoted
+from mizzle.dialects.mysql.text import mentions, unquote
+from mizzle.dialects.mysql.types import as_stored, cast_type, encode_json, json_text, quoted
 
 if TYPE_CHECKING:
     from mizzle.core.query.insert import Insert, OnConflict
@@ -861,8 +862,9 @@ class MySQLCompiler(Compiler):
         def match(row: Mapping[str, object]) -> list[str | Node]:
             parts: list[str | Node] = []
             for attr in given:
-                parts += [" AND " if parts else "", columns[attr], " = "]
-                parts.append(Param(row[attr], columns[attr]))
+                before, after = as_stored(columns[attr])
+                parts += [" AND " if parts else "", columns[attr], f" = {before}"]
+                parts += [Param(row[attr], columns[attr]), after]
             for attr in auto:
                 parts += [" AND " if parts else "", columns[attr], " = LAST_INSERT_ID()"]
             return parts
@@ -982,10 +984,7 @@ class MySQLCompiler(Compiler):
         for name, value in items.items():
             text = _NEW_VALUE.sub("", value)  # excluded(): not of the stored row
             reads[name] = {
-                other
-                for other in items
-                if other != name
-                and re.search(rf"(?<![\w`]){re.escape(other)}|(?<![\w.`]){other[1:-1]!s}\b", text)
+                other for other in items if other != name and mentions(text, [unquote(other)])
             }
         if self._joined and any(reads.values()):
             raise QueryError(
@@ -1069,7 +1068,6 @@ class MySQLCompiler(Compiler):
             for _, lk, child in plan.children:
                 nested = self._child(lk, child, alias)
                 values.append(f"CAST({nested} AS JSON)" if lk.many else nested)
-            row = f"JSON_ARRAY({', '.join(values)})"
             conditions = [
                 f"{a}.{self.column_name(t)} = {self.quote(parent)}.{self.column_name(s)}"
                 for s, t in zip(link.source_columns, link.target_columns, strict=True)
@@ -1078,18 +1076,19 @@ class MySQLCompiler(Compiler):
                 conditions.append(f"({self.visit(plan.where)})")
             self._check_cte_name(plan.table)
             source = f"{self.table_name(plan.table)} AS {a} WHERE {' AND '.join(conditions)}"
+            order, tail = self._tail(plan) if link.many else ("", "")
+            if order:  # the last item of each row: the decoder sorts by it
+                values.append(f"ROW_NUMBER() OVER (ORDER BY {order})")
+            row = f"JSON_ARRAY({', '.join(values)})"
             if not link.many:
                 return f"(SELECT {row} FROM {source} LIMIT 1)"
-            order, tail = self._tail(plan)
-            # JSON_ARRAYAGG() has no order, and GROUP_CONCAT() ignores the keys after a constant
-            # one, which "id IS NULL" is: so it sorts by the number of the row.
-            by = ""
-            if order or tail:
-                number = f"ROW_NUMBER() OVER ({f'ORDER BY {order}' if order else ''})"
-                rows = f"SELECT {row} AS r, {number} AS n FROM {source}{tail}"
-                source, row, by = f"({rows}) AS `{alias}_rows`", "r", " ORDER BY n"
-            joined = f"GROUP_CONCAT({row}{by} SEPARATOR ',')"
-            return f"(SELECT COALESCE(CONCAT('[', {joined}, ']'), '[]') FROM {source})"
+            # JSON_ARRAYAGG() has no order. GROUP_CONCAT() has one, but it fails when a row is
+            # larger than the server's sort buffer.
+            if tail:
+                source, row = f"(SELECT {row} AS r FROM {source}{tail}) AS `{alias}_rows`", "r"
+            joined = f"CONCAT('[', GROUP_CONCAT({row} SEPARATOR ','), ']')"
+            # NULL is a text above max_allowed_packet, not an empty list.
+            return f"(SELECT IF(COUNT(*) = 0, '[]', {joined}) FROM {source})"
         finally:
             self._scopes.pop()
             self._froms.pop()

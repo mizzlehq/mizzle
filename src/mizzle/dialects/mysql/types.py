@@ -7,6 +7,7 @@ import enum
 import json as _json
 import re
 import uuid as _uuid
+from collections.abc import Callable
 from decimal import Decimal
 from typing import cast
 
@@ -335,6 +336,36 @@ class custom(Column[object]):
         kind = declaration if "'" in declaration else declaration.lower()
         auto = kind.endswith(" auto_increment")
         super().__init__(kind, None, name, nullable=not auto, generated=auto)
+        self.json_decoder: Callable[[object], object] | None = _from_json(kind)
+
+
+def _duration(value: object) -> _dt.timedelta:
+    hours, minutes, seconds = str(value).lstrip("-").split(":")
+    size = _dt.timedelta(hours=int(hours), minutes=int(minutes), seconds=float(seconds))
+    return -size if str(value).startswith("-") else size
+
+
+def _from_json(sql_type: str) -> Callable[[object], object] | None:
+    """What turns the ``json_text()`` of a type into the value that the driver returns."""
+    base, size = _split(sql_type)
+    match base.partition(" ")[0]:
+        case "tinyblob" | "blob" | "mediumblob" | "longblob" | "binary" | "varbinary":
+            return lambda v: bytes.fromhex(str(v))
+        case "bit":
+            digits = (int(size[1:-1] or 1) + 7) // 8 * 2
+            return lambda v: bytes.fromhex(str(v).zfill(digits))
+        case "decimal" | "numeric" | "dec" | "fixed":
+            return lambda v: Decimal(str(v))
+        case "float" | "double" | "real":
+            return lambda v: float(cast(float, v))
+        case "datetime" | "timestamp":
+            return lambda v: _dt.datetime.fromisoformat(str(v))
+        case "date":
+            return lambda v: _dt.date.fromisoformat(str(v))
+        case "time":
+            return _duration
+        case _:
+            return None
 
 
 _BUILDERS = {
@@ -369,11 +400,20 @@ def builder(sql_type: str) -> tuple[str, list[str]]:
     return "custom", [repr(sql_type)]
 
 
+def as_stored(column: ColumnBase) -> tuple[str, str]:
+    """The SQL around a value that makes it what the column keeps of it: MySQL rounds numbers
+    and times, fills up binary(n) and removes the spaces at the end of char(n)."""
+    base = _split(column.sql_type)[0]
+    if base in ("numeric", "timestamp", "timestamptz", "time", "binary"):
+        return "CAST(", f" AS {cast_type(column.sql_type)})"
+    return ("TRIM(TRAILING ' ' FROM ", ")") if base == "char" else ("", "")
+
+
 def json_text(column: ColumnBase, ref: str) -> str:
     """``ref`` in a JSON_ARRAY(), where a decimal would become a float and bytes base64."""
-    base = _split(column.sql_type)[0]
+    base = _split(column.sql_type)[0].partition(" ")[0]
     if base in ("blob", "longblob", "mediumblob", "tinyblob", "binary", "varbinary", "bit"):
         return f"HEX({ref})"
-    if base in ("numeric", "decimal", "json"):
+    if base in ("numeric", "decimal", "dec", "fixed", "json"):
         return f"CAST({ref} AS CHAR)"
     return ref

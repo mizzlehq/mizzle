@@ -63,7 +63,8 @@ SQL_MODE: Final = (
 )
 # Text is compared by the rules of the database's tables, also between two parameters.
 _SETUP: Final = (
-    f"SET SESSION sql_mode = '{SQL_MODE}', time_zone = '+00:00', autocommit = 1, "
+    # A reset connection has the server's character set, which can be another one.
+    f"SET NAMES utf8mb4, SESSION sql_mode = '{SQL_MODE}', time_zone = '+00:00', autocommit = 1, "
     "collation_connection = IF(@@character_set_database = 'utf8mb4', "
     "@@collation_database, 'utf8mb4_0900_ai_ci'), "
     # 1.0 / 3 had 5 digits, and GROUP_CONCAT() cut its text after 1024 bytes.
@@ -124,7 +125,12 @@ _STREAMING = (
     "a stream() reads from this connection, and MySQL can run nothing else on it until the "
     "stream ends: run the statement outside the transaction, or read the rows first"
 )
+_STREAM_ENDED = "the stream() ended with its transaction: read its rows inside the block"
 _RELEASED = "the connection has been released back to the pool"
+# Seconds for the user's on_connect, and for a connection whose caller has gone to open: asyncio
+# ends a TLS handshake after 60.
+_ON_CONNECT_TIMEOUT = 30.0
+_LATE_TIMEOUT = 150.0
 
 # asyncmy sends any other type as its str().
 _SENT_AS_IS = (str, bytes, bytearray, int, float, Decimal, dt.date, dt.time, dt.timedelta)
@@ -151,6 +157,7 @@ class _Cursor(Protocol):
     async def execute(self, query: str) -> int: ...
     async def fetchall(self) -> Sequence[Row]: ...
     async def fetchmany(self, size: int) -> list[Row]: ...
+    async def nextset(self) -> object: ...
     async def close(self) -> None: ...
 
 
@@ -161,6 +168,8 @@ class _Raw(Protocol):
 
     @property
     def connected(self) -> bool: ...
+    @property
+    def _stream_broken(self) -> bool: ...
     def thread_id(self) -> int: ...
     def get_server_info(self) -> str: ...
     def close(self) -> None: ...
@@ -313,12 +322,17 @@ class PooledConnection:
         self._thread = raw.thread_id()
         # A statement was cancelled while the server still ran it.
         self.cancelled = False
-        self.streaming = False
+        # The rows of an open stream(), and who reads from them or ends them.
+        self.stream: _Cursor | None = None
+        self.reading = asyncio.Lock()
 
     # -- for the pool ---------------------------------------------------------------------
 
     def is_closed(self) -> bool:
-        return not self.raw.connected and not self.cancelled
+        if self.cancelled:
+            return False
+        # asyncmy says "connected" until it uses a connection that the server has closed.
+        return not self.raw.connected or self.raw._stream_broken  # pyright: ignore[reportPrivateUsage]
 
     def terminate(self) -> None:
         self.cancelled = False
@@ -335,6 +349,9 @@ class PooledConnection:
 
     async def clean(self) -> None:
         """For the next user."""
+        await self.end_stream()
+        if self.cancelled:
+            raise DbConnectionError("a stream() did not end; its connection was closed")
         if self.in_transaction():
             async with asyncio.timeout(ANSWER_TIMEOUT):
                 await self.raw.query("ROLLBACK")
@@ -347,7 +364,8 @@ class PooledConnection:
                 database = self.target.place[1].replace("`", "``")
                 await self.raw.query(f"USE `{database}`")
             self._statements.clear()
-            await self.prepare_session()
+            async with asyncio.timeout(_ON_CONNECT_TIMEOUT):
+                await self.prepare_session()
             self.dirty = False
 
     async def prepare_session(self) -> None:
@@ -362,6 +380,40 @@ class PooledConnection:
             self.dirty = False
 
     # -- statements -----------------------------------------------------------------------
+
+    async def end_stream(self) -> None:
+        """The caller left a stream early. MySQL would send all the other rows first, so ask it
+        to stop; the transaction goes on. The generator of the stream does this when Python
+        closes it, which can be after the end of the transaction."""
+        rows = self.stream
+        if rows is None:
+            return
+        try:
+            async with asyncio.timeout(ANSWER_TIMEOUT), self.reading:
+                if self.stream is not rows:  # another task ended it
+                    return
+                await self.target.kill(self._thread, "QUERY")
+                with suppress(Exception):  # "Query execution was interrupted"
+                    await rows.close()
+                await self.refresh_status()
+                self.stream = None
+        except BaseException as exc:
+            self.stream = None
+            self.cancelled = True
+            self.raw.close()
+            if not isinstance(exc, Exception):
+                raise
+
+    async def free(self, sql: str | None) -> None:
+        """Raise if a stream() is open. One that was left early (``break``) is closed by the
+        event loop some turns later."""
+        for _ in range(10):
+            if self.stream is None:
+                return
+            await asyncio.sleep(0)
+            async with self.reading:
+                pass
+        raise DatabaseError(_STREAMING, sql=sql)
 
     def in_transaction(self) -> bool:
         return bool(self.raw.server_status & _IN_TRANSACTION)
@@ -500,8 +552,8 @@ class MySQLConnection:
         self, sql: str, params: Sequence[object], timeout: float | None, session_safe: bool
     ) -> Answer:
         conn = self._conn
-        if conn.streaming:
-            raise DatabaseError(_STREAMING, sql=sql)
+        if conn.stream is not None:
+            await conn.free(sql)
         if conn.cancelled:
             raise self._closed(sql)
         if self._depth and conn.raw.connected and not conn.in_transaction():
@@ -580,8 +632,7 @@ class MySQLConnection:
         timeout: float | None = None,
     ) -> AsyncGenerator[None]:
         conn = self._conn
-        if conn.streaming:
-            raise DatabaseError(_STREAMING)
+        await conn.free(None)
         nested = self._depth > 0
         name = f"mizzle_sp_{next(self._savepoints)}"
         if nested:
@@ -603,6 +654,7 @@ class MySQLConnection:
             await self._undo(name if nested else None, exc)
             raise
         self._depth -= 1
+        await conn.end_stream()
         end = f"RELEASE SAVEPOINT {name}" if nested else "COMMIT"
         if conn.cancelled:
             raise self._closed(end)
@@ -616,6 +668,7 @@ class MySQLConnection:
     async def _undo(self, savepoint: str | None, exc: BaseException) -> None:
         """Roll back after ``exc``, which is what the caller sees: a problem here is a note."""
         conn = self._conn
+        await conn.end_stream()
         if not conn.raw.connected:
             return  # the server rolls back
         if not conn.in_transaction():
@@ -656,40 +709,47 @@ class MySQLConnection:
 
         text = sql
         if params:
-            names = [f"@mizzle_{i}" for i in range(1, len(params) + 1)]
-            pairs = ", ".join(f"{name} = ?" for name in names)
+            variables = [f"@mizzle_{i}" for i in range(1, len(params) + 1)]
+            pairs = ", ".join(f"{name} = ?" for name in variables)
             # Not session_safe, whatever the query is: the pool must reset the connection, or
             # the next user could read these values.
             await self.run(f"SET @mizzle_sql = ?, {pairs}", (sql, *params), timeout, False)
             await self._command("PREPARE mizzle_stream FROM @mizzle_sql")
-            text = f"EXECUTE mizzle_stream USING {', '.join(names)}"
+            text = f"EXECUTE mizzle_stream USING {', '.join(variables)}"
         conn = self._conn
-        if conn.streaming:
-            raise DatabaseError(_STREAMING, sql=sql)
+        await conn.free(sql)
         if self._depth and conn.raw.connected and not conn.in_transaction():
             raise DatabaseError(_ENDED, sql=sql)
         if not session_safe:
             conn.dirty = True
         seconds = conn.timeout if timeout is None else timeout
         rows = conn.raw.cursor(SSCursor)
-        conn.streaming, done = True, False
+        conn.stream, done = rows, False
         try:
-            async with asyncio.timeout(seconds):
+            async with conn.reading, asyncio.timeout(seconds):
                 await rows.execute(text)
             if names is not None:
                 names += [str(c[0]) for c in rows.description or ()]
             while True:
-                async with asyncio.timeout(seconds):
-                    batch = await rows.fetchmany(batch_size) if rows.description else []
+                async with conn.reading:
+                    if conn.stream is not rows:
+                        raise DatabaseError(_STREAM_ENDED, sql=sql)
+                    async with asyncio.timeout(seconds):
+                        batch = await rows.fetchmany(batch_size) if rows.description else []
                 if not batch:
                     break
                 yield batch
+            # A CALL has more results. An error in one was reported for the next statement.
+            async with conn.reading, asyncio.timeout(seconds):
+                while conn.stream is rows and await rows.nextset():
+                    pass
             done = True
         except TimeoutError as exc:
             conn.cancelled = True
             raise QueryTimeout("query timed out", sql=sql, original=exc) from None
         except asyncio.CancelledError:
-            conn.cancelled = True
+            if conn.stream is rows:  # else the connection has another user
+                conn.cancelled = True
             raise
         except MizzleError:
             raise
@@ -701,27 +761,13 @@ class MySQLConnection:
                 conn.raw.close()
             raise map_error(exc, sql) from None
         finally:
-            conn.streaming = False
-            if conn.cancelled:
-                conn.raw.close()
-            elif not done:
-                await self._stop(rows)
-
-    async def _stop(self, rows: _Cursor) -> None:
-        """The caller left the stream early. MySQL would send all the other rows first, so
-        ask it to stop; the transaction goes on."""
-        conn = self._conn
-        try:
-            async with asyncio.timeout(ANSWER_TIMEOUT):
-                await conn.target.kill(conn.raw.thread_id(), "QUERY")
-                with suppress(Exception):  # "Query execution was interrupted"
-                    await rows.close()
-                await conn.refresh_status()
-        except BaseException as exc:
-            conn.cancelled = True
-            conn.raw.close()
-            if not isinstance(exc, Exception):
-                raise
+            if conn.stream is rows:
+                if conn.cancelled:
+                    conn.raw.close()
+                if conn.cancelled or done:
+                    conn.stream = None
+                else:
+                    await conn.end_stream()
 
     async def copy_records(
         self,
@@ -800,10 +846,11 @@ class Target:
             "password": unquote(parts.password or "").encode(),
             "db": database,
             "unix_socket": options.get("socket"),
-            "connect_timeout": connect_timeout,
+            "connect_timeout": _LATE_TIMEOUT,
             "autocommit": None,
             "charset": "utf8mb4",
         }
+        self._opening: set[asyncio.Task[_Raw]] = set()
         self._tls = None if options.get("socket") else self._context(options)
 
     def _context(self, options: Mapping[str, str]) -> ssl.SSLContext | None:
@@ -829,7 +876,7 @@ class Target:
         except ImportError:
             raise MizzleError('MySQL needs a driver: pip install "mizzle[mysql]"') from None
 
-        async def connect(tls: ssl.SSLContext | None) -> _Raw:
+        async def start(tls: ssl.SSLContext | None) -> _Raw:
             # FOUND_ROWS: an UPDATE counts the rows it matched, not only those it changed.
             link = asyncmy.connect(  # pyright: ignore[reportUnknownMemberType]
                 **self._arguments,  # pyright: ignore[reportArgumentType]
@@ -843,15 +890,33 @@ class Target:
             await raw.read_packet()
             return raw
 
+        async def connect() -> _Raw:
+            try:
+                return await start(self._tls)
+            except errors.OperationalError as exc:
+                if exc.args[0] != 2026 or self.mode != "PREFERRED":
+                    raise
+                return await start(None)  # the server has no TLS
+
+        # In a task of its own: asyncmy closes a socket that asyncio still uses when it is
+        # cancelled in a TLS handshake, and later connections with the same number then fail.
+        opening = asyncio.create_task(connect())
+        self._opening.add(opening)
+        opening.add_done_callback(self._opening.discard)
         try:
             async with asyncio.timeout(self.timeout):
-                try:
-                    return await connect(self._tls)
-                except errors.OperationalError as exc:
-                    if exc.args[0] != 2026 or self.mode != "PREFERRED":
-                        raise
-                    return await connect(None)  # the server has no TLS
-        except TimeoutError:
+                return await asyncio.shield(opening)
+        except (TimeoutError, asyncio.CancelledError) as exc:
+            late = asyncio.get_running_loop().call_later(_LATE_TIMEOUT, opening.cancel)
+
+            def close(task: asyncio.Task[_Raw]) -> None:
+                late.cancel()
+                if not task.cancelled() and task.exception() is None:
+                    task.result().close()
+
+            opening.add_done_callback(close)
+            if isinstance(exc, asyncio.CancelledError):
+                raise
             raise DbConnectionError(
                 f"could not connect within {self.timeout:g}s (connect_timeout)"
             ) from None
@@ -976,7 +1041,7 @@ class MySQLDriver:
                 conn.reset_mode = reset_connections
                 conn.on_connect = on_connect
                 conn.settings = settings
-                async with asyncio.timeout(30.0):  # on_connect is the user's code
+                async with asyncio.timeout(_ON_CONNECT_TIMEOUT):
                     await conn.prepare_session()
             except TimeoutError:
                 conn.terminate()

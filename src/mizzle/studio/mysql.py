@@ -20,7 +20,7 @@ from mizzle.dialects.mysql.ddl import column_sql, default_text, quote
 from mizzle.dialects.mysql.driver import MySQLConnection
 from mizzle.dialects.mysql.introspect import has_collation
 from mizzle.dialects.mysql.migrations import AlterTable, widens
-from mizzle.dialects.mysql.text import first_token
+from mizzle.dialects.mysql.text import first_token, skip, tokens
 
 COLUMN_TYPES = (
     "SELECT TABLE_NAME AS `table`, COLUMN_NAME AS name, COLUMN_TYPE AS base "
@@ -64,6 +64,8 @@ def cell(ref: str, base: str) -> str:
         return f"CAST({ref} AS CHAR)"
     if kind == "bit":
         return f"{ref} + 0"
+    if kind == "float":  # MySQL prints 6 digits of it
+        return f"{ref} + 0e0"
     return f"HEX({ref})" if kind in _BINARY or kind in _SHAPES else ref
 
 
@@ -86,11 +88,15 @@ def shown(value: object, base: str) -> object:
 
 def json_row(columns: Mapping[str, str], cells: Sequence[object]) -> str:
     """A row of the JSON export. Decimals and JSON keep every digit."""
+
+    def text(value: object, kind: str) -> str:
+        if kind == "decimal" and isinstance(value, str):
+            return re.sub(r"^0+(?=\d)", "", value)  # ZEROFILL
+        return value if kind == "json" and isinstance(value, str) else json.dumps(value)
+
     pairs = [
-        f"{json.dumps(name)}: "
-        + (value if _kind(base) in ("json", "decimal") and isinstance(value, str) else dumped)
+        f"{json.dumps(name)}: {text(value, _kind(base))}"
         for (name, base), value in zip(columns.items(), cells, strict=True)
-        for dumped in [json.dumps(value)]
     ]
     return "{" + ", ".join(pairs) + "}"
 
@@ -201,7 +207,27 @@ def refuse_writes(statements: Sequence[str]) -> str | None:
     for statement in statements:
         if not _READS.match(statement, first_token(statement)):
             return "read-only Studio runs only SELECT, WITH, TABLE, VALUES, SHOW and EXPLAIN"
+        if _locks(statement):
+            return "read-only Studio refuses FOR UPDATE, FOR SHARE and /*! */: they can lock rows"
     return None
+
+
+def _locks(statement: str) -> bool:
+    """Whether a query takes row locks. One with ``/*! ... */`` in it, which MySQL runs, may."""
+    i = 0
+    while i < len(statement):
+        if statement.startswith("/*!", i):
+            return True
+        i = skip(statement, i) or i + 1
+    before = ""
+    for token in tokens(statement):
+        word = token.upper()
+        if word[0] == "(" and _locks(token[1:-1]):
+            return True
+        if (before, word) in (("FOR", "UPDATE"), ("FOR", "SHARE"), ("LOCK", "IN")):
+            return True
+        before = word
+    return False
 
 
 def _console(value: object) -> object:

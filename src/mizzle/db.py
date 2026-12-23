@@ -36,6 +36,7 @@ from mizzle.core.compiler import CompiledQuery, Compiler
 from mizzle.core.errors import (
     AfterCommitError,
     AfterRollbackError,
+    DatabaseError,
     MizzleError,
     QueryError,
     QueryTimeout,
@@ -306,8 +307,6 @@ class Session(QueryBuilder):
         self._logger = logger
         self._log_params = log_params
         self._slow_query_ms = slow_query_ms
-        if isinstance(tracer, OpenTelemetryTracer):
-            tracer = tracer.for_system(self._dialect.name)
         self._tracer = tracer
         self._tags = dict(tags) if tags else {}
         self._conn = connection
@@ -1096,6 +1095,8 @@ class Session(QueryBuilder):
     def _span(self, query: CompiledQuery) -> AbstractContextManager[object]:
         if self._tracer is None:
             return nullcontext()
+        if isinstance(self._tracer, OpenTelemetryTracer):  # databases can share one
+            self._tracer.system = self._dialect.name
         return self._tracer.statement(
             query.sql, query.params if self._log_params else None, self._tags
         )
@@ -1192,8 +1193,14 @@ class Session(QueryBuilder):
         """An INSERT, and the SELECT that reads its rows back."""
         async with nullcontext() if self._conn is not None else conn.transaction():
             safe = query.session_safe and then.session_safe
-            await conn.execute(query.sql, query.params, self._timeout, session_safe=safe)
-            return await conn.fetch(then.sql, then.params, self._timeout, session_safe=safe)
+            made = await conn.execute(query.sql, query.params, self._timeout, session_safe=safe)
+            rows = await conn.fetch(then.sql, then.params, self._timeout, session_safe=safe)
+            if len(rows) != made:  # a trigger changed the key, or MySQL stored another value
+                raise DatabaseError(
+                    f"returning() found {len(rows)} of the {made} new rows by their primary key",
+                    sql=then.sql,
+                )
+            return rows
 
 
 _NAMES = {"sqlite": "SQLite", "mysql": "MySQL"}

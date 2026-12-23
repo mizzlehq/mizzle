@@ -415,10 +415,12 @@ def _json_document(node: Node) -> bool:
     """Whether ``node`` is a JSON list or object, never a JSON string."""
     while isinstance(node, Nullable | Over):
         node = node.expr if isinstance(node, Nullable) else node.func
+    if isinstance(node, Param):  # coalesce(jsonb_agg(...), [])
+        return isinstance(node.value, list | dict)
     if not isinstance(node, Func) or node.opaque:
         return False
     return node.name in _JSON_DOCUMENTS or (
-        node.keeps_type and any(map(_json_document, type_args(node)))
+        node.keeps_type and bool(args := type_args(node)) and all(map(_json_document, args))
     )
 
 

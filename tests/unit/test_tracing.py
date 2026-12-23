@@ -70,3 +70,22 @@ async def test_a_subclass_of_the_tracer_is_kept() -> None:
         await db.execute(sql("SELECT 1"))
     attributes = otel.spans[0][1].attributes
     assert (attributes["db.statement"], attributes["db.system"]) == ("hidden", "sqlite")
+
+
+async def test_a_subclass_of_the_tracer_keeps_its_own_values() -> None:
+    class Counting(OpenTelemetryTracer):
+        n = 0
+
+        @contextmanager
+        @override
+        def statement(
+            self, sql: str, params: tuple[object, ...] | None, tags: Mapping[str, object]
+        ) -> Generator[object]:
+            self.n += 1
+            with super().statement(sql, params, tags) as span:
+                yield span
+
+    tracer = Counting(FakeOtelTracer())
+    async with await Database.connect("sqlite:///:memory:", tracer=tracer) as db:
+        await db.execute(sql("SELECT 1"))
+    assert tracer.n == 1

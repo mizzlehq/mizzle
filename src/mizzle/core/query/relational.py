@@ -223,6 +223,10 @@ def _json_list(value: Json, what: str) -> list[Json]:
     return value
 
 
+def _last_number(row: list[Json]) -> int:
+    return cast(int, row[-1])
+
+
 def _array_converter(item: ColumnBase) -> Converter:
     """Decode at the leaves of a PostgreSQL array, whatever its dimensions (B18)."""
     convert = _json_converter(item.base_column())
@@ -272,7 +276,12 @@ def plan_decoder(plan: LoadPlan, *, nested: bool = False) -> RowDecoder:
         converter=_json_converter if nested else column_decoder,
     )
     children = [
-        (name, link.many, plan_decoder(child, nested=True), child.table.__name__)
+        (
+            name,
+            len(child.columns) + len(child.children) if link.many else None,
+            plan_decoder(child, nested=True),
+            child.table.__name__,
+        )
         for name, link, child in plan.children
     ]
     if not children:
@@ -282,14 +291,21 @@ def plan_decoder(plan: LoadPlan, *, nested: bool = False) -> RowDecoder:
     def decode_with_children(row: Row) -> Table:
         obj = decode(row)
         values = obj.__dict__
-        for index, (name, many, child, what) in enumerate(children, width):
+        for index, (name, size, child, what) in enumerate(children, width):
             value = cast(Json, row[index])  # built with json_agg / json_build_array
             # SQLite returns JSON aggregates as text. PostgreSQL decodes them in the driver.
             if isinstance(value, str):
                 value = cast(Json, json.loads(value))
-            if many:
-                items = [] if value is None else _json_list(value, what)
-                values[name] = [child(_json_list(item, what)) for item in items]
+            if size is not None:
+                if value is None:  # an empty list is []
+                    raise DatabaseError(
+                        f"the {what} rows of one row are larger than max_allowed_packet of the "
+                        "MySQL server: load fewer of them, or raise it"
+                    )
+                items = [_json_list(item, what) for item in _json_list(value, what)]
+                if items and len(items[0]) > size:  # MySQL: the last value is its place
+                    items.sort(key=_last_number)
+                values[name] = [child(item) for item in items]
             else:
                 values[name] = None if value is None else child(_json_list(value, what))
         return obj

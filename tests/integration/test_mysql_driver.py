@@ -4,7 +4,7 @@ import asyncio
 import datetime as dt
 import os
 from collections.abc import AsyncGenerator
-from contextlib import aclosing
+from contextlib import aclosing, suppress
 from decimal import Decimal
 
 import pytest
@@ -487,3 +487,131 @@ async def test_one_text_is_one_statement(my_url: str) -> None:
                         pass
     finally:
         await driver.close()
+
+
+@pytest.mark.parametrize("fails", [False, True])
+async def test_a_stream_left_open_ends_with_its_transaction(my_url: str, fails: bool) -> None:
+    # Python closes a generator that nobody has any more some time later: that was in the
+    # middle of the COMMIT, which then waited for ever.
+    drv = await MySQLDriver.connect(my_url, pool_size=1)
+    try:
+        async with asyncio.timeout(20):
+            for n in range(10):
+                kept = None
+                with suppress(KeyError):
+                    async with drv.acquire() as conn, conn.transaction():
+                        await conn.execute("CREATE TEMPORARY TABLE IF NOT EXISTS s (n int)", [])
+                        await conn.execute("INSERT INTO s VALUES (?)", [n])
+                        kept = conn.cursor(SERIES, [900, "x" * 10_000], 10)
+                        assert len(await anext(kept)) == 10
+                        if n % 2:
+                            kept = None
+                        if fails:
+                            raise KeyError
+                async with drv.acquire() as conn:
+                    assert await scalar(conn, "SELECT 1") == 1
+                    if kept is not None:
+                        with pytest.raises(DatabaseError, match="ended with its transaction"):
+                            await anext(kept)
+                    assert await scalar(conn, "SELECT 2") == 2
+            assert drv.stats().size == 1
+    finally:
+        await drv.close()
+
+
+async def test_a_statement_after_break(driver: MySQLDriver) -> None:
+    async with driver.acquire() as conn, conn.transaction():
+        async for _ in conn.cursor(SERIES, [900, "x" * 10_000], 10):
+            break
+        assert await scalar(conn, "SELECT 1") == 1
+
+
+async def test_a_cancelled_connect_does_not_break_the_next(my_url: str) -> None:
+    # asyncmy closed the socket of a cancelled TLS handshake while asyncio still used it.
+    drv = await MySQLDriver.connect(my_url, pool_size=5, pool_min_size=0)
+
+    async def use() -> object:
+        async with drv.acquire() as conn:
+            return await scalar(conn, "SELECT 1")
+
+    try:
+        for n in range(60):
+            tasks = [asyncio.create_task(use()) for _ in range(5)]
+            await asyncio.sleep(0.0005 + n % 15 * 0.0005)
+            for task in tasks:
+                task.cancel()
+            for result in await asyncio.gather(*tasks, return_exceptions=True):
+                assert result == 1 or isinstance(result, asyncio.CancelledError)
+            await drv.expire_connections()
+        assert await asyncio.gather(*(use() for _ in range(5))) == [1] * 5
+    finally:
+        await drv.close()
+
+
+async def test_connect_timeout(my_url: str) -> None:
+    async def silent(_reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        await asyncio.sleep(1)
+        writer.close()
+
+    server = await asyncio.start_server(silent, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    async with server:
+        with pytest.raises(DbConnectionError, match="connect_timeout"):
+            await Target(f"mysql://u:p@127.0.0.1:{port}/d", 0.1).open()
+
+
+async def test_a_reset_connection_keeps_its_character_set(my_url: str) -> None:
+    drv = await MySQLDriver.connect(my_url, pool_size=1)
+    names = "SELECT @@character_set_client, @@character_set_connection, @@character_set_results"
+    async with drv.acquire() as conn:
+        old = await scalar(conn, "SELECT @@GLOBAL.character_set_client")
+        await conn.execute("SET GLOBAL character_set_client = latin1", [])
+        await conn.execute("SET GLOBAL character_set_results = latin1", [])
+    try:
+        async with drv.acquire() as conn:
+            assert await conn.fetch(names, []) == [("utf8mb4",) * 3]
+            assert await scalar(conn, "SELECT ?", "é😀") == "é😀"
+            assert await scalar(conn, "SELECT 'é😀'") == "é😀"
+    finally:
+        async with drv.acquire() as conn:
+            await conn.execute(f"SET GLOBAL character_set_client = {old}", [])
+            await conn.execute(f"SET GLOBAL character_set_results = {old}", [])
+        await drv.close()
+
+
+async def test_a_connection_closed_while_idle_is_not_used(my_url: str) -> None:
+    drv = await MySQLDriver.connect(my_url, pool_size=1)
+    other = await MySQLDriver.connect(my_url, pool_size=1)
+    try:
+        async with drv.acquire() as conn:
+            thread = await scalar(conn, "SELECT CONNECTION_ID()")
+        async with other.acquire() as conn:
+            await conn.execute(f"KILL {thread}", [])
+        await asyncio.sleep(0.2)
+        async with drv.acquire() as conn:
+            assert await scalar(conn, "SELECT CONNECTION_ID()") != thread
+    finally:
+        await drv.close()
+        await other.close()
+
+
+async def test_an_error_in_a_later_result_of_a_call(driver: MySQLDriver) -> None:
+    async with driver.acquire() as conn:
+        await conn.execute("DROP PROCEDURE IF EXISTS my_boom", [])
+        body = "BEGIN SELECT 1 AS a; SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'boom'; END"
+        await conn.execute(f"CREATE PROCEDURE my_boom() {body}", [])
+        with pytest.raises(DatabaseError, match="boom") as failed:
+            async for _ in conn.cursor("CALL my_boom()", [], 10):
+                pass
+        assert failed.value.sql == "CALL my_boom()"
+        assert await scalar(conn, "SELECT 7") == 7
+        await conn.execute("DROP PROCEDURE my_boom", [])
+
+
+async def test_the_names_of_a_stream_with_parameters(driver: MySQLDriver) -> None:
+    async with driver.acquire() as conn:
+        assert isinstance(conn, MySQLConnection)
+        names: list[str] = []
+        async for _ in conn.cursor("SELECT ? AS one, 2 AS two", [1], 10, names=names):
+            pass
+        assert names == ["one", "two"]

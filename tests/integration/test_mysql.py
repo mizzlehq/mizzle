@@ -714,3 +714,123 @@ async def test_tables_that_mysql_cannot_create(db: Database) -> None:
         async with await Database.connect(url, schema=[table]) as other:
             with pytest.raises(SchemaError, match=words):
                 await my.create_all(other)
+
+
+class Pairs(Table, name="my_pairs"):
+    id = my.serial().primary_key()
+    a = my.integer()
+    b = my.integer()
+    odd = my.integer("a(b")
+
+
+class ByTime(Table, name="my_by_time"):
+    k = my.timestamp(precision=0).primary_key()
+
+
+class ByNumber(Table, name="my_by_number"):
+    k = my.numeric(10, 2).primary_key()
+
+
+class ByBytes(Table, name="my_by_bytes"):
+    k = my.binary(5).primary_key()
+
+
+class ByChar(Table, name="my_by_char"):
+    k = my.char(10).primary_key()
+
+
+class Boxes(Table, name="my_boxes"):
+    id = my.serial().primary_key()
+    things = many(lambda: Things)
+
+
+class Things(Table, name="my_things"):
+    id = my.serial().primary_key()
+    box_id = my.integer().references(lambda: Boxes.id)
+    body = my.longtext()
+    tiny = my.custom("tinyblob")
+    bits = my.custom("bit(12)")
+    exact = my.custom("decimal(20,10)")
+    at = my.custom("datetime(3)")
+    took = my.custom("time")
+    single = my.custom("float")
+    box = one(lambda: Boxes, fields=lambda: [Things.box_id], references=lambda: [Boxes.id])
+
+
+@pytest.fixture
+async def more() -> AsyncGenerator[Database]:
+    tables = [Pairs, ByTime, ByNumber, ByBytes, ByChar, Boxes, Things]
+    async with await Database.connect(os.environ["MIZZLE_TEST_MYSQL_URL"], schema=tables) as db:
+        for table in reversed(tables):
+            await db.execute(sql(f"DROP TABLE IF EXISTS {table.__table__.name}"))
+        await my.create_all(db)
+        yield db
+
+
+async def test_raw_sql_in_an_update_reads_the_old_row(more: Database) -> None:
+    [row] = await more.insert(Pairs).values(a=1).returning()
+    for text in ("a + 1", "A + 1", "my_pairs.a + 1", "`A` + 1"):
+        await more.update(Pairs).set(a=1, odd=0).where(eq(Pairs.id, row.id))
+        await more.update(Pairs).set(a=100, b=sql(text)).where(eq(Pairs.id, row.id))
+        assert await more.select(Pairs.a, Pairs.b).from_(Pairs) == [(100, 2)]
+
+
+async def test_returning_finds_a_key_that_mysql_changed(more: Database) -> None:
+    late = dt.datetime(2024, 1, 1, 1, 1, 1, 600_000)
+    [time_] = await more.insert(ByTime).values(k=late).returning()
+    assert time_.k == dt.datetime(2024, 1, 1, 1, 1, 2)
+    numbers = [{"k": Decimal("1.005")}, {"k": Decimal(3)}]
+    found = await more.insert(ByNumber).values(numbers).returning()
+    assert [row.k for row in found] == [Decimal("1.01"), Decimal(3)]
+    [bytes_] = await more.insert(ByBytes).values(k=b"abc").returning()
+    assert bytes_.k == b"abc\0\0"
+    [char_] = await more.insert(ByChar).values(k="abc  ").returning()
+    assert char_.k == "abc"
+
+
+async def test_returning_never_loses_a_row(more: Database) -> None:
+    await more.execute(
+        sql("CREATE TRIGGER my_up BEFORE INSERT ON my_by_char FOR EACH ROW SET NEW.k = 'other'")
+    )
+    with pytest.raises(DatabaseError, match="0 of the 1 new rows"):
+        await more.insert(ByChar).values(k="abc").returning()
+    assert await more.select(count()).from_(ByChar) == [(0,)]
+
+
+async def test_custom_types_in_a_relation(more: Database) -> None:
+    [box] = await more.insert(Boxes).values({}).returning()
+    await more.insert(Things).values(
+        box_id=box.id,
+        tiny=b"\1\xff",
+        bits=b"\0\5",
+        exact=Decimal("1.5"),
+        at=dt.datetime(2024, 1, 1, 1, 1, 1, 5000),
+        took=dt.timedelta(hours=-30, seconds=-1),
+        single=1.5,
+    )
+    [plain] = await more.select().from_(Things)
+    [loaded] = await more.query(Boxes).find_many(with_={"things": True})
+    [thing] = loaded.things
+    for name in ("tiny", "bits", "exact", "at", "took", "single"):
+        assert repr(getattr(thing, name)) == repr(getattr(plain, name)), name
+
+
+async def test_large_rows_in_a_relation(more: Database) -> None:
+    [box] = await more.insert(Boxes).values({}).returning()
+    size = 300_000  # more than the sort buffer
+    for _ in range(3):
+        await more.insert(Things).values(box_id=box.id, body="x" * size)
+    options = {"things": {"order_by": desc(Things.id), "limit": 2}}
+    [loaded] = await more.query(Boxes).find_many(with_=options)
+    assert [(t.id, len(t.body or "")) for t in loaded.things] == [(3, size), (2, size)]
+
+
+async def test_a_relation_that_is_too_large_is_an_error(more: Database) -> None:
+    # It was an empty list.
+    [box] = await more.insert(Boxes).values({}).returning()
+    [[packet]] = await more.select(sql("@@max_allowed_packet")).from_(Boxes)
+    size = int(str(packet)) // 4
+    for _ in range(5):
+        await more.insert(Things).values(box_id=box.id, body=sql("REPEAT('x', {})", size))
+    with pytest.raises(DatabaseError, match="max_allowed_packet"):
+        await more.query(Boxes).find_many(with_={"things": True})
