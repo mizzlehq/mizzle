@@ -2922,3 +2922,44 @@ def test_deeply_nested_json_is_a_clear_error(client: TestClient) -> None:
         response = client.request(method, url, content=nested, headers=headers)
         assert response.status_code == 400
         assert response.json()["error"] == "the JSON is nested too deeply"
+
+
+@pytest.mark.parametrize(
+    ("sql_type", "value"),
+    [
+        ("json[]", '{"{\\"a\\": 1}"}'),
+        ("jsonpath[]", "{$.a}"),
+        ("xml[]", "{<a/>}"),
+        ("box[]", "{(1,1),(0,0)}"),
+        ("point[]", '{"(1,2)"}'),
+        ("path[]", '{"((0,0),(1,1))"}'),
+        ("int2vector", "1 2"),
+        ("oidvector", "1 2"),
+    ],
+)
+async def test_a_key_of_a_type_without_an_order(
+    pg_url: str, driver: PostgresDriver, sql_type: str, value: str
+) -> None:
+    # The table could not be opened: "could not identify an ordering operator".
+    async with driver.acquire() as conn:
+        await conn.execute("DROP TABLE IF EXISTS st_odd_key", [])
+        await conn.execute(f"CREATE TABLE st_odd_key (k {sql_type} PRIMARY KEY, n int)", [])
+        await conn.execute(f"INSERT INTO st_odd_key VALUES ('{value}', 1)", [])
+    url = "/api/tables/public/st_odd_key/rows"
+    try:
+        with make_client(pg_url) as app:
+
+            def rows() -> list[dict[str, Any]]:
+                found = app.get(url, headers=AUTH)
+                assert found.status_code == 200, found.text
+                return found.json()["rows"]
+
+            [row] = rows()
+            for values in ({"n": 2}, {"k": row["k"]}):
+                body = {"key": {"k": row["k"]}, "values": values}
+                done = app.patch(url, json=body, headers=AUTH)
+                assert done.status_code == 200, done.text
+            assert rows() == [{**row, "n": 2}]
+    finally:
+        async with driver.acquire() as conn:
+            await conn.execute("DROP TABLE st_odd_key", [])

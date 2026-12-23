@@ -580,6 +580,8 @@ def _as_text(value: object) -> str | None:
 # domains and arrays of domains (``d[]`` -> ``jsonb[]``), by the server (S5-6). Every
 # type-dependent rule (exact text, CSV signs, key casts, sorting) reads it, so a domain acts
 # like its base type everywhere (S7, S4-1, S4-5, S4-6).
+# These are arrays by category, with a text form ("1 2") and operators of their own.
+_VECTOR = f"t.oid {_EQ} ANY('{{int2vector,oidvector}}'::pg_catalog.regtype[]::pg_catalog.oid[])"
 _BASE_TYPES = f"""
 WITH RECURSIVE r(rel, name, oid, typmod, dims) AS (
   SELECT a.attrelid, a.attname::pg_catalog.text, a.atttypid, a.atttypmod, 0
@@ -594,7 +596,7 @@ WITH RECURSIVE r(rel, name, oid, typmod, dims) AS (
          CASE WHEN t.typtype {_EQ} 'd' THEN t.typtypmod ELSE r.typmod END,
          r.dims OPERATOR(pg_catalog.+) CASE WHEN t.typtype {_EQ} 'd' THEN 0 ELSE 1 END
   FROM r JOIN pg_catalog.pg_type t ON t.oid {_EQ} r.oid
-  WHERE t.typtype {_EQ} 'd' OR t.typcategory {_EQ} 'A'
+  WHERE t.typtype {_EQ} 'd' OR (t.typcategory {_EQ} 'A' AND NOT {_VECTOR})
 )
 SELECT n.nspname AS schema, c.relname AS table, r.name,
        pg_catalog.format_type(r.oid, r.typmod)
@@ -648,7 +650,8 @@ LEFT JOIN LATERAL (
 ) ops ON true
 JOIN pg_catalog.pg_class c ON c.oid {_EQ} r.rel
 JOIN pg_catalog.pg_namespace n ON n.oid {_EQ} c.relnamespace
-WHERE t.typtype OPERATOR(pg_catalog.<>) 'd' AND t.typcategory OPERATOR(pg_catalog.<>) 'A'
+WHERE t.typtype OPERATOR(pg_catalog.<>) 'd'
+  AND (t.typcategory OPERATOR(pg_catalog.<>) 'A' OR {_VECTOR})
 """
 
 # A column type that is JSON itself (after domains), not something to_jsonb() turned into JSON.
@@ -801,6 +804,8 @@ def _param(
             value = _number(value) if real is None else real
         params.append(value)
         return f"?{len(params)}"
+    if base in ("int2vector", "oidvector") and isinstance(value, list):
+        value = " ".join(map(str, cast(list[object], value)))
     if not _JSON_TYPE.fullmatch(base) and isinstance(value, dict | list):
         # S4-8: an array (or a composite in a filter) as the grid has it (to_jsonb's JSON).
         # Its text form is not the type's input syntax ("[1, 2]"), so the server's own
@@ -837,6 +842,11 @@ def _compare(op: str, ref: str, value: str, ops: Ops | None) -> str:
             ref, value = f"{ref}::{opcast}", f"({value})::{opcast}"
         expr = f"{ref} {names[_COMPARE[op]]} {value}"
     return f"NOT ({expr})" if op == "ne" else expr
+
+
+def _operators(ops: Mapping[str, Ops], column: str, base: Mapping[str, str]) -> Ops | None:
+    """point[] has the array operators, but they fail: its elements have none."""
+    return None if _UNSORTABLE.fullmatch(base[column]) else ops.get(column)
 
 
 def _composite_value(text: str) -> object:
@@ -888,9 +898,7 @@ def _where(
             if isinstance(given, str) and column["name"] in studio.read_only_columns(table):
                 given = _composite_value(given)
             value = _param(params, _compared_type(column, b), given, b)
-            # point[] has the array operators, but they fail: its elements have none.
-            column_ops = None if _UNSORTABLE.fullmatch(b) else ops.get(column["name"])
-            parts.append(_compare(op, ref, value, column_ops))
+            parts.append(_compare(op, ref, value, _operators(ops, column["name"], base)))
         elif op in ("like", "ilike"):
             pattern = _as_text(f.get("value")) or ""
             if studio.mysql:
@@ -1045,7 +1053,7 @@ def _key_match(
             parts.append(_sqlite_compare(params, ref, "IS", values[c], base[c]))
         else:
             param = _param(params, to, values[c], base[c])
-            parts.append(_compare("eq", ref, param, ops.get(c)))
+            parts.append(_compare("eq", ref, param, _operators(ops, c, base)))
     return " AND ".join(parts)
 
 
@@ -1083,11 +1091,12 @@ def _order_sql(
     # S13: the key (or ctid) breaks ties, or OFFSET paging repeats and skips rows. A ctid
     # is unique per partition or child table only, so tableoid comes first (S4-7).
     pk = table["primary_key"]
-    sort += (
-        [f"t.{studio.name(c)}" for c in pk["columns"]]
-        if pk
-        else (["t.rowid"] if studio.sqlite else ["t.tableoid", "t.ctid"])
-    )
+    # json[] can be a key, and has no order. MySQL refuses such keys.
+    unsortable = [] if studio.mysql else _unsortable(studio, base)
+    keys = [c for c in pk["columns"] if c not in unsortable] if pk else []
+    sort += [f"t.{studio.name(c)}" for c in keys]
+    if pk is None or len(keys) < len(pk["columns"]):
+        sort += ["t.rowid"] if studio.sqlite else ["t.tableoid", "t.ctid"]
     return " ORDER BY " + ", ".join(sort)
 
 
