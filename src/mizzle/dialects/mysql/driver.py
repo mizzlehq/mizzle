@@ -73,6 +73,14 @@ _SETUP: Final = (
     "div_precision_increment = 20, group_concat_max_len = 4294967295"
 )
 
+# With another value, writes were lost (autocommit), or texts and moments were stored wrong.
+_OWN_SETTINGS = frozenset(
+    (
+        *("autocommit", "completion_type", "time_zone"),
+        *("character_set_client", "character_set_connection", "character_set_results"),
+    )
+)
+
 _ISOLATION: dict[IsolationLevel, str] = {
     "read committed": "READ COMMITTED",
     "repeatable read": "REPEATABLE READ",
@@ -474,9 +482,14 @@ class PooledConnection:
         values = tuple([_sent(v) for v in params])
         # The server would close the connection while the values are still on their way. Each
         # value also has its length and its type in the message, and the statement a header.
-        if (size := _size(values) + 5 * len(values) + 32) > self._largest:
+        for what, size in (
+            ("text", _size((sql,)) + 32),
+            ("values", _size(values) + 5 * len(values) + 32),
+        ):
+            if size <= self._largest:
+                continue
             raise DatabaseError(
-                f"the values of the statement have {size:,} bytes, more than max_allowed_packet "
+                f"the {what} of the statement: {size:,} bytes, more than max_allowed_packet "
                 f"of the server ({self._largest:,}): send fewer rows at a time, or raise it",
                 sql=sql,
             )
@@ -1085,13 +1098,17 @@ class MySQLDriver:
     ) -> MySQLDriver:
         target = Target(url, connect_timeout)
         settings = dict(server_settings or {})
-        for name in settings:
+        for name, value in settings.items():
             if not re.fullmatch(r"\w+", name):
                 raise QueryError(f"server_settings: {name!r} is not the name of a variable")
-            if "NO_BACKSLASH_ESCAPES" in settings[name].upper():
+            if name.lower() in _OWN_SETTINGS:
+                raise QueryError(f"server_settings: mizzle sets {name} itself")
+            number = name.lower() == "sql_mode" and value.strip().isdecimal()
+            if number or "NO_BACKSLASH_ESCAPES" in value.upper():
                 raise QueryError(
-                    "server_settings: mizzle's SQL needs a sql_mode without NO_BACKSLASH_ESCAPES: "
-                    "like() and texts with a backslash would mean something else"
+                    "server_settings: mizzle's SQL needs a sql_mode in words and without "
+                    "NO_BACKSLASH_ESCAPES: like() and texts with a backslash would mean "
+                    "something else"
                 )
 
         async def open_pooled() -> PooledConnection:

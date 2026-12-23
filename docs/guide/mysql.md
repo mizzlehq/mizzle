@@ -71,7 +71,8 @@ never cut.
 - **Failover.** After a lost connection, a read runs again by itself. A write raises
   `ConnectionError`, because MySQL may have done it already.
 - **Server settings.** Mizzle sets its own `sql_mode`, time zone, character set, `autocommit` and
-  `completion_type`. `server_settings` cannot add `NO_BACKSLASH_ESCAPES`.
+  `completion_type`. `server_settings` cannot change these, except a `sql_mode` without
+  `NO_BACKSLASH_ESCAPES`.
 
 - **ProxySQL.** It works. Mizzle sets session variables, so ProxySQL gives each connection of the
   pool its own server connection: keep `pool_size` within the server's limit.

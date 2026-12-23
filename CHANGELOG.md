@@ -13,7 +13,9 @@
 - MySQL works behind ProxySQL.
 - MySQL: "Too many connections" is a `ConnectionError`.
 - MySQL: `server_settings` refuses the mode `NO_BACKSLASH_ESCAPES`, which made `like()` and
-  `string_agg()` give wrong results.
+  `string_agg()` give wrong results. It also refuses `autocommit`, `completion_type`, `time_zone`
+  and character sets: with `autocommit = 0`, writes were lost without an error.
+- `mizzle init` writes nothing when it cannot make its files, and `--url-env` refuses a URL.
 
 ## 0.4.6
 

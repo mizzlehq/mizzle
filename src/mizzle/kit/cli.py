@@ -1259,6 +1259,9 @@ def cmd_lsp(_args: Args) -> int:
 
 INIT_SCHEMA = "db/schema.py"
 INIT_URL = "DATABASE_URL"
+VARIABLE = r"[A-Za-z_][A-Za-z0-9_]*"
+# Without the answer: it can be a URL with a password.
+BAD_VARIABLE = "enter the name of the variable, such as DATABASE_URL, not the URL"
 
 
 def _ask_init(root: Path, args: Args, has_section: bool) -> None:
@@ -1278,10 +1281,7 @@ def _ask_init(root: Path, args: Args, has_section: bool) -> None:
         return f"{answer} is a file" if path.exists() and not path.is_dir() else None
 
     def bad_variable(answer: str) -> str | None:
-        # The answer is not printed: it can be a URL with a password.
-        if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", answer):
-            return None
-        return "enter the name of the variable, such as DATABASE_URL, not the URL"
+        return None if re.fullmatch(VARIABLE, answer) else BAD_VARIABLE
 
     suffix = ".py"
     if args.dialect is None:
@@ -1305,6 +1305,8 @@ def _ask_init(root: Path, args: Args, has_section: bool) -> None:
 def cmd_init(args: Args) -> int:
     root = Path.cwd()
     asks = _interactive() and not args.yes
+    if args.url_env is not None and not re.fullmatch(VARIABLE, args.url_env):
+        raise MigrationError(f"--url-env: {BAD_VARIABLE}")
     if asks:
         has_section = check_new(root, args.force)  # before the questions
         prompts.intro("mizzle")

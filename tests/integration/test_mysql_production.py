@@ -665,16 +665,14 @@ async def test_a_server_restart(url: str) -> None:
         assert_no_leak(db)
 
 
-async def test_a_real_replica(url: str) -> None:
+async def test_a_real_replica(url: str, admin: Database) -> None:
     host = urlsplit(env("MIZZLE_MYSQL_REPLICA_URL"))
     replica = host._replace(path=f"/{NAME}").geturl()
-    async with asyncio.timeout(10):  # the new database arrives there
-        while True:
-            with suppress(DatabaseError):
-                async with await Database.connect(replica, schema=TABLES) as there:
-                    await there.select().from_(Items)
-                    break
-            await asyncio.sleep(0.05)
+    # It can be behind, with the database of an earlier test.
+    [done] = await admin.execute(sql("SELECT @@global.gtid_executed AS ids"))
+    async with await Database.connect(env("MIZZLE_MYSQL_REPLICA_URL")) as there:
+        wait = sql("SELECT WAIT_FOR_EXECUTED_GTID_SET({}, 120) AS late", done["ids"])
+        assert await there.execute(wait) == [{"late": 0}]
     server = {"id": sql("@@server_id")}
     async with await Database.connect(url, schema=TABLES, replicas=[replica]) as db:
         [made] = await db.insert(Accounts).values(key="a", value=1).returning()
@@ -761,6 +759,33 @@ async def test_a_small_max_allowed_packet(url: str, admin: Database) -> None:
                 await db.insert(Items).values(account_id=1, blob=bytes(size))
     finally:
         await admin.execute(sql(f"SET GLOBAL max_allowed_packet = {row['n']}"))
+
+
+@pytest.mark.parametrize("values", [[], [1]])
+async def test_a_statement_over_max_allowed_packet(db: Database, values: list[object]) -> None:
+    # With a value, it was a lost connection.
+    text = f"SELECT LENGTH('{'x' * 70_000_000}')" + ", ?" * len(values)
+    async with db.driver.acquire() as conn:
+        with pytest.raises(DatabaseError, match="more than max_allowed_packet") as large:
+            await conn.fetch(text, values)
+    assert not isinstance(large.value, ConnectionError)
+    await healthy(db)
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("autocommit", "0"),  # each write outside a transaction was lost
+        ("AUTOCOMMIT", "OFF"),
+        ("completion_type", "RELEASE"),
+        ("time_zone", "+06:00"),  # moments were stored 6 hours early
+        ("character_set_client", "latin1"),
+        ("sql_mode", "1048576"),  # NO_BACKSLASH_ESCAPES
+    ],
+)
+async def test_settings_that_mizzle_needs(url: str, name: str, value: str) -> None:
+    with pytest.raises(QueryError, match="server_settings"):
+        await Database.connect(url, server_settings={name: value})
 
 
 async def test_a_server_that_chains_transactions(url: str, admin: Database) -> None:

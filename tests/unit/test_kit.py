@@ -485,6 +485,32 @@ def test_init_with_a_mizzle_file(
     assert not source.exists() and not (tmp_path / "mizzle.toml").exists()
 
 
+@pytest.mark.parametrize("file", ["db", "migrations", "db/schema.py/"])
+def test_init_that_cannot_make_its_files_writes_nothing(tmp_path: Path, file: str) -> None:
+    # The config was left, so the next init said "already set up".
+    from mizzle.kit.init import init_project
+
+    if file.endswith("/"):
+        (tmp_path / file).mkdir(parents=True)
+    else:
+        (tmp_path / file).touch()
+    with pytest.raises(MigrationError, match=r"is a (file|folder)"):
+        init_project(tmp_path, schema_file=Path("db/schema.py"))
+    assert not (tmp_path / "mizzle.toml").exists()
+
+
+def test_init_does_not_write_a_url(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from mizzle.kit.cli import main
+
+    monkeypatch.chdir(tmp_path)
+    assert main(["init", "--yes", "--url-env", "postgresql://u:secret@h/d"]) == 1
+    output = capsys.readouterr()
+    assert "name of the variable" in output.err and "secret" not in output.out + output.err
+    assert not list(tmp_path.iterdir())
+
+
 def test_init_rejects_bad_schema_paths(tmp_path: Path) -> None:
     from mizzle.kit.init import init_project
 

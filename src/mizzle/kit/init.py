@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import keyword
+import os
 from pathlib import Path
 from typing import cast
 
@@ -77,6 +78,11 @@ table users {{
 """
 
 
+def _check_folder(path: Path, root: Path) -> None:
+    if path.exists() and not path.is_dir():
+        raise MigrationError(f"{os.path.relpath(path, root)} is a file, not a folder")
+
+
 def module_name(schema_file: Path, root: Path) -> str:
     """``app/db/schema.py`` -> ``app.db.schema`` (must be importable from the project root)."""
     if schema_file.suffix not in (".py", ".mizzle"):
@@ -88,6 +94,12 @@ def module_name(schema_file: Path, root: Path) -> str:
     parts = relative.with_suffix("").parts
     if not parts or any(not p.isidentifier() or keyword.iskeyword(p) for p in parts):
         raise MigrationError(f"{relative} is not an importable module path")
+    base = root.resolve()
+    for file in (relative.with_suffix(".py"), relative.with_suffix(".mizzle")):
+        if (base / file).is_dir():
+            raise MigrationError(f"{file} is a folder")
+    for folder in relative.parents:
+        _check_folder(base / folder, base)
     return ".".join(parts)
 
 
@@ -142,6 +154,7 @@ def init_project(
     if not schema_file.is_absolute():
         schema_file = root / schema_file
     module = module_name(schema_file, root)
+    _check_folder(root / out, root)
     settings = _toml_settings(module, out, url_env)
 
     starter = STARTER_SCHEMA

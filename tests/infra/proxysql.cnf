@@ -1,6 +1,7 @@
 datadir="/var/lib/proxysql"
 mysql_variables={
   interfaces="0.0.0.0:6033"
+  free_connections_pct=0  # keep none: other tests count the connections of the server
   monitor_username="root"
   monitor_password="mizzle"
 }
