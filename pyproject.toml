@@ -1,8 +1,8 @@
 [project]
 name = "mizzle"
 dynamic = ["version"]
-description = "Fully typed async ORM for PostgreSQL: SQL-like queries, schema-driven migrations and a data studio"
-keywords = ["orm", "postgresql", "asyncpg", "async", "sql", "query-builder", "migrations", "typed"]
+description = "Fully typed async ORM for PostgreSQL, MySQL and SQLite: SQL-like queries, schema-driven migrations and a data studio"
+keywords = ["orm", "postgresql", "mysql", "sqlite", "asyncpg", "async", "sql", "query-builder", "migrations", "typed"]
 classifiers = [
     "Development Status :: 4 - Beta",
     "Framework :: AsyncIO",

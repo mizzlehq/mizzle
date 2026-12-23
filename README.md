@@ -5,7 +5,7 @@
   </picture>
 </p>
 
-<h3 align="center">Fully typed async ORM for Python, PostgreSQL and SQLite</h3>
+<h3 align="center">Fully typed async Python ORM for PostgreSQL, MySQL and SQLite</h3>
 
 <p align="center">
   <a href="https://github.com/mizzlehq/mizzle">GitHub</a> •
@@ -22,9 +22,11 @@ mizzle is an ORM for people who like SQL. You describe tables as Python classes 
 queries that read like the SQL they produce. Every row comes back typed, so your editor and
 type checker know `user.email` is a `str` — no code generation, no plugins.
 
-PostgreSQL uses [asyncpg](https://github.com/MagicStack/asyncpg). The
-[SQLite dialect](https://mizzle.readthedocs.io/en/latest/guide/sqlite/) uses Python’s built-in `sqlite3` for local files
-and in-memory databases. Try it with `python examples/sqlite_quickstart.py`.
+| Database | Versions | Install |
+|---|---|---|
+| PostgreSQL | 14 and later | `pip install mizzle` |
+| [MySQL](https://mizzle.readthedocs.io/en/latest/guide/mysql/) | 8.4 and later | `pip install "mizzle[mysql]"` |
+| [SQLite](https://mizzle.readthedocs.io/en/latest/guide/sqlite/) | built into Python | `pip install mizzle` |
 
 Values are always sent as bind parameters, `update` and
 `delete` refuse to touch a whole table by accident, and database errors never leak your
@@ -113,8 +115,8 @@ await db.retry(transfer)  # re-run a transaction on a serialization conflict
 ```
 
 Writes, transactions and `FOR UPDATE` always use the primary. Behind PgBouncer in
-transaction mode, pass `statement_cache_size=0`. CI tests a real streaming replica and
-PgBouncer on every change.
+transaction mode, pass `statement_cache_size=0`. CI tests real PostgreSQL and MySQL replicas,
+PgBouncer and ProxySQL.
 
 ## Benchmarks
 
