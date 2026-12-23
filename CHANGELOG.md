@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.4.6
 
 - MySQL 8.4 and later, experimental: queries, relations, transactions, migrations, `push`,
   `pull`, `.mizzle` files and Studio. Install `mizzle[mysql]`.
