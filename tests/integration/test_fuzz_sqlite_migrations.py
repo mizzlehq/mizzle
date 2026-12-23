@@ -456,13 +456,20 @@ def kept(s1: Spec, s2: Spec, *, after: bool) -> Callable[[Tbl], list[str]]:
             return []
         names = {c.name for c in a.cols}, {c.name for c in b.cols}
         parts = ["id"] if not a.pk and not b.pk else []
+
+        def unseen(c: Col, d: Col) -> bool:  # a rename that mizzle cannot see
+            return c.name != d.name and (d.name in names[0] or c.name in names[1])
+
         for c in a.cols:
             d = b.col(c.uid)
             if d is None or (c.kind, c.source) != (d.kind, d.source):
                 continue
             if c.source and value_kind(a, c.source) != value_kind(b, c.source):
                 continue  # a generated column follows its source
-            if c.name != d.name and (d.name in names[0] or c.name in names[1]):
+            old, new = (a.col(c.source), b.col(c.source)) if c.source else (None, None)
+            if old and new and unseen(old, new):
+                continue
+            if unseen(c, d):
                 continue
             parts.append(quote(d.name if after else c.name))
         return parts
@@ -498,6 +505,13 @@ def one(*cols: Col, pk: str = "") -> Spec:
 @example((one(Col("a", "text", "a")), one(Col("a", "text", "a"), Col("rowid", "blob", "b"))))
 # A NULL that becomes an INTEGER PRIMARY KEY must not turn into a new id.
 @example((one(Col("a", "integer", "a")), one(Col("a", "integer", "a", not_null=True), pk="a")))
+# "a" becomes "c" next to a new "a": no rename to mizzle, so "b" reads an empty "c".
+@example(
+    (
+        one(Col("a", "blob", "a"), Col("b", "text", "b", source="a", stored=False)),
+        one(Col("a", "blob", "n"), Col("c", "blob", "a"), Col("b", "text", "b", source="a")),
+    )
+)
 def test_evolve_has_no_drift(evolution: tuple[Spec, Spec]) -> None:
     s1, s2 = evolution
     snap1, snap2 = snapshot_of(s1), snapshot_of(s2)
