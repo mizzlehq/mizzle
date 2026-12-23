@@ -57,6 +57,7 @@ def test_arrow_keys(tmp_path: Path) -> None:
         ("Enter", DOWN),  # past the end: the first one
         ("Enter", UP),
         ("Enter", b"\r"),
+        ("write tables", b"\r"),
         ("Schema file", b"bad-name.py\n"),
         ("▲", b"app/schema.py\n"),
         ("Migrations folder", b"\n"),
@@ -66,7 +67,7 @@ def test_arrow_keys(tmp_path: Path) -> None:
     config = (tmp_path / "mizzle.toml").read_text()
     assert 'dialect = "mysql"' in config and 'schema = "app.schema"' in config
     assert "✓" in seen and "\x1b[36m" in seen
-    assert seen.count("\x1b[?25l") == seen.count("\x1b[?25h") == 1  # the cursor is back
+    assert seen.count("\x1b[?25l") == seen.count("\x1b[?25h") == 2  # the cursor is back
 
 
 @pytest.mark.parametrize("key", [b"\x03", b"\x04"])
@@ -77,7 +78,12 @@ def test_stop(tmp_path: Path, key: bytes) -> None:
 
 
 def test_plain_terminals(tmp_path: Path) -> None:
-    names = (("Schema", b"\n"), ("Migrations", b"\n"), ("database URL", b"\n"))
+    names = (
+        ("write tables", b"1\n"),
+        ("Schema", b"\n"),
+        ("Migrations", b"\n"),
+        ("database URL", b"\n"),
+    )
     for folder, first, env in (
         ("dumb", ("Choose", b"2\n"), {"TERM": "dumb"}),
         ("ascii", ("Enter", DOWN + b"\n"), {"PYTHONIOENCODING": "ascii"}),

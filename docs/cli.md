@@ -32,6 +32,7 @@ script or in CI, or with `--yes`.
 ```bash
 mizzle init                                       # asks
 mizzle init --yes                                 # PostgreSQL and the defaults
+mizzle init --schema db/schema.mizzle             # a .mizzle file, and its Python module
 mizzle init --dialect sqlite --schema app/schema.py --out migrations --url-env DATABASE_URL
 ```
 

@@ -3,7 +3,7 @@
 ## Unreleased
 
 - `mizzle init` asks for the settings in a terminal, with the arrow keys. `--yes` takes the
-  defaults.
+  defaults. It can start with a `.mizzle` file: `mizzle init --schema db/schema.mizzle`.
 
 ## 0.4.6
 

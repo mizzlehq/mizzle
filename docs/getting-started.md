@@ -17,7 +17,8 @@ and in-memory databases, see the [SQLite guide](guide/sqlite.md).
 mizzle init
 ```
 
-It asks for the database, the schema file, the migrations folder and the name of the variable
+It asks for the database, how you want to write tables (Python or a
+[`.mizzle` file](guide/schema-language.md)), the schema file, the migrations folder and the name of the variable
 with the database URL. Press Enter to take the default. Then it writes `mizzle.toml`, `db/schema.py` and a `migrations/` folder:
 
 ```toml

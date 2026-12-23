@@ -26,6 +26,8 @@ table posts {
 }
 ```
 
+`mizzle init` can start a project with a `.mizzle` file.
+
 ```bash
 mizzle schema app.mizzle                # writes app.py next to it
 mizzle schema app.mizzle --out db/schema.py

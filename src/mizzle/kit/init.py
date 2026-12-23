@@ -61,10 +61,26 @@ class Users(Table, name="users"):
 '''
 
 
+def _mizzle_starter(dialect: str) -> str:
+    email = "text" if dialect == "sqlite" else "varchar(255)"
+    name = "varchar(255)?" if dialect == "mysql" else "text?"
+    key = "integer" if dialect == "sqlite" else "serial"
+    return f"""// Database schema. After each change, run `mizzle schema` with this file:
+// it writes the Python module next to it.
+
+table users {{
+  id         {key} @id
+  email      {email} @unique
+  name       {name} // ? = may be NULL
+  created_at timestamptz @default(now())
+}}
+"""
+
+
 def module_name(schema_file: Path, root: Path) -> str:
     """``app/db/schema.py`` -> ``app.db.schema`` (must be importable from the project root)."""
-    if schema_file.suffix != ".py":
-        raise MigrationError(f"--schema must be a .py file, got {schema_file}")
+    if schema_file.suffix not in (".py", ".mizzle"):
+        raise MigrationError(f"--schema must be a .py or .mizzle file, got {schema_file}")
     try:
         relative = schema_file.resolve().relative_to(root.resolve())
     except ValueError as exc:
@@ -118,6 +134,7 @@ def init_project(
     dialect: str = "postgresql",
 ) -> list[str]:
     """Create the mizzle files under ``root``. Returns human-readable lines of what happened.
+    For a ``.mizzle`` schema file, its Python module is written too.
 
     Never overwrites a schema file. Refuses to replace an existing config unless ``force``.
     """
@@ -137,6 +154,22 @@ def init_project(
     own = root / "mizzle.toml"
     pyproject = root / "pyproject.toml"
     has_tool_section = check_new(root, force)
+    source, schema_file = schema_file, schema_file.with_suffix(".py")
+    text = ""
+    if source != schema_file:
+        if schema_file.exists() and not source.exists():  # `mizzle schema` would replace it
+            raise MigrationError(
+                f"{schema_file.relative_to(root)} exists already: `mizzle schema` would replace it "
+                f"with the tables of {source.name}. Choose another name"
+            )
+        from mizzle.kit.dsl import format_mizzle, to_python
+
+        name = str(source.relative_to(root))
+        if source.exists():
+            text = source.read_text(encoding="utf-8")
+        else:
+            text = format_mizzle(_mizzle_starter(dialect), name, dialect=dialect)
+        starter = to_python(text, name, dialect=dialect)
 
     if in_pyproject:
         if has_tool_section:
@@ -153,12 +186,20 @@ def init_project(
         own.write_text(settings, encoding="utf-8", newline="\n")
         done.append("wrote mizzle.toml")
 
+    if source != schema_file:
+        if source.exists():
+            done.append(f"kept existing {source.relative_to(root)}")
+        else:
+            source.parent.mkdir(parents=True, exist_ok=True)
+            source.write_text(text, encoding="utf-8", newline="\n")
+            done.append(f"wrote starter schema {source.relative_to(root)}")
     if schema_file.exists():
         done.append(f"kept existing {schema_file.relative_to(root)}")
     else:
         schema_file.parent.mkdir(parents=True, exist_ok=True)
         schema_file.write_text(starter, encoding="utf-8", newline="\n")
-        done.append(f"wrote starter schema {schema_file.relative_to(root)}")
+        what = "starter schema" if source == schema_file else "its Python module"
+        done.append(f"wrote {what} {schema_file.relative_to(root)}")
 
     migrations = root / out
     if not migrations.exists():

@@ -413,7 +413,7 @@ def test_init_asks(
     (tmp_path / "taken").write_text("")
     left = _answers(
         monkeypatch,
-        *("5", "SQLite", "my-app/schema.py", "app/schema.py", "taken", "moves"),
+        *("5", "SQLite", "python", "my-app/schema.py", "app/schema.py", "taken", "moves"),
         *("postgresql://u:secret@h/d", "APP_DB", "2"),
     )
     assert main(["init"]) == 0
@@ -434,7 +434,7 @@ def test_init_asks_only_what_no_option_gives(
     from mizzle.kit.cli import main
 
     monkeypatch.chdir(tmp_path)
-    left = _answers(monkeypatch, "", "")  # Enter: the default
+    left = _answers(monkeypatch, "", "", "")  # Enter: the default
     assert main(["init", "--dialect", "mysql", "--out", "moves"]) == 0
     config = load_config(cwd=tmp_path)
     assert left == [] and config.dialect().name == "mysql" and config.schema == ["db.schema"]
@@ -451,6 +451,38 @@ def test_init_writes_nothing_when_it_is_stopped(
     _answers(monkeypatch, "1")
     assert main(["init"]) == 130
     assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize("dialect", ["postgresql", "sqlite", "mysql"])
+def test_init_with_a_mizzle_file(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    dialect: str,
+) -> None:
+    from mizzle.kit.cli import main
+
+    monkeypatch.chdir(tmp_path)
+    _answers(monkeypatch, "2", "db/tables.py", "", "", "")
+    assert main(["init", "--dialect", dialect]) == 0
+    assert "mizzle schema db/schema.mizzle" in capsys.readouterr().out
+    assert load_config(cwd=tmp_path).schema == ["db.schema"]
+    source, module = tmp_path / "db/schema.mizzle", tmp_path / "db/schema.py"
+    made = module.read_text()
+    assert "class Users(" in made and "table users {" in source.read_text()
+    assert main(["format", "--check", "db/schema.mizzle"]) == 0
+    assert main(["schema", "db/schema.mizzle"]) == 0  # it writes the same module
+    assert module.read_text() == made
+
+    # Both are there already: they stay.
+    module.write_text("# mine\n")
+    assert main(["init", "--yes", "--force", "--schema", "db/schema.mizzle"]) == 0
+    assert module.read_text() == "# mine\n"
+    # Only a Python module of the user: `mizzle schema` would replace it.
+    source.unlink()
+    (tmp_path / "mizzle.toml").unlink()
+    assert main(["init", "--yes", "--schema", "db/schema.mizzle"]) == 1
+    assert not source.exists() and not (tmp_path / "mizzle.toml").exists()
 
 
 def test_init_rejects_bad_schema_paths(tmp_path: Path) -> None:

@@ -1266,6 +1266,8 @@ def _ask_init(root: Path, args: Args, has_section: bool) -> None:
 
     def bad_schema(answer: str) -> str | None:
         try:
+            if Path(answer).suffix != suffix:
+                return f"enter the name of a {suffix} file"
             module_name(root / answer, root)
         except MigrationError as exc:
             return str(exc).removeprefix("--")
@@ -1281,12 +1283,16 @@ def _ask_init(root: Path, args: Args, has_section: bool) -> None:
             return None
         return "enter the name of the variable, such as DATABASE_URL, not the URL"
 
+    suffix = ".py"
     if args.dialect is None:
         dialects = ("postgresql", "sqlite", "mysql")
         options = (("PostgreSQL", ""), ("SQLite", ""), ("MySQL", "experimental"))
         args.dialect = dialects[prompts.choose("Which database?", options)]
     if args.schema is None:
-        args.schema = prompts.ask("Schema file", INIT_SCHEMA, bad_schema)
+        kinds = (("Python", "db/schema.py"), (".mizzle", "shorter; mizzle writes the Python file"))
+        suffix = (".py", ".mizzle")[prompts.choose("How do you want to write tables?", kinds)]
+        default = str(Path(INIT_SCHEMA).with_suffix(suffix))
+        args.schema = prompts.ask("Schema file", default, bad_schema)
     if args.out is None:
         args.out = prompts.ask("Migrations folder", "migrations", bad_folder)
     if args.url_env is None:
@@ -1304,9 +1310,10 @@ def cmd_init(args: Args) -> int:
         prompts.intro("mizzle")
         _ask_init(root, args, has_section)
     url_env = args.url_env or INIT_URL
+    schema = args.schema or INIT_SCHEMA
     lines = init_project(
         root,
-        schema_file=Path(args.schema or INIT_SCHEMA),
+        schema_file=Path(schema),
         out=args.out or "migrations",
         url_env=url_env,
         dialect=args.dialect or "postgresql",
@@ -1317,11 +1324,14 @@ def cmd_init(args: Args) -> int:
         "sqlite": "sqlite:///app.db",
         "mysql": "mysql://user:password@localhost:3306/db",
     }.get(args.dialect or "", "postgresql://user:password@localhost:5432/db")
-    steps = (
-        f"export {url_env}={example}",
-        "mizzle generate   # write the first migration from your schema",
-        "mizzle migrate    # apply it",
+    commands = (
+        (f"export {url_env}={example}", ""),
+        *([(f"mizzle schema {schema}", "after each change to it")] if ".mizzle" in schema else []),
+        ("mizzle generate", "write the first migration from your schema"),
+        ("mizzle migrate", "apply it"),
     )
+    width = max(len(command) for command, why in commands if why)
+    steps = [f"{command:{width}}   # {why}" if why else command for command, why in commands]
     if asks:
         prompts.done(lines)
         prompts.outro("Next", steps)
@@ -1371,7 +1381,7 @@ def _parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("init", help="set up mizzle in this project")
     p.add_argument("--dialect", choices=("postgresql", "sqlite", "mysql"))
-    p.add_argument("--schema", help=f"schema module file to create ({INIT_SCHEMA})")
+    p.add_argument("--schema", help=f".py or .mizzle file to create ({INIT_SCHEMA})")
     p.add_argument("--out", help="migrations folder (migrations)")
     p.add_argument("--url-env", help=f"env var with the database URL ({INIT_URL})")
     p.add_argument("--pyproject", action="store_true", help="use [tool.mizzle] in pyproject.toml")

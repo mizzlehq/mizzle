@@ -27,7 +27,7 @@ def _fancy() -> bool:
         sys.stdin.isatty()
         and sys.stdout.isatty()
         and os.environ.get("TERM") != "dumb"
-        and get_terminal_size().columns >= 40  # a line that wraps cannot be drawn again
+        and get_terminal_size().columns >= 60  # a line that wraps cannot be drawn again
     )
 
 
