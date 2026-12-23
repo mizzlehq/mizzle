@@ -202,6 +202,30 @@ def transaction_control(text: str) -> str | None:
 _FOLD_NAME = str.maketrans(ascii_uppercase, ascii_lowercase)
 
 
+def without_schema(text: str, schema: str, table: str) -> str:
+    """``lower(public.t.a)`` -> ``lower("t".a)``: ``table`` named without its schema."""
+
+    def one(name: str) -> str:
+        quoted = '"' + name.replace('"', '""') + '"'
+        if not re.fullmatch(r"[a-z_][a-z0-9_$]*", name):
+            return re.escape(quoted)
+        return rf"(?:{re.escape(quoted)}|(?i:{re.escape(name)})(?![\w$]))"
+
+    named = re.compile(rf"{one(schema)}\s*\.\s*{one(table)}(?=\s*\.)")
+    out: list[str] = []
+    i = 0
+    while i < len(text):
+        starts = not _is_ident_char(text, i - 1) and not text[:i].rstrip().endswith(".")
+        if starts and (m := named.match(text, i)) is not None:
+            out.append('"' + table.replace('"', '""') + '"')
+            i = m.end()
+            continue
+        end = _skip(text, i) or i + 1
+        out.append(text[i:end])
+        i = end
+    return "".join(out)
+
+
 def expression_tokens(text: str) -> Iterator[str]:
     """Names and punctuation for dependency checks. Keep identifiers quoted to
     distinguish keywords, and represent each literal by a single quote."""

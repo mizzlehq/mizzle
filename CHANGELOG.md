@@ -19,6 +19,8 @@
 - PostgreSQL: a new table or index can have the name of a serial column's sequence, and a new
   constraint the name of a key column's `NOT NULL`. `migrate` failed.
 - PostgreSQL: a broken index counted as "being built" while `VACUUM` ran.
+- PostgreSQL: an index expression that names its table with the schema (`lower(public.t.a)`) no
+  longer makes a new index on every `push`.
 - `pull` warns about what it leaves out of a table: the storage options of a key's index, column
   `STORAGE` and `COMPRESSION`, and the sequence name of an identity column.
 - `.mizzle`: names with Hindi or Thai marks work in `@@check(...)`. More errors name their line.
@@ -27,6 +29,7 @@
 - SQLite and MySQL: an alias with the name of another table of the same attached database gave
   wrong rows. It is a `QueryError` now.
 - SQLite: `func[datetime]`, `func[date]`, `func[bool]` and `func[Decimal]` give that type.
+- SQLite: a `PRAGMA` in a migration (`ignore_check_constraints`) does not stay on for the app.
 - SQLite: `mod()` of fractions makes short SQL. Clearer errors for numbers above 64 bits, dates
   after the year 9999, and very long expressions.
 

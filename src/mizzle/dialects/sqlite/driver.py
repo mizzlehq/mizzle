@@ -262,10 +262,14 @@ class SQLiteConnection:
             raise cancel
         return future.result()
 
-    async def restore_pragma(self, name: str, value: object) -> None:
-        """Put a setting back. A cancel cannot skip it."""
-        pragma = f"PRAGMA {name} = {value}"
-        await self._finish(pragma, lambda: self._db.execute(pragma).close())
+    async def restore_pragmas(self, settings: Sequence[tuple[str, object]]) -> None:
+        """Put settings back. A cancel cannot skip them."""
+
+        def restore() -> None:
+            for name, value in settings:
+                self._db.execute(f"PRAGMA {name} = {value}").close()
+
+        await self._finish("PRAGMA", restore)
 
     async def _undo(self, *statements: str) -> None:
         def undo() -> None:

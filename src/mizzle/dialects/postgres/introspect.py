@@ -1004,21 +1004,28 @@ async def _normalize_indexes(
     are plain columns (``a ASC``, ``(a)``) become the plain columns they are there."""
     # A materialized view's columns are those of its query (M2).
     relations = [
-        (table["name"], table["indexes"], f"({_columns_sql(table, missing)})")
+        (table["schema"], table["name"], table["indexes"], f"({_columns_sql(table, missing)})")
         for table in snapshot["tables"].values()
     ]
     relations += [
-        (view["name"], view["indexes"], f"AS {view['definition']} WITH NO DATA")
+        (view["schema"], view["name"], view["indexes"], f"AS {view['definition']} WITH NO DATA")
         for view in snapshot.get("views", {}).values()
         if "indexes" in view
     ]
+    from mizzle.kit.sqltext import without_schema  # mizzle.kit imports the dialects
+
     widen = await _opclass_path(read_back)
-    for relation, indexes, body in relations:
+    for schema, relation, indexes, body in relations:
         for index in indexes.values():
             if "opclasses" not in index and "expression" not in index and index["where"] is None:
                 continue
             temp_index = copy.copy(index)
             temp_index["name"] = f"{_NORM}_index"  # not the table's name
+            if "expression" in temp_index:
+                keys = without_schema(temp_index["expression"], schema, relation)
+                temp_index["expression"] = keys
+            if temp_index["where"] is not None:
+                temp_index["where"] = without_schema(temp_index["where"], schema, relation)
             row = None
             names = _names_for(relation, index.get("expression"), index["where"])
             for name, path in [(n, p) for p in dict.fromkeys(("", widen)) for n in names]:

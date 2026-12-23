@@ -15,7 +15,7 @@ import pytest
 
 import mizzle
 from mizzle import Database, Table, sql
-from mizzle.core.errors import MigrationError
+from mizzle.core.errors import DatabaseError, MigrationError
 from mizzle.core.snapshot import Snapshot, empty_snapshot
 from mizzle.core.steps import Statement
 from mizzle.kit import migrate
@@ -1992,3 +1992,20 @@ def test_pull_update_records_another_table_of_the_same_name(tmp_path: Path) -> N
     cli(tmp_path, "migrate")
     assert "drift:       none" in cli(tmp_path, "doctor")
     cli(tmp_path, "migrate", db="empty.db")
+
+
+async def test_a_migrations_settings_do_not_stay_on_the_apps_connection() -> None:
+    # ignore_check_constraints stayed on, so the app could then write any value.
+    changed = {"ignore_check_constraints": 1, "recursive_triggers": 1, "cache_size": 77}
+    async with await Database.connect("sqlite://:memory:") as db:
+
+        async def values() -> list[object]:
+            return [await db.execute(sql(f"PRAGMA {name}")) for name in changed]
+
+        before = await values()
+        statements = [Statement(f"PRAGMA {name} = {value}") for name, value in changed.items()]
+        async with db.driver.acquire() as conn:
+            await apply_statements(conn, [*statements, Statement("SELECT 1")])
+            with pytest.raises(DatabaseError):
+                await apply_statements(conn, [*statements, Statement("SELECT nothing")])
+        assert await values() == before

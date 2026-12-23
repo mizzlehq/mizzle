@@ -540,7 +540,7 @@ class SQLiteMigrations:
                 await conn.execute(f"PRAGMA busy_timeout = {milliseconds}", [])
                 await conn.execute("BEGIN IMMEDIATE", [], timeout if timeout > 0 else None)
             finally:
-                await conn.restore_pragma("busy_timeout", busy)
+                await conn.restore_pragmas([("busy_timeout", busy)])
         except BaseException as exc:
             await self.release_migration_lock(conn)
             if isinstance(exc, QueryTimeout) or (
@@ -758,6 +758,34 @@ def _foreign_keys_after(sql: str, enabled: bool) -> bool | None:
 
 # SQLite accepts these inside a transaction, and does not say that it ignores them.
 _IGNORED_PRAGMAS = ("auto_vacuum", "encoding", "journal_mode", "page_size")
+# These stay as set until the connection closes, which can be the one of an app.
+_SESSION_PRAGMAS = frozenset(
+    {
+        *("automatic_index", "cache_size", "cell_size_check", "count_changes", "locking_mode"),
+        *("full_column_names", "ignore_check_constraints", "legacy_alter_table"),
+        *("recursive_triggers", "reverse_unordered_selects", "short_column_names"),
+        *("temp_store", "trusted_schema", "writable_schema"),
+    }
+)
+
+
+async def _session_pragmas(
+    conn: Connection, statements: Sequence[Statement]
+) -> list[tuple[str, object]]:
+    """The settings that ``statements`` change, with their values before."""
+    from mizzle.dialects.sqlite.driver import pragma
+    from mizzle.dialects.sqlite.introspect import statement_command
+
+    names = {"legacy_alter_table"}  # a rebuild sets it
+    for statement in statements:
+        if "pragma" in statement.sql.lower():
+            parts = (p for p in split_sql(statement.sql) if statement_command(p) == "PRAGMA")
+            names |= {name for name, changes in map(pragma, parts) if changes}
+    found: list[tuple[str, object]] = []
+    for name in sorted(names & _SESSION_PRAGMAS):
+        # Some have no value to read in some builds of SQLite.
+        found += [(name, value) for (value,) in await conn.fetch(f"PRAGMA {name}", [])]
+    return found
 
 
 async def _execute(conn: Connection, sql: str) -> None:
@@ -804,8 +832,7 @@ async def apply_sqlite(
     from mizzle.dialects.sqlite.introspect import tokens
 
     assert isinstance(conn, SQLiteConnection)
-    # A rebuild sets legacy_alter_table, and a failed transaction does not undo a PRAGMA.
-    [(legacy,)] = await conn.fetch("PRAGMA legacy_alter_table", [])
+    settings = await _session_pragmas(conn, statements)  # a rollback does not undo a PRAGMA
     # SQLite checks views and triggers on some changes only: not on DROP TABLE, or on an
     # ADD COLUMN that a SELECT * in a trigger reads.
     changes_tables = any(
@@ -864,4 +891,4 @@ async def apply_sqlite(
             if after is not None:
                 await conn.execute(*after)
     finally:
-        await conn.restore_pragma("legacy_alter_table", legacy)
+        await conn.restore_pragmas(settings)

@@ -74,6 +74,9 @@ _INDEXED = """class T(Table, name="t"):
         ('sql("a text_ops")', "(a)", 'sql("a text_pattern_ops")'),
         ("sql('a COLLATE \"default\"')", "(a)", "sql('a COLLATE \"C\"')"),
         ('sql("lower(t.a)")', "(lower(a))", 'sql("upper(t.a)")'),
+        ('sql("lower(public.t.a)")', "(lower(a))", 'sql("upper(public.t.a)")'),
+        ("sql('(\\'public.t.a\\' || \"public\" . T.a)')", "((('public.t.a'::text || a)))", "cls.b"),
+        ('cls.a).where(sql("public.t.b > 0")', "(a) WHERE (b > 0)", 'cls.a).where(sql("t.b > 1")'),
         ('cls.a).where(sql("t.b > 0")', "(a) WHERE (b > 0)", 'cls.a).where(sql("t.b > 1")'),
     ],
 )
