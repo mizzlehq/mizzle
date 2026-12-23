@@ -112,7 +112,14 @@ def _database_error(exc: sqlite3.Error, sql: str) -> DatabaseError:
     kind = SerializationFailure if busy else _ERRORS.get(code, DatabaseError)
     # Errors (including user-defined trigger messages) may contain bound data.
     name = getattr(exc, "sqlite_errorname", "SQLite error")
-    error = kind(f"SQLite statement failed ({name})", sql=sql, original=exc)
+    hint = ""
+    if code == sqlite3.SQLITE_TOOBIG:
+        hint = ": a text or blob is too long, or a result is a number of more than 64 bits or a "
+        hint += "date outside the years 1 to 9999"
+    if str(exc).startswith(("recursive reference", "circular reference", "multiple reference")):
+        # These hold the name of a WITH query only.
+        hint = f": {exc} (SQLite lets a recursive query read itself once, in FROM or a join)"
+    error = kind(f"SQLite statement failed ({name}){hint}", sql=sql, original=exc)
     if kind in (UniqueViolation, NotNullViolation, CheckViolation):
         _name_constraint(error, str(exc).partition(" constraint failed: ")[2])
     return error

@@ -266,7 +266,8 @@ def value_kind(node: Node) -> str | None:
         else:
             node = node.expr if isinstance(node, Nullable) else node.func
     if isinstance(node, Operation | CaseBase | Func):
-        return _computed_kind(node) or ("float" if declared(node, float) else None)
+        kind = _computed_kind(node) or ("float" if declared(node, float) else None)
+        return kind or ("numeric" if declared(node, Decimal) else None)
     if isinstance(node, PostfixOp):
         node = cast("PostfixOp[object]", node)
         if node.op == "AT TIME ZONE":
@@ -438,7 +439,11 @@ def _expression_converter(node: Node) -> Converter | None:
     if _json_document(node):
         return _loaded
     # Some drivers return integers and ISO strings for typed expressions.
-    return _CONVERTERS.get(value_kind(node) or "")
+    kind = value_kind(node)
+    if kind is None:  # func[T]("name"): the type the user gave
+        declared_kinds = (("bool", bool), ("timestamp", datetime), ("date", date))
+        kind = next((k for k, t in declared_kinds if declared(node, t)), None)
+    return _CONVERTERS.get(kind or "")
 
 
 def value_decoder(index: int, node: Node) -> Callable[[Row], object]:

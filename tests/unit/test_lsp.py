@@ -325,7 +325,7 @@ def test_builder_errors_are_shown_on_their_line() -> None:
         (
             "table t {\n  a int\n}\n\ntable shop.t {\n  a int\n  @@check(a > 0)\n"
             '  @@check(a < 9) @name("t_check")\n}\n',
-            4,
+            7,
         ),
     ]:
         params = cast(

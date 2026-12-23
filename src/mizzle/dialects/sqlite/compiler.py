@@ -571,6 +571,8 @@ class SQLiteCompiler(Compiler):
             value, divisor = (self.operand_of(a) for a in node.args)
             if all(value_kind(a) == "int" for a in node.args):
                 return f"({value} % {divisor})"
+            if not self.inline_literals:
+                return f"__mizzle_mod({value}, {divisor})"
             return (
                 f"CASE WHEN typeof({value}) = 'integer' AND typeof({divisor}) = 'integer' "
                 f"THEN {value} % {divisor} ELSE mod({value}, {divisor}) END"
@@ -827,7 +829,8 @@ class SQLiteCompiler(Compiler):
         if "json" in map(value_kind, (node.item, node.low, node.high)):
             above = self.visit(BinaryOp(node.item, ">=", node.low))
             return f"({above} AND {self.visit(BinaryOp(node.item, '<=', node.high))})"
-        return super().visit_Between(node)
+        item, low, high = _aligned((node.item, node.low, node.high))
+        return super().visit_Between(replace(node, item=item, low=low, high=high))
 
     @override
     def visit_BinaryOp(self, node: BinaryOp) -> str:
@@ -867,6 +870,9 @@ class SQLiteCompiler(Compiler):
             return super().visit_BinaryOp(replace(node, left=left, op=op, right=right))
         if "json" in (value_kind(node.left), value_kind(node.right)):
             _schema_json(node.left, node.op, node.right)
+        elif node.op in _COMPARISONS:
+            left, right = _aligned((node.left, node.right))
+            node = replace(node, left=left, right=right)
         if _json_lookup(node.left) and isinstance(node.right, Param):
             # -> returns minified JSON, so minify the encoded value too.
             right = Func("json", (node.right,))

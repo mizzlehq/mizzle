@@ -22,6 +22,13 @@
 - `pull` warns about what it leaves out of a table: the storage options of a key's index, column
   `STORAGE` and `COMPRESSION`, and the sequence name of an identity column.
 - `.mizzle`: names with Hindi or Thai marks work in `@@check(...)`. More errors name their line.
+- SQLite: a `CHECK` that compares a date with a timestamp works as on PostgreSQL. A table with
+  such a `CHECK` gets a new migration.
+- SQLite and MySQL: an alias with the name of another table of the same attached database gave
+  wrong rows. It is a `QueryError` now.
+- SQLite: `func[datetime]`, `func[date]`, `func[bool]` and `func[Decimal]` give that type.
+- SQLite: `mod()` of fractions makes short SQL. Clearer errors for numbers above 64 bits, dates
+  after the year 9999, and very long expressions.
 
 ## 0.4.6
 

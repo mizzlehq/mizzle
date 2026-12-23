@@ -5,6 +5,7 @@ the file do not have them."""
 from __future__ import annotations
 
 import json
+import math
 import re
 import sqlite3
 from datetime import UTC, datetime, timedelta
@@ -170,6 +171,19 @@ def round_value(value: Value, digits: int | None, source: str) -> Value:
     return number
 
 
+def mod_value(value: Value, divisor: Value) -> int | float | None:
+    """``value % divisor`` for two integers, else ``mod(value, divisor)`` of SQLite."""
+    try:
+        if isinstance(value, int) and isinstance(divisor, int):
+            left = abs(value) % abs(divisor)
+            return -left if value < 0 else left
+        if isinstance(value, str | int | float) and isinstance(divisor, str | int | float):
+            return math.fmod(float(value), float(divisor))
+        return None
+    except (ValueError, ZeroDivisionError):
+        return None
+
+
 def date_add(value: str | None, microseconds: int | None) -> str | None:
     if value is None or microseconds is None:
         return None
@@ -188,5 +202,6 @@ def register(db: sqlite3.Connection) -> None:
     db.create_function("__mizzle_json_key", 1, json_key, deterministic=True)
     db.create_function("__mizzle_cast", 3, cast_value, deterministic=True)
     db.create_function("__mizzle_round", 3, round_value, deterministic=True)
+    db.create_function("__mizzle_mod", 2, mod_value, deterministic=True)
     db.create_function("__mizzle_date_add", 2, date_add, deterministic=True)
     db.create_function("__mizzle_date_diff", 2, date_diff, deterministic=True)

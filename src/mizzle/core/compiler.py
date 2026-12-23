@@ -489,6 +489,10 @@ class Compiler:
     _scopes: list[dict[type[Table], str | None]]
     # Per statement being compiled, innermost last: its FROM items by the name they expose.
     _froms: list[dict[str, object]]
+    # FROM items next to the subquery being compiled, which it cannot read.
+    _hidden: list[object]
+    # Reads of a WITH query before its own text (SQLite): what was around each.
+    _early: list[tuple[Cte, list[dict[str, object]], list[tuple[Cte, int, list[_Ref]]]]]
     # The WITH queries in scope, innermost last.
     _ctes: list[Cte]
     # Those whose own body is being compiled: with the number of FROM levels around it, and
@@ -549,6 +553,7 @@ class Compiler:
         self._context = None
         self._scopes = []
         self._froms = []
+        self._hidden, self._early = [], []
         self._ctes = []
         self._bodies = []
         self._outer_refs = {}
@@ -576,10 +581,16 @@ class Compiler:
             self._bound = {}
             self._context = None
             self._ctes, self._bodies, self._outer_refs, self._raw_text = [], [], {}, []
+            self._hidden, self._early = [], []
             self._lifted, self._liftable, self._grouped = [], [], {}
             self._generated = set()
             try:
                 text = self.finish(self.visit(node))
+            except RecursionError:
+                raise QueryError(
+                    "the expression is nested too deep for Python (a sum of hundreds of terms?): "
+                    "sum the Python values first, or use parts of it in a subquery"
+                ) from None
             except _AliasClash as clash:
                 # A user's FROM item has the name of a generated alias it would hide: give
                 # out other names. Each retry avoids one more of the user's names (Q3).
@@ -809,10 +820,30 @@ class Compiler:
         info = node.table.__table__
         if qualifier is None and info.schema is not None:
             # With its schema: "items"."id" was ambiguous next to another schema's items.
+            if self.reads_ahead:
+                self._check_schema_capture(node)
             return f"{self.table_name(node.table)}.{self.column_name(node)}"
         name = info.name if qualifier is None else qualifier
         self._check_capture(name, node, node.table)
         return f"{self.quote(name)}.{self.column_name(node)}"
+
+    def _check_schema_capture(self, column: ColumnBase) -> None:
+        """SQLite and MySQL also find ``"aux"."users"."id"`` in a table of ``aux`` that has the
+        alias ``users``, PostgreSQL only in the table itself."""
+        table = cast("type[Table]", column.table)
+        info = table.__table__
+        for level in reversed(self._froms):
+            found = level.get(self.name_key(info.name))
+            if found is table or not isinstance(found, type):
+                continue
+            other = real_table(cast("type[Table]", found))
+            if found is not other and other.__table__.schema == info.schema:
+                raise QueryError(
+                    f"{column.qualified_name} is written {self.table_name(table)}."
+                    f"{self.column_name(column)}, and where it is used the alias "
+                    f"{self.quote(info.name)} of {self.table_name(other)} takes that name too: "
+                    "give the alias another name"
+                )
 
     def _check_capture(
         self, name: str, column: ColumnBase | CteColumn | Excluded[object], owner: object
@@ -822,10 +853,10 @@ class Compiler:
         column's own ``owner`` (its table, alias, CTE or subquery) under it (Q1).
 
         The same table or query under another object (an alias and its table, ``q.cte("a")``
-        written twice) is accepted too, unless the owner itself is in a level further out:
-        then the column means that one. So is a column of a CTE or subquery that is read
-        nowhere around (``x.c("id", int)`` over a filtered copy of ``x``), as long as only
-        one CTE or subquery there has the name."""
+        written twice) is accepted too, unless the owner itself is in a level further out, or
+        next to the subquery in FROM: then the column means that one. So is a column of a CTE
+        or subquery that is read nowhere around (``x.c("id", int)`` over a filtered copy of
+        ``x``), as long as only one CTE or subquery there has the name."""
         key = self.name_key(name)
         depth = len(self._froms) - 1
         while depth >= 0 and key not in self._froms[depth]:
@@ -836,7 +867,10 @@ class Compiler:
         if (
             found is owner
             or (handle and all(isinstance(s, type | str) for s in outer))
-            or (self._same_source(found, owner) and not any(s is owner for s in outer))
+            or (
+                self._same_source(found, owner)
+                and not any(s is owner for s in (*outer, *self._hidden))
+            )
         ):
             if self.reads_ahead:
                 for _, base, refs in self._bodies:
@@ -921,7 +955,10 @@ class Compiler:
         key = self.name_key(cte.name)
         named = [c for c in reversed(self._ctes) if self.name_key(c.name) == key]
         if named and self._same_source(named[0], cte):
-            for ref in self._outer_refs.get(id(named[0]), ()):
+            refs = self._outer_refs.get(id(named[0]))
+            if refs is None:
+                self._early.append((named[0], list(self._froms), list(self._bodies)))
+            for ref in refs or ():
                 self._check_capture(*ref)
             return
         if any(
@@ -971,10 +1008,13 @@ class Compiler:
     def _visible(self, sources: Sequence[Source]) -> Generator[None]:
         """Only ``sources`` of the innermost statement's FROM items, for a part of its FROM."""
         level, self._froms[-1] = self._froms[-1], self._exposed(sources)
+        hidden = len(self._hidden)
+        self._hidden += [s for s in level.values() if not any(s is v for v in sources)]
         try:
             yield
         finally:
             self._froms[-1] = level
+            del self._hidden[hidden:]
 
     @contextmanager
     def _from_items(self, sources: Iterable[Source]) -> Generator[None]:
@@ -1468,8 +1508,21 @@ class Compiler:
             del self._ctes[depth:]  # the WITH of a data-modifying CTE
             if not ahead:  # in scope for the later ones and the statement
                 self._ctes.append(c)
+        self._check_early()
         keyword = "WITH RECURSIVE" if recursive else "WITH"
         return f"{keyword} {', '.join(rendered)} "
+
+    def _check_early(self) -> None:
+        """Look up the outer columns of WITH queries that were read before their text. The last
+        read first: a query takes over the columns of those it reads."""
+        early = [e for e in self._early if id(e[0]) in self._outer_refs]
+        self._early = [e for e in self._early if id(e[0]) not in self._outer_refs]
+        now = self._froms, self._bodies
+        for cte, froms, bodies in reversed(early):
+            self._froms, self._bodies = froms, bodies
+            for ref in list(self._outer_refs[id(cte)]):
+                self._check_capture(*ref)
+        self._froms, self._bodies = now
 
     def _select_body(self, node: SelectBase) -> str:
         if node.lock is not None:

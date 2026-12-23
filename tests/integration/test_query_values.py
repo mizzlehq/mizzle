@@ -5,6 +5,7 @@ import enum
 import typing
 from collections.abc import AsyncGenerator
 from dataclasses import dataclass
+from decimal import Decimal
 
 import pytest
 from asyncpg import Point
@@ -339,3 +340,12 @@ def test_custom_type_parameters_reach_the_model() -> None:
     for bad in ('{"days": ["zz"], "points": {}}', '{"days": [], "points": {"a": "q"}}'):
         with pytest.raises(ValueError, match="validation error"):
             model.model_validate_json(bad)
+
+
+async def test_a_declared_decimal_next_to_an_integer_column(db: Database) -> None:
+    # The pair took the type of the integer column, which refused a Decimal.
+    await db.insert(Things).values(id=1, day=dt.date(2024, 1, 1))
+    half = func[Decimal]("numeric_mul", sql("0.5"), Things.id)
+    for pair in (coalesce(half, typing.cast(Expr[Decimal], Things.id)), half):
+        query = db.select(pair).from_(Things).where(lt(pair, Decimal("0.75")))
+        assert await query == [(Decimal("0.5"),)]
