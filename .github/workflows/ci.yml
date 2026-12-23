@@ -96,8 +96,20 @@ jobs:
         ports: ["5432:5432"]
         options: >-
           --health-cmd pg_isready --health-interval 5s --health-timeout 5s --health-retries 10
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: mizzle
+          MYSQL_DATABASE: mizzle
+        ports: ["3306:3306"]
+        # In memory: the random tests empty their tables all the time.
+        options: >-
+          --tmpfs /var/lib/mysql
+          --health-cmd "mysqladmin ping -h 127.0.0.1 -pmizzle"
+          --health-interval 5s --health-timeout 5s --health-retries 20
     env:
       MIZZLE_TEST_URL: postgresql://mizzle:mizzle@localhost:5432/mizzle
+      MIZZLE_TEST_MYSQL_URL: mysql://root:mizzle@127.0.0.1:3306/mizzle
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
@@ -129,30 +141,6 @@ jobs:
           export LD_PRELOAD="$RUNNER_TEMP/sqlite/libsqlite3.so.0"
           .venv/bin/python -c "import sqlite3; v = sqlite3.sqlite_version; print(v); assert v.startswith('3.37.')"
           .venv/bin/python -m pytest tests/unit tests/integration/test_*sqlite*.py tests/integration/test_fuzz_*.py
-
-  mysql:
-    if: ${{ !startsWith(github.event.head_commit.message, 'release:') }}
-    runs-on: ubuntu-latest
-    services:
-      mysql:
-        image: mysql:8.4
-        env:
-          MYSQL_ROOT_PASSWORD: mizzle
-          MYSQL_DATABASE: mizzle
-        ports: ["3306:3306"]
-        # In memory: the random tests empty their tables all the time.
-        options: >-
-          --tmpfs /var/lib/mysql
-          --health-cmd "mysqladmin ping -h 127.0.0.1 -pmizzle"
-          --health-interval 5s --health-timeout 5s --health-retries 20
-    env:
-      MIZZLE_TEST_MYSQL_URL: mysql://root:mizzle@127.0.0.1:3306/mizzle
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
-      - run: uv sync --python 3.14
-      - run: uv run pytest tests/integration/test_mysql*.py
-      - run: uv run pytest tests/integration/test_fuzz_*.py -k mysql
 
   infra:
     if: ${{ !startsWith(github.event.head_commit.message, 'release:') }}
