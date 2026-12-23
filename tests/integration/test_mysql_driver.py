@@ -272,8 +272,12 @@ async def test_a_timeout_stops_the_statement_on_the_server(driver: MySQLDriver) 
         with pytest.raises(DbConnectionError, match="cancelled or timed out"):
             await conn.fetch("SELECT 1", [])
     async with driver.acquire() as conn:
-        await asyncio.sleep(0.2)
-        assert await running(conn, "INSERT INTO my_rows%") == 0
+        left: object = None
+        for _ in range(50):  # a busy server needs a moment to end it; alone it runs for minutes
+            if not (left := await running(conn, "INSERT INTO my_rows%")):
+                break
+            await asyncio.sleep(0.2)
+        assert left == 0
         assert await count(conn) == 0
     assert driver.stats().in_use == 0
 

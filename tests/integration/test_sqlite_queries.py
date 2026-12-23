@@ -112,8 +112,9 @@ async def test_a_recursive_query_that_reads_itself_in_a_subquery(db: Database) -
 
 async def test_a_very_long_sum_is_a_query_error(db: Database) -> None:
     n: Any = Things.n
-    short, long = (functools.reduce(operator.add, [n] * terms) for terms in (100, 3000))
-    assert await db.select(short).from_(Things) == [(500,)]
+    # SQLite before 3.46 has a parser stack of 100.
+    short, long = (functools.reduce(operator.add, [n] * terms) for terms in (50, 3000))
+    assert await db.select(short).from_(Things) == [(250,)]
     with pytest.raises(QueryError, match="nested too deep"):
         await db.select(long).from_(Things)
 
