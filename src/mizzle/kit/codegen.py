@@ -196,6 +196,7 @@ class _SchemaWriter:
         )
         self.pg_imports: set[str] = set()
         self.given_names: Mapping[str, str] = {}
+        self.uuids: Collection[tuple[str, str, str]] = ()
         self.enum_classes: dict[str, str] = {}  # db type name -> class name
         self.enum_values: dict[str, list[str]] = {}  # db type name -> values
         self.enum_names: dict[str, tuple[str, str]] = {}  # db type name -> (schema, name)
@@ -331,7 +332,12 @@ class _SchemaWriter:
         return code
 
     def column(self, table: TableSnap, column: ColumnSnap, attr: str) -> str:
-        code = self.factory(column["type"], self.name_kwarg(attr, column["name"]))
+        kwargs = self.name_kwarg(attr, column["name"])
+        if (table["schema"], table["name"], column["name"]) in self.uuids:
+            self.pg_imports.add("uuid")
+            code = f"uuid({kwargs})"
+        else:
+            code = self.factory(column["type"], kwargs)
         if collation := column.get("collation"):
             code += f".collate({collation!r})"
         if comment := column.get("comment"):
@@ -817,9 +823,12 @@ def render_schema_module(
     source: str = "`mizzle pull`",
     casing: Casing | None = None,
     enum_names: Mapping[str, str] | None = None,
+    uuids: Collection[tuple[str, str, str]] = (),
 ) -> str:
-    """``enum_names``: the names of MySQL's ENUM types, which the database does not keep."""
+    """``enum_names`` and ``uuids`` (schema, table, column): the names of MySQL's ENUM types
+    and its uuid() columns, which the database does not keep."""
     writer = _SchemaWriter(snapshot, source, casing)
+    writer.uuids = uuids
     writer.given_names = enum_names or {}
     return writer.render()
 

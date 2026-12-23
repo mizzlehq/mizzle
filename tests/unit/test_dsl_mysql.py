@@ -3,6 +3,7 @@
 import pytest
 
 from mizzle.core.errors import SchemaError
+from mizzle.dialects.mysql.text import user_variables
 from mizzle.kit.diff import diff
 from mizzle.kit.dsl import format_mizzle, to_mizzle, to_python, to_snapshot
 from mizzle.kit.lsp import _completion
@@ -145,6 +146,19 @@ def test_mysql_rules_stay_in_mysql(dialect: str) -> None:
             to_snapshot(f"table t {{\n id integer @id {rule}\n}}", dialect=dialect)
     with pytest.raises(SchemaError, match="storage option"):
         to_snapshot('table t @storage(collate: "x") {\n id integer @id\n}', dialect=dialect)
+
+
+def test_uuid_stays_a_uuid() -> None:
+    code = to_python("table t {\n id uuid @id\n other char(36)\n}", dialect="mysql")
+    assert "id = uuid().primary_key()" in code
+    assert "other = char(36)" in code
+
+
+def test_user_variables() -> None:
+    text = (
+        "SET @a = @@x, @`b c` = '@no'; GRANT x TO me@host, 'me'@'host'; /* @no */ SELECT 1 INTO @A"
+    )
+    assert list(user_variables(text)) == ["a", "b c", "a"]
 
 
 def test_completion(monkeypatch: pytest.MonkeyPatch) -> None:

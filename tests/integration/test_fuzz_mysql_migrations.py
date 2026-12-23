@@ -173,8 +173,9 @@ def sanitize(spec: Spec) -> Spec:
             if c.name.lower() not in [d.name.lower() for d in t.cols[:i]]
         ]
         plain = {c.uid for c in t.cols if c.source is None}
-        for c in t.cols:
-            if c.source is not None and c.source not in plain:
+        for i, c in enumerate(t.cols):
+            # MySQL: a generated column can read a generated one only when it is before it.
+            if c.source is not None and c.source not in plain | {d.uid for d in t.cols[:i]}:
                 c.source = None
             if c.source is not None:
                 c.kind, c.default, c.not_null = "varchar", None, False
@@ -246,9 +247,11 @@ def build(spec: Spec) -> list[type[Table]]:
             cols = {c.uid: cls.__table__.columns[f"c{n}"] for n, c in enumerate(t.cols)}
             out: list[Constraint] = [primary_key(*(cols[u] for u in t.pk))] if t.pk else []
             out += [unique(*(cols[u] for u in us)) for us in t.uniques]
-            for u in t.checks:
+            # Numbered over all tables: a name goes from one table to another.
+            first_check = sum(len(o.checks) for o in spec[: spec.index(t)])
+            for n, u in enumerate(t.checks, first_check):
                 text = f"char_length({quote(t.name_of(u))}) < 99"
-                out.append(check(f"{t.uid}_{u}_ck", sql(text)))
+                out.append(check(f"ck_{n}", sql(text)))
             for i in t.indexes:
                 ix = uindex(i.name) if i.unique else index(i.name)
                 first, *rest = (cols[u] for u in i.cols)
@@ -492,6 +495,8 @@ def kept(s1: Spec, s2: Spec, *, after: bool) -> Callable[[Tbl], list[str]]:
             if c.source and (c.source, d.source) != (None, None):
                 x, y = a.col(c.source), b.col(c.source)
                 assert x is not None and y is not None
+                if x.source or y.source:
+                    continue
                 if x.kind != y.kind or (x.name != y.name and x.name in names[1]):
                     continue  # a generated column follows its source
                 if x.name != y.name and y.name in names[0]:

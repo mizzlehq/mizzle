@@ -24,7 +24,7 @@ from mizzle.core.snapshot import (
 )
 from mizzle.dialects.base import Connection
 from mizzle.dialects.mysql.compiler import DEFAULT_SCHEMA
-from mizzle.dialects.mysql.ddl import create_table, default_text, quote, table_sql
+from mizzle.dialects.mysql.ddl import create_table, default_text, keys, quote, table_sql
 from mizzle.dialects.mysql.text import group_end, names, one_form, rewrite, split, tokens, unquote
 from mizzle.dialects.mysql.types import quoted
 
@@ -109,13 +109,16 @@ def _key_text(group: str) -> str:
 
     def part(text: str) -> str:
         text = text.strip()
-        return f"({one_form(text)})" if text.startswith("(") else text
+        if not text.startswith("("):
+            return text
+        end = group_end(text, 0)
+        return f"({one_form(text[:end])}){' DESC' if text[end:].strip() else ''}"
 
     return ", ".join(part(p) for p in split(group[1:-1], ","))
 
 
-def parse_table(text: str, schema: str, database: str, defaults: Defaults) -> Found:
-    """The table of a ``SHOW CREATE TABLE``."""
+def parse_table(text: str, schema: str, current: str, defaults: Defaults) -> Found:
+    """The table of a ``SHOW CREATE TABLE``. ``current``: the database of the connection."""
     start = text.index("(")
     end = group_end(text, start)
     head = [t for t in tokens(text[:start]) if t[0] == "`"]
@@ -196,23 +199,32 @@ def parse_table(text: str, schema: str, database: str, defaults: Defaults) -> Fo
                 else:
                     table["checks"][cname] = CheckSnap(name=cname, expression=one_form(words[3]))
                 continue
-            table["foreign_keys"][cname] = _foreign_key(cname, words[4:], schema, database)
+            fk = _foreign_key(cname, words[4:], schema, current)
+            if fk["ref_schema"] == DEFAULT_SCHEMA != schema:  # see foreign_key_sql()
+                found.skipped.append(f"foreign key {cname} on {name} to the default database")
+            else:
+                table["foreign_keys"][cname] = fk
         else:
             raise DatabaseError(f"cannot read {item.strip()!r} of MySQL table {name}")
+    made: dict[str, IndexSnap] = {}  # for a foreign key
     for index in plain:
-        fk = table["foreign_keys"].get(index["name"])
-        if fk is None or fk["columns"] != index["columns"]:  # else made for the foreign key
-            table["indexes"][index["name"]] = index
+        same = table["foreign_keys"].get(index["name"])
+        own = same is not None and same["columns"] == index["columns"]
+        (made if own else table["indexes"])[index["name"]] = index
+    # keys() must name the ones that are there: of two foreign keys that share an index, MySQL
+    # may have named it after either.
+    if made and made.keys() != keys(table).keys() - {*table["uniques"], *table["indexes"]}:
+        table["indexes"] |= made
     return found
 
 
-def _foreign_key(name: str, words: list[str], schema: str, database: str) -> ForeignKeySnap:
+def _foreign_key(name: str, words: list[str], schema: str, current: str) -> ForeignKeySnap:
     """``(cols) REFERENCES `t` (cols) ON DELETE CASCADE``."""
     columns, rest = names(words[0]), words[2:]
     ref_schema = schema
     if rest[1] == ".":
         other = unquote(rest[0])
-        ref_schema, rest = (DEFAULT_SCHEMA if other == database else other), rest[2:]
+        ref_schema, rest = (DEFAULT_SCHEMA if other == current else other), rest[2:]
 
     def action(event: str) -> str | None:
         if (at := _find(rest, "ON", event)) is None:
@@ -261,7 +273,7 @@ async def read(conn: Connection, schemas: Sequence[str]) -> list[Found]:
         )
         for (name,) in rows:
             [row] = await conn.fetch(f"SHOW CREATE TABLE {table_sql(schema, str(name))}", [])
-            found.append(parse_table(str(row[1]), schema, database, defaults))
+            found.append(parse_table(str(row[1]), schema, str(current), defaults))
     return found
 
 

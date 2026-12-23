@@ -39,6 +39,7 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from types import ModuleType
 from typing import Literal, cast, final
+from uuid import UUID
 
 from mizzle import pg
 from mizzle.core.errors import SchemaError
@@ -1633,12 +1634,21 @@ def to_python(
     source = path.replace("\\", "/").rsplit("/", 1)[-1]
     snapshot = to_snapshot(text, path, dialect=dialect)
     names: dict[str, str] = {}
+    uuids: set[tuple[str, str, str]] = set()
     if dialect == "mysql":
         from mizzle.dialects.mysql.types import quoted
 
+        for table in load(text, path, dialect=dialect):
+            info = table.__table__
+            schema = info.schema or _DEFAULT_SCHEMAS["mysql"]
+            uuids |= {
+                (schema, info.name, c.db_name())
+                for c in info.columns.values()
+                if c.accepts == (UUID,)
+            }
         for _schema, name, values, _line in _Parser(text, path).parse().enums.values():
             names[f"enum({','.join(map(quoted, values))})"] = name
-    return render_schema_module(snapshot, f"`mizzle schema` from {source}", casing, names)
+    return render_schema_module(snapshot, f"`mizzle schema` from {source}", casing, names, uuids)
 
 
 # -- writing a .mizzle file -------------------------------------------------------------

@@ -113,6 +113,9 @@ has no transaction around it. Mizzle does this instead:
 - When the connection was lost during a statement, MySQL may have finished it. `migrate` then
   says that a table or column exists already: remove that statement from the file.
 - `reset` cannot undo its drops when it fails. Run it again.
+- User variables (`SET @id = LAST_INSERT_ID()`) keep their values when a migration goes on.
+- `mizzle seed` runs a file in one transaction when it only changes rows. A file with a `CREATE`,
+  `ALTER` or `DROP` keeps the rows from before the error.
 
 **Rows that are in the table.** A new `not_null()` column without a default gets `0` or an empty
 text in the rows that exist, because MySQL does that. Give it a default that you want.
@@ -125,6 +128,9 @@ the help of a temporary table. The user needs `CREATE TEMPORARY TABLES`.
 its own, or put `-- mizzle:breakpoint` after it. `DELIMITER` is not SQL: leave it out.
 
 **Names.** The names of checks, and those of foreign keys, are shared by all tables of a database.
+
+**Several databases.** A table with `schema="other"` is in another database. A foreign key can point
+from the database of the URL to another one, but not back.
 
 **Collation.** A table can have its own, which its columns take:
 `class Tasks(Table, name="tasks", storage={"collate": "utf8mb4_bin"})`.

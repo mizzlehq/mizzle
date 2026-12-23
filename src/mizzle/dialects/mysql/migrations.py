@@ -9,15 +9,32 @@ the next run goes on after them.
 from __future__ import annotations
 
 import asyncio
+import base64
+import contextlib
 import hashlib
+import json
 import re
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import override
+from decimal import Decimal
+from typing import cast, override
 
-from mizzle.core.errors import DatabaseError, MigrationError, MigrationLockTimeout, SchemaError
-from mizzle.core.snapshot import ColumnSnap, ForeignKeySnap, Snapshot, TableSnap, key
+from mizzle.core.errors import (
+    ConnectionError,
+    DatabaseError,
+    MigrationError,
+    MigrationLockTimeout,
+    SchemaError,
+)
+from mizzle.core.snapshot import (
+    ColumnSnap,
+    ForeignKeySnap,
+    IndexSnap,
+    Snapshot,
+    TableSnap,
+    key,
+)
 from mizzle.core.steps import (
     CreateSchema,
     CreateTable,
@@ -29,6 +46,7 @@ from mizzle.core.steps import (
     Step,
 )
 from mizzle.dialects.base import Connection
+from mizzle.dialects.mysql.compiler import DEFAULT_SCHEMA
 from mizzle.dialects.mysql.ddl import (
     check_sql,
     collate,
@@ -41,7 +59,14 @@ from mizzle.dialects.mysql.ddl import (
     table_sql,
 )
 from mizzle.dialects.mysql.introspect import MIGRATIONS_TABLE, has_collation
-from mizzle.dialects.mysql.text import first_token, mentions, rewrite, unquote
+from mizzle.dialects.mysql.text import (
+    first_token,
+    mentions,
+    rewrite,
+    split,
+    unquote,
+    user_variables,
+)
 from mizzle.dialects.mysql.types import quoted
 
 
@@ -147,6 +172,8 @@ class _Change:
     # Columns whose foreign keys must go before the change, and come back after it.
     moved: set[str] = field(default_factory=set[str])
     lost_keys: list[list[str]] = field(default_factory=list[list[str]])
+    dropped_checks: list[str] = field(default_factory=list[str])
+    added_checks: list[str] = field(default_factory=list[str])
 
     @property
     def collations(self) -> tuple[str | None, str | None]:
@@ -168,6 +195,20 @@ class _Change:
         }
         gone = [n for n in before if n not in new["columns"]]
         fresh = {*rebuilt, *(n for n in new["columns"] if n not in before)}
+        # A generated column cannot read one after it: a column made again goes to the end.
+        place = {n: i for i, n in enumerate(before)}
+        for _ in new["columns"]:
+            for n, c in new["columns"].items():
+                if n in fresh or "generated" not in c:
+                    continue
+                later = {
+                    m
+                    for m, d in new["columns"].items()
+                    if "generated" in d and (m in fresh or place[m] > place[n])
+                }
+                if mentions(c["generated"]["expression"], later):
+                    rebuilt.add(n)
+                    fresh.add(n)
 
         # An expression on a column that gets another name or goes away: MySQL refuses it.
         touched = {*self.renames, *self.renames.values(), *gone, *rebuilt}
@@ -177,13 +218,13 @@ class _Change:
             if wanted and wanted["expression"] == text and not mentions(text, touched):
                 continue
             self.clauses.append(f"DROP CHECK {quote(name)}")
+            self.dropped_checks.append(name)
             if not wanted or wanted["expression"] != text:
                 self.said.append(f"drop check {name}")
         added_checks = [
-            c
-            for n, c in written["checks"].items()
-            if f"DROP CHECK {quote(n)}" in self.clauses or n not in checks
+            c for n, c in written["checks"].items() if n in self.dropped_checks or n not in checks
         ]
+        self.added_checks = [c["name"] for c in added_checks]
 
         self._keys(touched, rebuilt, before, gone, back)
         for name in new["columns"]:
@@ -256,7 +297,9 @@ class _Change:
         for name in [*gone, *sorted(rebuilt)]:
             self.clauses.append(f"DROP COLUMN {quote(back.get(name, name))}")
             self.moved.add(name)
-            if "generated" not in before[name]:
+            if "generated" not in before[name] or (
+                name in rebuilt and "generated" not in new["columns"][name]
+            ):
                 self.losses = True
             if name not in rebuilt:
                 self.said.append(f"drop column {name}")
@@ -347,6 +390,43 @@ def _constraint_names(tables: Sequence[TableSnap]) -> set[tuple[str, str]]:
     return {(t["schema"], n.lower()) for t in tables for n in (*t["checks"], *t["foreign_keys"])}
 
 
+def _follow_rename(table: TableSnap, old: str, new: str) -> None:
+    """RENAME TABLE also renames the constraints that MySQL named after the table."""
+    implicit = keys(table).keys() & table["foreign_keys"].keys()
+    for name in [n for n in table["checks"] if n.startswith(f"{old}_chk_")]:
+        check = table["checks"].pop(name)
+        check["name"] = new + name[len(old) :]
+        table["checks"][check["name"]] = check
+    for name in [n for n in table["foreign_keys"] if n.startswith(f"{old}_ibfk_")]:
+        fk = table["foreign_keys"].pop(name)
+        fk["name"] = new + name[len(old) :]
+        table["foreign_keys"][fk["name"]] = fk
+        if name in implicit:  # the index keeps its name
+            table["indexes"][name] = IndexSnap(
+                name=name, columns=fk["columns"], unique=False, where=None
+            )
+
+
+def _free_check_names(changes: Sequence[_Change]) -> list[Step]:
+    """A check name that goes to another table: MySQL has one space of them for all."""
+    steps: list[Step] = []
+    for change in changes:
+        table = change.new
+        wanted = {
+            name.lower()
+            for other in changes
+            if other is not change and other.new["schema"] == table["schema"]
+            for name in other.added_checks
+        }
+        for name in change.dropped_checks:
+            if name.lower() in wanted:
+                clause = f"DROP CHECK {quote(name)}"
+                change.clauses.remove(clause)
+                said = (f"release check {name}",)
+                steps.append(AlterTable(table["schema"], table["name"], (clause,), said))
+    return steps
+
+
 def plan(
     old_tables: Mapping[str, TableSnap],
     new: Snapshot,
@@ -362,6 +442,13 @@ def plan(
             columns.setdefault(key(step.schema, step.table), {})[step.old] = step.new
         else:
             steps.append(step)
+        if isinstance(step, RenameTable):
+            table = next(
+                t
+                for t in old_tables.values()
+                if (t["schema"], t["name"]) == (step.schema, step.new)
+            )
+            _follow_rename(table, step.old, step.new)
     changes: dict[str, _Change] = {}
     for k, table in new["tables"].items():
         if (before := old_tables.get(k)) is not None:
@@ -406,6 +493,7 @@ def plan(
     # space of constraint names for all tables.
     early = bool(_constraint_names(dropped) & _constraint_names([*written["tables"].values()]))
     steps += drops if early else []
+    steps += _free_check_names([*changes.values()])
     for change in changes.values():
         if change.clauses:
             table = change.new
@@ -424,6 +512,22 @@ def plan(
     return [*steps, *late, *([] if early else drops)]
 
 
+def _own_indexes(table: TableSnap, old: TableSnap | None, added: list[str]) -> Iterator[str]:
+    """MySQL drops an index that it made for a foreign key when another key can take its place.
+    Such an index has the name of the column, or of a foreign key. A new name, even the same
+    one, makes it one of the table."""
+    if old is None:
+        return
+    columns = [table["foreign_keys"][n]["columns"] for n in added]
+    for name in sorted(keys(table).keys() & keys(old).keys() - table["uniques"].keys()):
+        own = (table["indexes"].get(name) or table["foreign_keys"][name])["columns"]
+        given = name in old["foreign_keys"] or re.fullmatch(
+            rf"{re.escape(own[0])}(_\d+)?" if own else "", name
+        )
+        if own in columns and given:
+            yield f"RENAME INDEX {quote(name)} TO {quote(name)}"
+
+
 def _add_foreign_keys(table: TableSnap, old: TableSnap | None, dropped: list[str]) -> list[Step]:
     names = [
         n
@@ -432,7 +536,10 @@ def _add_foreign_keys(table: TableSnap, old: TableSnap | None, dropped: list[str
     ]
     if not names:
         return []
-    clauses = tuple(f"ADD {foreign_key_sql(table['foreign_keys'][n])}" for n in names)
+    clauses = (
+        *_own_indexes(table, old, names),
+        *(f"ADD {foreign_key_sql(table, table['foreign_keys'][n])}" for n in names),
+    )
     return [
         AlterTable(
             table["schema"], table["name"], clauses, tuple(f"add foreign key {n}" for n in names)
@@ -480,6 +587,10 @@ class Partial:
     name: str
     hash: str  # of those statements
     done: int
+    variables: dict[str, object]  # the user variables after them, see _variables()
+
+
+_NO_TABLE = ("42S02", "42000")  # no such table or database yet
 
 
 def history(schema: str) -> str:
@@ -491,15 +602,81 @@ def _digest(statements: Sequence[Statement]) -> str:
 
 
 async def partial(conn: Connection, schema: str) -> Partial | None:
-    rows = await conn.fetch(
-        f"SELECT name, hash, done FROM {history(schema)} WHERE done IS NOT NULL", []
-    )
-    return Partial(str(rows[0][0]), str(rows[0][1]), int(str(rows[0][2]))) if rows else None
+    try:
+        rows = await conn.fetch(
+            f"SELECT name, hash, done, CAST(variables AS CHAR) FROM {history(schema)} "
+            "WHERE done IS NOT NULL",
+            [],
+        )
+    except DatabaseError as exc:
+        if exc.sqlstate in _NO_TABLE:
+            return None
+        raise
+    if not rows:
+        return None
+    name, digest, done, variables = rows[0]
+    text = str(variables or "{}")
+    kept = cast("dict[str, object]", json.loads(text, parse_float=Decimal))
+    return Partial(str(name), str(digest), int(str(done)), kept)
 
 
 _CHANGES_ROWS = re.compile(r"(INSERT|UPDATE|DELETE|REPLACE)\b", re.IGNORECASE)
 _SESSION = re.compile(r"(SET|USE)\b", re.IGNORECASE)
-_SETTINGS = ("sql_mode", "foreign_key_checks", "unique_checks", "time_zone")
+# What a migration may SET for itself, and the next one must not get.
+_SETTINGS = (
+    *("sql_mode", "foreign_key_checks", "unique_checks", "time_zone", "lc_time_names"),
+    *("character_set_client", "character_set_connection", "character_set_results"),
+    *("collation_connection", "transaction_read_only", "transaction_isolation"),
+    *("sql_safe_updates", "sql_select_limit", "default_storage_engine", "group_concat_max_len"),
+    *("lock_wait_timeout", "innodb_lock_wait_timeout", "div_precision_increment"),
+)
+_LAST_ID = ""  # LAST_INSERT_ID() among the user variables
+
+
+def _variables(statements: Sequence[Statement]) -> str:
+    """A JSON object of the user variables that ``statements`` name: a run that goes on
+    after them is another session, and must have the same values."""
+    names = dict.fromkeys(n for s in statements for n in user_variables(s.sql))
+    pairs = [f"{quoted(n)}, @{quote(n)}" for n in names]
+    return f"JSON_OBJECT({', '.join([f"'{_LAST_ID}', LAST_INSERT_ID()", *pairs])})"
+
+
+async def _restore(conn: Connection, variables: Mapping[str, object]) -> None:
+    for name, value in variables.items():
+        if isinstance(value, str) and value.startswith("base64:type"):  # bytes, in JSON
+            value = base64.b64decode(value.split(":", 2)[2])
+        if name == _LAST_ID:
+            await conn.execute("DO LAST_INSERT_ID(?)", [value])
+        else:
+            await conn.execute(f"SET @{quote(name)} = ?", [value])
+
+
+def _only_variables(sql: str) -> bool:
+    """Whether a SET is of user variables alone."""
+    body = sql[first_token(sql) :]
+    parts = split(body[3:], ",") if body[:3].upper() == "SET" else [""]
+    return all(re.match(r"\s*@[^@]", p) for p in parts)
+
+
+async def _settings(conn: Connection) -> list[object]:
+    names = ", ".join(f"@@SESSION.{s}" for s in _SETTINGS)
+    [row] = await conn.fetch(f"SELECT DATABASE(), {names}", [])
+    return list(row)
+
+
+async def _put_back(conn: Connection, settings: Sequence[object]) -> None:
+    now = await _settings(conn)
+    if settings[0] is not None and now[0] != settings[0]:
+        await conn.execute(f"USE {quote(str(settings[0]))}", [])
+    for setting, was, value in zip(_SETTINGS, settings[1:], now[1:], strict=True):
+        if was != value:
+            await conn.execute(f"SET SESSION {setting} = ?", [was])
+
+
+def changes_rows_only(statements: Sequence[Statement]) -> bool:
+    """Whether they can run in one transaction: MySQL commits at each CREATE and DROP."""
+    starts = [(s.sql, first_token(s.sql)) for s in statements]
+    return all(_CHANGES_ROWS.match(*s) or _SESSION.match(*s) for s in starts)
 
 
 async def apply(
@@ -521,17 +698,23 @@ async def apply(
         await conn.execute(
             f"INSERT INTO {table} (name, hash, done) VALUES (?, ?, 0)", [name, _digest([])]
         )
-    [settings] = await conn.fetch(
-        f"SELECT DATABASE(), {', '.join(f'@@SESSION.{s}' for s in _SETTINGS)}", []
-    )
-    count = f"UPDATE {table} SET done = ?, hash = ? WHERE name = ?"
+    settings = await _settings(conn)
     try:
+        if stopped:
+            await _restore(conn, stopped.variables)  # a SET below may read them
         for i, statement in enumerate(statements):
             sql = statement.sql
             if i < start:
-                if _SESSION.match(sql, first_token(sql)):  # the later ones may need it
+                # The later ones may need it.
+                if _SESSION.match(sql, first_token(sql)) and not _only_variables(sql):
                     await conn.execute(sql, [])
+                if stopped and i == start - 1:
+                    await _restore(conn, stopped.variables)
                 continue
+            count = (
+                f"UPDATE {table} SET done = ?, hash = ?, "
+                f"variables = {_variables(statements[: i + 1])} WHERE name = ?"
+            )
             done: list[object] = [i + 1, _digest(statements[: i + 1]), name]
             try:
                 if _CHANGES_ROWS.match(sql, first_token(sql)):
@@ -548,15 +731,13 @@ async def apply(
                     + "Fix the cause and run migrate again: it goes on with this statement"
                 ) from exc
         await conn.execute(
-            f"UPDATE {table} SET done = NULL, hash = ?, applied_at = CURRENT_TIMESTAMP(6) "
-            "WHERE name = ?",
+            f"UPDATE {table} SET done = NULL, hash = ?, variables = NULL, "
+            "applied_at = CURRENT_TIMESTAMP(6) WHERE name = ?",
             [hash, name],
         )
     finally:
-        if settings[0] is not None:
-            await conn.execute(f"USE {quote(str(settings[0]))}", [])
-        for setting, value in zip(_SETTINGS, settings[1:], strict=True):
-            await conn.execute(f"SET SESSION {setting} = ?", [value])
+        with contextlib.suppress(ConnectionError):  # else it hides the migration's own error
+            await _put_back(conn, settings)
 
 
 class MySQLMigrations:
@@ -580,12 +761,16 @@ class MySQLMigrations:
         await conn.fetch(f"SELECT RELEASE_LOCK({_LOCK})", [])
 
     async def ensure_migrations_table(self, conn: Connection, schema: str) -> None:
+        if schema != DEFAULT_SCHEMA and not await conn.fetch(
+            "SELECT 1 FROM information_schema.SCHEMATA WHERE SCHEMA_NAME = ?", [schema]
+        ):
+            await conn.execute(f"CREATE DATABASE IF NOT EXISTS {quote(schema)}", [])
         await conn.execute(
             f"CREATE TABLE IF NOT EXISTS {history(schema)} (id int NOT NULL AUTO_INCREMENT, "
             "name varchar(255) COLLATE utf8mb4_bin NOT NULL, hash char(64) NOT NULL, "
             "applied_at timestamp(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6), "
             "done int NULL COMMENT 'statements that ran, when the migration stopped', "
-            "PRIMARY KEY (id), UNIQUE KEY name (name))",
+            "variables json NULL, PRIMARY KEY (id), UNIQUE KEY name (name))",
             [],
         )
 
@@ -598,7 +783,7 @@ class MySQLMigrations:
                 f"SELECT name, hash FROM {history(schema)} WHERE done IS NULL ORDER BY id", []
             )
         except DatabaseError as exc:
-            if exc.sqlstate in ("42S02", "42000"):  # no such table or database yet
+            if exc.sqlstate in _NO_TABLE:
                 return {}
             raise
         return {str(name): str(digest) for name, digest in rows}

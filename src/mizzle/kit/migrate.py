@@ -5,7 +5,7 @@ from __future__ import annotations
 import copy
 import logging
 from collections.abc import AsyncGenerator, Callable, Iterator, Mapping, Sequence
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from itertools import pairwise, takewhile
 from typing import cast
 
@@ -85,9 +85,12 @@ async def apply_statements(
             await apply_sqlite(conn, statements, after)
         return
     if isinstance(conn, MySQLConnection):  # no transaction: MySQL commits at each CREATE
+        from mizzle.dialects.mysql.migrations import changes_rows_only
+
         assert after is None  # mysql.migrations.apply() keeps the history
-        for s in statements:
-            await conn.execute(s.sql, [])
+        async with conn.transaction() if changes_rows_only(statements) else nullcontext():
+            for s in statements:
+                await conn.execute(s.sql, [])
         return
     batch: list[Statement] = []
     settings = [] if keep_session else await session_settings(conn)

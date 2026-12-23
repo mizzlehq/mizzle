@@ -46,12 +46,16 @@ def default_text(text: str, kind: str) -> str:
     if text.upper() == "NULL":
         return "(NULL)"
     text = re.sub("^(DATE|TIMESTAMP|TIME)(?=')", "", text)  # the word is not allowed here
+    if match := re.fullmatch(r"0x([0-9a-f]+)|x'([0-9a-f]*)'", text, re.IGNORECASE):
+        return f"(0x{match[1].lower()})" if match[1] else f"(X'{match[2].lower()}')"
     if text.startswith("'") and skip(text, 0) == len(text):
         value = unquote(text)
     elif _LITERAL.fullmatch(text):
         value = {"true": "1", "false": "0"}.get(text.lower(), text)
     else:  # b'101' is a plain value as well
         return text if re.fullmatch(r"b'[01]*'", text) else f"({text})"
+    if "\0" in value:  # not in a literal, see quoted(): what MySQL prints for the bytes
+        return f"(0x{value.encode().hex()})"
     if base.endswith(("text", "blob")) or base == "json":
         return f"({quoted(value)})"  # MySQL takes only an expression for these
     try:
@@ -128,9 +132,22 @@ def index_sql(table: TableSnap, index: IndexSnap) -> str:
     return f"{'UNIQUE ' if index['unique'] else ''}KEY {quote(index['name'])} {keys}"
 
 
-def foreign_key_sql(fk: ForeignKeySnap) -> str:
+def foreign_key_sql(table: TableSnap, fk: ForeignKeySnap) -> str:
     if fk.get("deferrable") or fk.get("not_valid"):
         raise SchemaError(f"unsupported MySQL foreign key {fk['name']}")
+    if fk["ref_schema"] == DEFAULT_SCHEMA != table["schema"]:
+        # MySQL would look for the table in the database of this one.
+        raise SchemaError(
+            f"foreign key {fk['name']}: a table in database {table['schema']} cannot point to "
+            f"{fk['ref_table']} in the database of the URL, whose name a migration does not know"
+        )
+    if "set null" in (fk["on_delete"], fk["on_update"]):
+        for name in fk["columns"]:
+            if table["columns"][name]["not_null"]:
+                raise SchemaError(
+                    f"foreign key {fk['name']}: SET NULL needs a column that can be NULL, and "
+                    f"{table['name']}.{name} cannot"
+                )
     clause = (
         f"CONSTRAINT {quote(fk['name'])} FOREIGN KEY {names_sql(fk['columns'])} REFERENCES "
         f"{table_sql(fk['ref_schema'], fk['ref_table'])} {names_sql(fk['ref_columns'])}"
@@ -207,7 +224,7 @@ def create_table(table: TableSnap, *, strict: bool = False) -> str:
     parts += keys(table).values()
     parts += [check_sql(check) for check in table["checks"].values()]
     if not strict:
-        parts += [foreign_key_sql(fk) for fk in table["foreign_keys"].values()]
+        parts += [foreign_key_sql(table, fk) for fk in table["foreign_keys"].values()]
     guard = "" if strict else "IF NOT EXISTS "
     text = f"CREATE TABLE {guard}{table_sql(table['schema'], name)} ({', '.join(parts)})"
     if collation := collate(table):

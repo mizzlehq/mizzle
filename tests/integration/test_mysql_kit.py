@@ -18,7 +18,7 @@ from mizzle.core.schema.constraints import Constraint
 from mizzle.core.snapshot import Snapshot, empty_snapshot
 from mizzle.kit.codegen import render_schema_module
 from mizzle.kit.diff import RenameKind, diff
-from mizzle.kit.dsl import to_mizzle
+from mizzle.kit.dsl import to_mizzle, to_snapshot
 from mizzle.kit.journal import MigrationsDir, parse_sql
 from mizzle.kit.migrate import apply_statements
 from mizzle.kit.snapshot import build_snapshot
@@ -32,6 +32,7 @@ dialect = my.MySQLDialect()
 
 async def fresh() -> None:
     async with await Database.connect(URL) as db, db.driver.acquire() as conn:
+        await conn.execute("SET foreign_key_checks = 0", [])  # they can point to each other
         for name in (NAME, f"{NAME}_2"):
             await conn.execute(f"DROP DATABASE IF EXISTS {name}", [])
         await conn.execute(f"CREATE DATABASE {NAME}", [])
@@ -236,6 +237,74 @@ def test_a_migration_that_stops_goes_on(project: Path) -> None:
     cli(project, "status", "--check")
 
 
+def test_a_stopped_migration_keeps_its_variables(project: Path) -> None:
+    cli(project, "init", "--dialect", "mysql")
+    path = custom(
+        project,
+        "vars",
+        "CREATE TABLE gone (n int);\n"
+        "CREATE TABLE one (id int AUTO_INCREMENT PRIMARY KEY, a varchar(9));\n"
+        "INSERT INTO one(a) VALUES ('x'), ('y');\n"
+        "SET @id = LAST_INSERT_ID(), @Text = 'it''s @no', @raw = X'00ff', @n = 1.50;\n"
+        "SET @rows = (SELECT COUNT(*) FROM gone);\n"
+        "SELECT MAX(id) FROM one INTO @top;\n"
+        "SET @old = @@sql_mode, sql_mode = 'ANSI_QUOTES';\n"
+        "DROP TABLE gone;\n"
+        "CREATE TABLE two AS SELECT @id AS id, @text AS t, HEX(@raw) AS r, @n AS n, @top AS m, "
+        "@rows AS c, LAST_INSERT_ID() AS last, nope;\n"
+        "SET sql_mode = @old;\n",
+    )
+    assert "stopped at statement 9 of 10" in cli(project, "migrate", fails=True)
+    path.write_text(path.read_text().replace(", nope", ""))
+    cli(project, "migrate")
+    [[row]] = asyncio.run(in_kit("SELECT id + 0, t, r, n = 1.5, m + 0, c + 0, last FROM two"))
+    assert row == (1, "it's @no", "00FF", 1, 2, 0, 1)
+
+
+def test_settings_end_with_their_migration(project: Path) -> None:
+    cli(project, "init", "--dialect", "mysql")
+    custom(project, "a", "SET NAMES latin1;\nCREATE TABLE one (a varchar(9));\n")
+    custom(project, "b", "INSERT INTO one VALUES ('é');\n")
+    cli(project, "migrate")
+    assert asyncio.run(in_kit("SELECT HEX(a) FROM one")) == [[("C3A9",)]]
+
+
+def test_drop_and_squash_keep_a_stopped_migration(project: Path) -> None:
+    cli(project, "init", "--dialect", "mysql")
+    (project / "db/schema.py").write_text(
+        "from mizzle import Table, check, sql\nfrom mizzle.mysql import integer\n\n\n"
+        "class A(Table, name='a'):\n    id = integer().primary_key()\n\n\n"
+        "class B(Table, name='b'):\n    id = integer().primary_key()\n\n"
+        "    @classmethod\n    def config(cls):\n        return [check('c', sql('nope > 1'))]\n"
+    )
+    cli(project, "generate")
+    assert "stopped at statement 2 of 2" in cli(project, "migrate", fails=True)
+    assert "stopped half way" in cli(project, "drop", fails=True)
+    assert "stopped half way" in cli(project, "squash", fails=True)
+    assert len(list((project / "migrations").glob("0001_*"))) == 1
+
+
+def test_a_seed_file_is_all_or_nothing(project: Path) -> None:
+    cli(project, "init", "--dialect", "mysql")
+    asyncio.run(in_kit("CREATE TABLE one (a int)"))
+    (project / "seeds").mkdir(exist_ok=True)
+    seed = project / "seeds/01.sql"
+    seed.write_text("SET @a = 1;\nINSERT INTO one VALUES (@a);\nINSERT INTO one VALUES (nope);\n")
+    cli(project, "seed", fails=True)
+    seed.write_text(seed.read_text().replace("nope", "2"))
+    cli(project, "seed")
+    assert asyncio.run(in_kit("SELECT a FROM one ORDER BY a")) == [[(1,), (2,)]]
+
+
+def test_the_history_in_a_database_of_its_own(project: Path) -> None:
+    cli(project, "init", "--dialect", "mysql")
+    config = project / "mizzle.toml"
+    config.write_text(f'migrations_schema = "{NAME}_2"\n' + config.read_text())
+    cli(project, "generate")
+    cli(project, "migrate")
+    assert asyncio.run(in_kit(f"SELECT COUNT(*) FROM {NAME}_2.__mizzle_migrations")) == [[(1,)]]
+
+
 def test_a_stopped_migration_must_stay_on_disk(project: Path) -> None:
     cli(project, "init", "--dialect", "mysql")
     path = custom(project, "bad", "CREATE TABLE one (a int);\nCREATE TABLE one (a int);\n")
@@ -315,10 +384,161 @@ async def change(db: Database, before: str, after: str) -> list[bool]:
         ("a int, b int AS (a + 1)", "a int", False),
         ("a int, b int", "a int, b int AS (a + 1)", True),
         ("a int, b int AS (a + 1) STORED", "a int, b int", False),
+        ("a int, b int AS (a + 1)", "a int, b int", True),
     ],
 )
 async def test_what_can_lose_data(db: Database, before: str, after: str, *, loses: bool) -> None:
     assert await change(db, before, after) == [loses]
+
+
+async def evolve(
+    db: Database, before: str, after: str, tables: dict[str, str] | None = None
+) -> list[str]:
+    """The SQL from one schema to the other; ``tables`` are renamed. Nothing is left to do."""
+
+    def renamed(
+        kind: RenameKind, _scope: str, removed: list[str], added: list[str]
+    ) -> dict[str, str]:
+        pairs = (tables or {}).items() if kind == "table" else ()
+        return {a: b for a, b in pairs if a in removed and b in added}
+
+    snaps: list[Snapshot] = []
+    async with db.driver.acquire() as conn:
+        for text in (after, before):
+            await conn.execute("SET foreign_key_checks = 0", [])
+            for (name,) in await conn.fetch("SHOW TABLES", []):
+                await conn.execute(f"DROP TABLE `{name}`", [])
+            await conn.execute("SET foreign_key_checks = 1", [])
+            for statement in parse_sql(text, "mysql"):
+                await conn.execute(statement.sql, [])
+            snaps.append(await dialect.introspect(conn, ["default"]))
+        new, old = snaps
+        statements = dialect.render(diff(old, new, renamed, normalized=True))
+        await apply_statements(conn, statements)
+        assert diff(await dialect.introspect(conn, ["default"]), new, normalized=True) == []
+    return [s.sql for s in statements]
+
+
+PARENT = "CREATE TABLE p (id int PRIMARY KEY);"
+
+
+@pytest.mark.parametrize(
+    "after",
+    [
+        # As MySQL names them after RENAME TABLE; with the old names; with others.
+        "CREATE TABLE b (id int PRIMARY KEY, p int, FOREIGN KEY (p) REFERENCES p (id), "
+        "CHECK (p > 0))",
+        "CREATE TABLE b (id int PRIMARY KEY, p int, KEY p (p), CONSTRAINT a_ibfk_1 "
+        "FOREIGN KEY (p) REFERENCES p (id), CONSTRAINT a_chk_1 CHECK (p > 0))",
+        "CREATE TABLE b (id int PRIMARY KEY, p int, CONSTRAINT x FOREIGN KEY (p) "
+        "REFERENCES p (id), CONSTRAINT y CHECK (p > 1))",
+    ],
+)
+async def test_rename_a_table_whose_constraints_mysql_named(db: Database, after: str) -> None:
+    before = (
+        "CREATE TABLE a (id int PRIMARY KEY, p int, FOREIGN KEY (p) REFERENCES p (id), "
+        "CHECK (p > 0))"
+    )
+    await evolve(db, PARENT + before, PARENT + after, {"a": "b"})
+
+
+async def test_rename_keeps_the_index_of_a_foreign_key(db: Database) -> None:
+    key = "id int PRIMARY KEY, p int, CONSTRAINT a_ibfk_1 FOREIGN KEY (p) REFERENCES p (id)"
+    statements = await evolve(
+        db,
+        f"{PARENT} CREATE TABLE a ({key})",
+        f"{PARENT} CREATE TABLE b ({key.replace('a_ibfk', 'b_ibfk')}, KEY a_ibfk_1 (p))",
+        {"a": "b"},
+    )
+    assert statements == ["RENAME TABLE `a` TO `b`"]
+
+
+async def test_a_check_name_moves_to_another_table(db: Database) -> None:
+    text = "CREATE TABLE a (x int{}); CREATE TABLE b (x int{})"
+    c = ", CONSTRAINT c CHECK (x > 0)"
+    await evolve(db, text.format("", c), text.format(c, ""))
+    await evolve(db, text.format(c, ""), text.format("", c))
+
+
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [
+        (
+            "x int, g int AS (x + 1), h int AS (g + 1)",
+            "x int, g int AS (x + 1) STORED, h int AS (g + 1)",
+        ),
+        ("x int, h int AS (x + 1)", "x int, g int AS (x + 1), h int AS (g + 1)"),
+        ("x int, h int AS (x + 1), g int", "x int, g int AS (x + 1) STORED, h int AS (g + 1)"),
+    ],
+)
+async def test_generated_columns_that_read_each_other(
+    db: Database, before: str, after: str
+) -> None:
+    await evolve(db, f"CREATE TABLE a ({before})", f"CREATE TABLE a ({after})")
+
+
+async def test_two_foreign_keys_share_an_index(db: Database) -> None:
+    f, g = (f"CONSTRAINT {n} FOREIGN KEY (x) REFERENCES p (id)" for n in "fg")
+    for one in (f, g):
+        both = f"{PARENT} CREATE TABLE a (x int, {f}, {g})"
+        await evolve(db, both, f"{PARENT} CREATE TABLE a (x int, {one})")
+        await evolve(db, f"{PARENT} CREATE TABLE a (x int, {one})", both)
+
+
+async def test_schemas_that_read_back(db: Database) -> None:
+    """What pull writes says the same as the database."""
+    await run(
+        db,
+        "CREATE TABLE t (a int, b int, e char(0), f varchar(0), g binary(4) NOT NULL DEFAULT 0, "
+        "h binary(3) DEFAULT 'a', i varbinary(9) DEFAULT 0xff00, KEY k ((a + 1) DESC, b))",
+    )
+    async with db.driver.acquire() as conn:
+        live = await dialect.introspect(conn, ["default"])
+        module: dict[str, object] = {}
+        exec(render_schema_module(live), module)
+        found = [t for t in module.values() if isinstance(t, type) and issubclass(t, Table)]
+        python = build_snapshot([t for t in found if t is not Table], dialect)
+        for again in (python, to_snapshot(to_mizzle(live), dialect="mysql")):
+            assert diff(live, again) == []
+            printed = await dialect.normalize_snapshot(conn, again)
+            assert diff(live, printed, normalized=True) == []
+
+
+async def test_a_key_to_the_default_database(db: Database) -> None:
+    class Parent(Table, name="parent"):
+        id = my.integer().primary_key()
+
+    class Child(Table, name="child", schema=f"{NAME}_2"):
+        id = my.integer().primary_key().references(lambda: Parent.id)
+
+    with pytest.raises(SchemaError, match="whose name a migration does not know"):
+        dialect.render(diff(empty_snapshot("mysql"), build_snapshot([Parent, Child], dialect)))
+    await run(
+        db,
+        "CREATE TABLE parent (id int PRIMARY KEY)",
+        f"CREATE DATABASE {NAME}_2",
+        f"CREATE TABLE {NAME}_2.child (id int PRIMARY KEY, CONSTRAINT k FOREIGN KEY (id) "
+        f"REFERENCES {NAME}.parent (id))",
+    )
+    async with db.driver.acquire() as conn:
+        schemas = ["default", f"{NAME}_2"]
+        live = await dialect.introspect(conn, schemas)
+        assert live["tables"][f"{NAME}_2.child"]["foreign_keys"] == {}
+        assert await dialect.skipped_objects(conn, schemas) == [
+            "foreign key k on child to the default database"
+        ]
+
+
+def test_set_null_needs_a_column_that_can_be_null() -> None:
+    class Parent(Table, name="parent"):
+        id = my.integer().primary_key()
+
+    class Child(Table, name="child"):
+        id = my.integer().primary_key()
+        up = my.integer().not_null().references(lambda: Parent.id, on_delete="set null")
+
+    with pytest.raises(SchemaError, match="SET NULL needs a column that can be NULL"):
+        dialect.render(diff(empty_snapshot("mysql"), build_snapshot([Parent, Child], dialect)))
 
 
 async def test_names_that_mysql_shares(db: Database) -> None:

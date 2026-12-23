@@ -176,6 +176,27 @@ def mentions(text: str | None, columns: Collection[str]) -> bool:
     return bool(text and wanted) and used(text or "")
 
 
+_VARIABLE = re.compile(r"@(?:([\w.$]+)|(`(?:[^`]|``)+`))")
+
+
+def user_variables(text: str) -> Iterator[str]:
+    """The names of the user variables (``@name``) in ``text``."""
+    i = 0
+    while i < len(text):
+        if (end := skip(text, i)) is not None:
+            i = end
+        elif text[i] != "@":
+            i += 1
+        elif text.startswith("@@", i):
+            i += 2
+        else:  # not the @ of an account: user@host
+            own = i == 0 or not re.match(r"[\w$'\"`]", text[i - 1])
+            match = _VARIABLE.match(text, i)
+            if own and match:
+                yield (match[1] or unquote(match[2])).lower()
+            i = match.end() if match else i + 1
+
+
 # -- migration files ---------------------------------------------------------------------
 
 

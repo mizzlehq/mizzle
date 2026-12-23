@@ -59,7 +59,9 @@ def storage_type(sql_type: str) -> str:
         return sql_type
     if base in ("timestamp", "timestamptz", "time"):
         size = size or "(6)"
-    return (_STORAGE.get(base, base) + size.replace(", ", ",").lower()).replace("(0)", "")
+    if size == "(0)" and base not in ("char", "varchar", "binary", "varbinary"):
+        size = ""
+    return _STORAGE.get(base, base) + size.replace(", ", ",").lower()
 
 
 def cast_type(sql_type: str) -> str:

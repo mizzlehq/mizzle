@@ -683,10 +683,17 @@ def cmd_squash(config: Config, args: Args) -> int:
     while f"0001_{slug}" in supersedes:  # a reused name would read as an edited migration
         n += 1
         slug = f"{base}_{n}"
+    stopped = None
     try:
         applied = _applied_now(config)
+        stopped = _stopped(config) if applied is not None else None
     except MizzleError:  # squash works offline; the warning below is best effort
         applied = None
+    if stopped:
+        raise MigrationError(
+            f"refusing to squash: {stopped} stopped half way. Fix the statement it stopped at "
+            "and run `mizzle migrate` first"
+        )
     done = [name for name in supersedes if applied and name in applied]
     if applied is not None and done and not history_complete(supersedes, applied):
         # Squashing anyway left advice that could only be followed after a git restore (B63).
@@ -973,6 +980,21 @@ def _applied_now(config: Config) -> dict[str, str] | None:
     return asyncio.run(_with_driver(config, load))
 
 
+def _stopped(config: Config) -> str | None:
+    """The migration that stopped half way on MySQL: its folder must stay until it is done."""
+    if config.dialect_name != "mysql":
+        return None
+
+    async def load(driver: Driver, _dialect: Dialect) -> str | None:
+        from mizzle.dialects.mysql.migrations import partial
+
+        async with driver.acquire() as conn:
+            found = await partial(conn, config.migrations_schema)
+        return found.name if found else None
+
+    return asyncio.run(_with_driver(config, load))
+
+
 def cmd_status(config: Config, args: Args) -> int:
     directory = MigrationsDir(config.out, config.dialect_name)
     migrations = directory.migrations()
@@ -1127,6 +1149,11 @@ def cmd_drop(config: Config, args: Args) -> int:
         # dropping it deleted the only copy of the history (C21).
         if latest.name in done or squash_adopted(latest, done):
             raise MigrationError(f"{latest.name} is already applied; write a new migration instead")
+        if _stopped(config) == latest.name:
+            raise MigrationError(
+                f"{latest.name} stopped half way, and MySQL cannot undo what ran. Fix the "
+                "statement it stopped at and run `mizzle migrate`"
+            )
     elif not args.force:
         raise MigrationError(
             f"cannot verify {latest.name} is unapplied: set {config.url_env} or pass --force"
