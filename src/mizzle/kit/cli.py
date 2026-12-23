@@ -1286,7 +1286,7 @@ def _ask_init(root: Path, args: Args, has_section: bool) -> None:
     suffix = ".py"
     if args.dialect is None:
         dialects = ("postgresql", "sqlite", "mysql")
-        options = (("PostgreSQL", ""), ("SQLite", ""), ("MySQL", "experimental"))
+        options = (("PostgreSQL", ""), ("SQLite", ""), ("MySQL", ""))
         args.dialect = dialects[prompts.choose("Which database?", options)]
     if args.schema is None:
         kinds = (("Python", "db/schema.py"), (".mizzle", "shorter; mizzle writes the Python file"))

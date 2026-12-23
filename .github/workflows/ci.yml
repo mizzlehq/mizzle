@@ -97,7 +97,7 @@ jobs:
         options: >-
           --health-cmd pg_isready --health-interval 5s --health-timeout 5s --health-retries 10
       mysql:
-        image: mysql:8.4
+        image: mysql:${{ matrix.postgres == '18' && '8.4' || '9' }}
         env:
           MYSQL_ROOT_PASSWORD: mizzle
           MYSQL_DATABASE: mizzle
@@ -158,12 +158,29 @@ jobs:
       MIZZLE_PRIMARY_RESTART_CMD: docker compose -f tests/infra/compose.yml restart primary
       # pgvector (test_vector.py)
       MIZZLE_VECTOR_URL: postgresql://mizzle:mizzle@localhost:54335/mizzle
+      # A MySQL primary with a replica (test_mysql_production.py)
+      MIZZLE_TEST_MYSQL_URL: mysql://root:mizzle@127.0.0.1:54341/mizzle
+      MIZZLE_MYSQL_REPLICA_URL: mysql://root:mizzle@127.0.0.1:54342/mizzle
+      MIZZLE_MYSQL_RESTART_CMD: docker compose -f tests/infra/compose.yml restart mysql
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
       - run: uv sync --python 3.14
       - run: docker compose -f tests/infra/compose.yml up -d --wait
-      - run: uv run pytest tests/integration/test_infra.py tests/integration/test_infra_io.py tests/integration/test_production_env.py tests/integration/test_vector.py -v
+      - run: uv run pytest tests/integration/test_infra.py tests/integration/test_infra_io.py tests/integration/test_production_env.py tests/integration/test_vector.py tests/integration/test_mysql_production.py -v
+      - name: MySQL with unusual server settings
+        env:
+          MIZZLE_TEST_MYSQL_URL: mysql://root:mizzle@127.0.0.1:54343/mizzle
+          MIZZLE_MYSQL_RESTART_CMD: docker compose -f tests/infra/compose.yml restart mysql-odd
+          MIZZLE_MYSQL_REPLICA_URL: ""
+        run: uv run pytest tests/integration/test_mysql*.py tests/integration/test_fuzz_mysql_types.py
+      - name: MySQL behind ProxySQL
+        env:
+          MIZZLE_TEST_MYSQL_URL: mysql://root:mizzle@127.0.0.1:54344/mizzle
+          MIZZLE_MYSQL_PROXY: "1"
+          MIZZLE_MYSQL_REPLICA_URL: ""
+          MIZZLE_MYSQL_RESTART_CMD: ""
+        run: uv run pytest tests/integration/test_mysql*.py -k "not (statement_cache or test_project or too_many or test_tls or small_max_allowed or test_read_only)"
       - name: examples/shop on the infra (replica, PgBouncer, pgvector, primary restart)
         working-directory: examples/shop
         env:

@@ -4,6 +4,16 @@
 
 - `mizzle init` asks for the settings in a terminal, with the arrow keys. `--yes` takes the
   defaults. It can start with a `.mizzle` file: `mizzle init --schema db/schema.mizzle`.
+- MySQL is no longer experimental. It passes the same hard tests as PostgreSQL: load, cancels,
+  deadlocks, lost connections, restarts, a replica and large values.
+- MySQL: on a server with `completion_type = CHAIN`, a write after a transaction could be lost
+  without an error.
+- MySQL: values above 32 MB work. One above `max_allowed_packet` has a clear error.
+- MySQL 9: `migrate` and the structure page of Studio failed, because MySQL 9 has no `SHA1()`.
+- MySQL works behind ProxySQL.
+- MySQL: "Too many connections" is a `ConnectionError`.
+- MySQL: `server_settings` refuses the mode `NO_BACKSLASH_ESCAPES`, which made `like()` and
+  `string_agg()` give wrong results.
 
 ## 0.4.6
 

@@ -9,7 +9,7 @@ mizzle talks to PostgreSQL 15 to 19 through asyncpg (14 still works, but CI no l
 tests it: its support ended in November 2026). [SQLite](guide/sqlite.md) supports queries,
 migrations, schema push and pull, the schema language and Studio. It manages tables
 and indexes in the main database. Views, triggers and virtual tables need custom SQL.
-[MySQL](guide/mysql.md) is experimental: queries, migrations, `.mizzle` files and Studio work.
+[MySQL](guide/mysql.md) 8.4 and later supports queries, migrations, `.mizzle` files and Studio.
 Synchronous queries are unsupported. From synchronous code, run the query in an event loop.
 
 ```python

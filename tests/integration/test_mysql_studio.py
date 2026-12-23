@@ -134,7 +134,7 @@ VALUES = {
 @pytest.mark.parametrize("kind", VALUES)
 def test_shown_value_is_the_value(c: TestClient, kind: str) -> None:
     """What the grid shows can be saved again without a change, and a filter finds it."""
-    run(c, f"CREATE TABLE items (id int PRIMARY KEY, v {kind})")
+    run(c, f"CREATE TABLE items (id int PRIMARY KEY, v {kind} NULL)")
     values = VALUES[kind]
     run(c, "".join(f"INSERT INTO items VALUES ({i}, {v});" for i, v in enumerate(values)))
     raw = "SELECT id, HEX(v), HEX(CAST(v AS CHAR)) FROM items ORDER BY id"

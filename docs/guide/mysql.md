@@ -1,12 +1,8 @@
 # MySQL
 
-!!! warning "Experimental"
-
-    MySQL support is new. Queries, relations, transactions, migrations, `push`, `pull`,
-    `.mizzle` schema files and Studio work.
-
-Mizzle supports MySQL 8.4 and later. MariaDB is a different database: connecting to it raises
-an error. The driver is an extra:
+Queries, relations, transactions, migrations, `push`, `pull`, `.mizzle` schema files and Studio
+work. Mizzle needs MySQL 8.4 or later, and is tested with 8.4 and 9.7. MariaDB is a different
+database: connecting to it raises an error. The driver is an extra:
 
 ```bash
 pip install "mizzle[mysql]"
@@ -61,6 +57,27 @@ that you do not control.
 
 Each connection uses UTC and a strict SQL mode, so a text that is too long is an error and is
 never cut.
+
+## In production
+
+[Production](../production.md) has the pool, replicas and timeouts, which work the same. For MySQL:
+
+- **Timeouts and cancels.** Mizzle ends the statement on the server with `KILL`, over a second
+  connection. Leave room for these in `max_connections`.
+- **Deadlocks.** MySQL can end a transaction, or one of two upserts that race, with a deadlock. It
+  raises `SerializationFailure`. `db.retry()` runs the work again.
+- **Large values.** A statement with more bytes than the server's `max_allowed_packet` (64 MB by
+  default) raises `DatabaseError` before it is sent.
+- **Failover.** After a lost connection, a read runs again by itself. A write raises
+  `ConnectionError`, because MySQL may have done it already.
+- **Server settings.** Mizzle sets its own `sql_mode`, time zone, character set, `autocommit` and
+  `completion_type`. `server_settings` cannot add `NO_BACKSLASH_ESCAPES`.
+
+- **ProxySQL.** It works. Mizzle sets session variables, so ProxySQL gives each connection of the
+  pool its own server connection: keep `pool_size` within the server's limit.
+
+CI runs load, cancels, deadlocks, killed and frozen connections, restarts, a replica, TLS and
+values of 50 MB, and all MySQL tests also on a server with unusual settings and behind ProxySQL.
 
 ## Column types
 
@@ -222,6 +239,8 @@ The insert returns the number that MySQL gives: 1 for a new row, and 2 for a row
 - A value of another type next to a column raises `QueryError`. MySQL itself would convert it:
   there, `name = 0` is true for every name that does not start with a digit.
 - A placeholder cannot be part of an expression in `group_by()`.
+- A float inside a `json()` column can change in its last digit, because MySQL reads JSON text that
+  way. A `double_precision()` column is exact.
 - `UNION` and `EXCEPT` treat `-0.0` and `0.0` as two values.
 - `CREATE TABLE` and other changes to the schema commit the transaction.
 

@@ -1,0 +1,8 @@
+datadir="/var/lib/proxysql"
+mysql_variables={
+  interfaces="0.0.0.0:6033"
+  monitor_username="root"
+  monitor_password="mizzle"
+}
+mysql_servers=( { address="mysql" port=3306 hostgroup=0 } )
+mysql_users=( { username="root" password="mizzle" default_hostgroup=0 } )

@@ -105,3 +105,56 @@ services:
       test: pg_isready -U mizzle -d mizzle
       interval: 2s
       retries: 30
+
+  # MySQL: a primary with a replica, and "mysql-odd" with unusual settings. Used by
+  # tests/integration/test_mysql_production.py:
+  #   MIZZLE_TEST_MYSQL_URL=mysql://root:mizzle@127.0.0.1:54341/mizzle \
+  #   MIZZLE_MYSQL_REPLICA_URL=mysql://root:mizzle@127.0.0.1:54342/mizzle \
+  #   MIZZLE_MYSQL_RESTART_CMD="docker compose -f tests/infra/compose.yml restart mysql" \
+  #   uv run pytest tests/integration/test_mysql_production.py
+  # All MySQL tests also pass with MIZZLE_TEST_MYSQL_URL on "mysql-odd" (port 54343), and with
+  # MYSQL_VERSION=9 for "docker compose up". Behind ProxySQL (port 54344) with
+  # MIZZLE_MYSQL_PROXY=1, without the tests of what the proxy does itself.
+  mysql:
+    image: mysql:${MYSQL_VERSION:-8.4}
+    environment: &mysql-login
+      MYSQL_ROOT_PASSWORD: mizzle
+      MYSQL_DATABASE: mizzle
+    command: >-
+      --server-id=1 --gtid-mode=ON --enforce-gtid-consistency=ON
+      --sync-binlog=0 --innodb-flush-log-at-trx-commit=2
+    ports: ["54341:3306"]
+    healthcheck: &mysql-ready
+      test: mysqladmin ping -h 127.0.0.1 -pmizzle
+      interval: 2s
+      retries: 60
+
+  mysql-replica:
+    image: mysql:${MYSQL_VERSION:-8.4}
+    environment: *mysql-login
+    command: --server-id=2 --gtid-mode=ON --enforce-gtid-consistency=ON
+    volumes:
+      - ./mysql-replica-init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    depends_on:
+      mysql: { condition: service_healthy }
+    ports: ["54342:3306"]
+    healthcheck: *mysql-ready
+
+  mysql-odd:
+    image: mysql:${MYSQL_VERSION:-8.4}
+    environment: *mysql-login
+    command: >-
+      --default-time-zone=+05:45 --sql-mode=ANSI_QUOTES,PIPES_AS_CONCAT,PAD_CHAR_TO_FULL_LENGTH,NO_BACKSLASH_ESCAPES
+      --transaction-isolation=READ-COMMITTED --autocommit=0 --completion-type=CHAIN
+      --lower-case-table-names=1 --div-precision-increment=0 --group-concat-max-len=4
+      --explicit-defaults-for-timestamp=OFF --sync-binlog=0 --innodb-flush-log-at-trx-commit=2
+    ports: ["54343:3306"]
+    healthcheck: *mysql-ready
+
+  proxysql:
+    image: proxysql/proxysql:latest@sha256:0c4a5876d33f1f0695c5f22f361ac6adee46b1c274e80919e85c39a09ef4d5e8  # 3.1.14
+    volumes:
+      - ./proxysql.cnf:/etc/proxysql.cnf:ro
+    depends_on:
+      mysql: { condition: service_healthy }
+    ports: ["54344:6033"]

@@ -73,10 +73,20 @@ infra() {
     MIZZLE_RESTART_CMD="docker compose -f tests/infra/compose.yml restart odd" \
     MIZZLE_PRIMARY_RESTART_CMD="docker compose -f tests/infra/compose.yml restart primary" \
     MIZZLE_VECTOR_URL=$P:54335/mizzle
+  local M=mysql://root:mizzle@127.0.0.1
+  export MIZZLE_TEST_MYSQL_URL=$M:54341/mizzle MIZZLE_MYSQL_REPLICA_URL=$M:54342/mizzle \
+    MIZZLE_MYSQL_RESTART_CMD="docker compose -f tests/infra/compose.yml restart mysql"
   uv sync -q --python 3.14 &&
     docker compose -f tests/infra/compose.yml up -d --wait &&
     uv run pytest -q tests/integration/test_infra.py tests/integration/test_infra_io.py \
-      tests/integration/test_production_env.py tests/integration/test_vector.py || return 1
+      tests/integration/test_production_env.py tests/integration/test_vector.py \
+      tests/integration/test_mysql_production.py &&
+    MIZZLE_TEST_MYSQL_URL=$M:54343/mizzle MIZZLE_MYSQL_REPLICA_URL="" \
+      MIZZLE_MYSQL_RESTART_CMD="docker compose -f tests/infra/compose.yml restart mysql-odd" \
+      uv run pytest -q tests/integration/test_mysql*.py &&
+    MIZZLE_TEST_MYSQL_URL=$M:54344/mizzle MIZZLE_MYSQL_REPLICA_URL="" MIZZLE_MYSQL_RESTART_CMD="" \
+      MIZZLE_MYSQL_PROXY=1 uv run pytest -q tests/integration/test_mysql*.py \
+      -k "not (statement_cache or test_project or too_many or test_tls or small_max_allowed or test_read_only)" || return 1
   cd examples/shop && unset UV_PROJECT_ENVIRONMENT &&
     export SHOP_RESTART_CMD="docker compose -f ../../tests/infra/compose.yml restart primary" &&
     uv sync -q && uv run basedpyright &&

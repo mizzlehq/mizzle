@@ -795,5 +795,6 @@ class MySQLMigrations:
         return f"DELETE FROM {history(schema)} WHERE name = ?", [name]
 
 
-# User locks are of the whole server, and their names are short.
-_LOCK = "CONCAT('mizzle:', SHA1(DATABASE()))"
+# User locks are of the whole server, and their names have at most 64 characters. MySQL 9 has no
+# SHA1().
+_LOCK = "CONCAT('mizzle:', LEFT(SHA2(DATABASE(), 256), 40))"

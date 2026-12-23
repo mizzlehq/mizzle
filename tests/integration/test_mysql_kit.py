@@ -89,7 +89,7 @@ def test_project(project: Path) -> None:
     assert "CREATE TABLE `users`" in cli(project, "migrate", "--dry-run")
     cli(project, "migrate")
     assert "up to date" in cli(project, "migrate")
-    assert "MySQL 8" in cli(project, "doctor")
+    assert "database:    MySQL " in cli(project, "doctor")
     assert "up to date" in cli(project, "push", "--force")
     asyncio.run(in_kit("INSERT INTO users(email, name) VALUES ('user@example.org', 'Ann')"))
     path.write_text(
@@ -211,6 +211,7 @@ def test_a_migration_that_stops_goes_on(project: Path) -> None:
     cli(project, "init", "--dialect", "mysql")
     cli(project, "generate")
     cli(project, "migrate")
+    [before] = asyncio.run(in_kit("SELECT @@GLOBAL.sql_mode"))
     path = custom(
         project,
         "more",
@@ -232,7 +233,7 @@ def test_a_migration_that_stops_goes_on(project: Path) -> None:
         in_kit("SELECT a FROM one ORDER BY a", "SELECT a FROM two", "SELECT @@GLOBAL.sql_mode")
     )
     assert ones == [(1,), (3,)]
-    assert "ANSI" not in str(mode)
+    assert mode == before
     assert "up to date" in cli(project, "migrate")
     cli(project, "status", "--check")
 

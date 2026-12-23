@@ -65,6 +65,8 @@ SQL_MODE: Final = (
 _SETUP: Final = (
     # A reset connection has the server's character set, which can be another one.
     f"SET NAMES utf8mb4, SESSION sql_mode = '{SQL_MODE}', time_zone = '+00:00', autocommit = 1, "
+    # CHAIN starts a transaction after each COMMIT: later writes were rolled back unseen.
+    "completion_type = 'NO_CHAIN', "
     "collation_connection = IF(@@character_set_database = 'utf8mb4', "
     "@@collation_database, 'utf8mb4_0900_ai_ci'), "
     # 1.0 / 3 had 5 digits, and GROUP_CONCAT() cut its text after 1024 bytes.
@@ -79,16 +81,17 @@ _ISOLATION: dict[IsolationLevel, str] = {
 
 _IN_TRANSACTION = 1  # SERVER_STATUS_IN_TRANS
 _RESET_CONNECTION = 0x1F  # COM_RESET_CONNECTION
-_SET_OPTION = 0x1B  # COM_SET_OPTION
-_ONE_STATEMENT = b"\1\0"  # MYSQL_OPTION_MULTI_STATEMENTS_OFF
 _UNPREPARABLE = 1295  # "not supported in the prepared statement protocol yet"
 _REPREPARE = 1615  # a table changed too often while the statement was prepared again
 
 _CONNECTION_ERRORS = frozenset(
     [
         0,  # asyncmy: not connected
+        1040,  # too many connections
         1053,  # server shutdown in progress
         1152,  # aborted connection
+        1203,  # too many connections of this user
+        1226,  # max_user_connections, or another limit of this user
         1927,  # connection was killed
         2003,  # cannot connect
         2006,  # server has gone away
@@ -165,7 +168,12 @@ class _Raw(Protocol):
     """What is used of ``asyncmy.Connection``."""
 
     server_status: int
+    _next_seq_id: int
+    _client_flag: int
+    write_packet: Callable[[bytes], None]
 
+    async def connect(self) -> None: ...
+    def _write_bytes(self, data: bytes) -> None: ...
     @property
     def connected(self) -> bool: ...
     @property
@@ -179,7 +187,6 @@ class _Raw(Protocol):
     def cursor(self, cursor: object = None) -> _Cursor: ...
     async def _execute_command(self, command: int, sql: bytes) -> None: ...
     async def _read_ok_packet(self) -> object: ...
-    async def read_packet(self) -> object: ...
 
 
 @dataclass(frozen=True)
@@ -200,11 +207,35 @@ def _hidden(message: str) -> str:
         before = message[: match.start()].rstrip().lower()
         return (
             match[0]
-            if before.endswith(("column", "constraint", "key", "field"))
+            if before.endswith(("column", "constraint", "key", "field", "variable"))
             else "(value hidden)"
         )
 
     return _QUOTED.sub(quoted, message)
+
+
+def _size(values: Sequence[object]) -> int:
+    """The bytes of the texts and binary values."""
+    return sum(
+        [
+            len(v) if not isinstance(v, str) or v.isascii() else len(v.encode(errors="replace"))
+            for v in values
+            if isinstance(v, str | bytes | bytearray)
+        ]
+    )
+
+
+def _write_whole_messages(raw: _Raw) -> None:
+    """asyncmy ends a message after each full packet, so one with two or more of them (32 MB)
+    broke. Its caller passes one packet at a time, and an empty one when the last is full."""
+
+    def write_packet(payload: bytes) -> None:
+        number = raw._next_seq_id  # pyright: ignore[reportPrivateUsage]
+        raw._write_bytes(len(payload).to_bytes(3, "little") + bytes((number,)))  # pyright: ignore[reportPrivateUsage]
+        raw._write_bytes(payload)  # pyright: ignore[reportPrivateUsage]
+        raw._next_seq_id = (number + 1) & 0xFF  # pyright: ignore[reportPrivateUsage]
+
+    raw.write_packet = write_packet
 
 
 def _from_server(exc: Exception) -> bool:
@@ -320,6 +351,7 @@ class PooledConnection:
         self._statements: OrderedDict[str, _Prepared] = OrderedDict()
         self._queries = 0
         self._thread = raw.thread_id()
+        self._largest = 2**30  # max_allowed_packet, once the session is prepared
         # A statement was cancelled while the server still ran it.
         self.cancelled = False
         # The rows of an open stream(), and who reads from them or ends them.
@@ -368,8 +400,19 @@ class PooledConnection:
                 await self.prepare_session()
             self.dirty = False
 
+    async def check_version(self) -> None:
+        try:
+            check_server(self.raw.get_server_info())
+        except DbConnectionError:  # ProxySQL greets with a version of its own
+            [[version]] = (await self._send_text("SELECT VERSION()")).rows
+            check_server(str(version))
+
     async def prepare_session(self) -> None:
         await self.send(_SETUP, ())
+        answer = await self._send_text("SELECT @@max_allowed_packet, CONNECTION_ID()")
+        [[largest, thread]] = answer.rows
+        self._largest = cast(int, largest)
+        self.target.proxied |= thread != self._thread
         for name, value in self.settings.items():
             number = re.fullmatch(r"-?\d{1,18}", value)
             await self.send(f"SET SESSION `{name}` = ?", (int(value) if number else value,))
@@ -429,6 +472,14 @@ class PooledConnection:
         from asyncmy import errors
 
         values = tuple([_sent(v) for v in params])
+        # The server would close the connection while the values are still on their way. Each
+        # value also has its length and its type in the message, and the statement a header.
+        if (size := _size(values) + 5 * len(values) + 32) > self._largest:
+            raise DatabaseError(
+                f"the values of the statement have {size:,} bytes, more than max_allowed_packet "
+                f"of the server ({self._largest:,}): send fewer rows at a time, or raise it",
+                sql=sql,
+            )
         self._queries += 1
         try:
             return await self._send(sql, values)
@@ -457,6 +508,10 @@ class PooledConnection:
     async def _send(self, sql: str, values: tuple[object, ...]) -> Answer:
         from asyncmy import errors
 
+        if values and self.target.proxied:
+            # ProxySQL gives all its clients one prepared statement for one text, with the types
+            # of the first client's values (see _Prepared).
+            sql = f"/* {' '.join(k.__name__ if (k := _kind(v)) else '-' for v in values)} */ {sql}"
         again = True
         while True:
             prepared = self._statements.pop(sql, None)
@@ -850,6 +905,7 @@ class Target:
             "autocommit": None,
             "charset": "utf8mb4",
         }
+        self.proxied = False  # the server knows a connection under another number
         self._opening: set[asyncio.Task[_Raw]] = set()
         self._tls = None if options.get("socket") else self._context(options)
 
@@ -870,24 +926,25 @@ class Target:
     async def open(self) -> _Raw:
         """A new connection, without its session settings."""
         try:
-            import asyncmy
             from asyncmy import errors
+            from asyncmy.connection import Connection as Link
             from asyncmy.constants import CLIENT
         except ImportError:
             raise MizzleError('MySQL needs a driver: pip install "mizzle[mysql]"') from None
 
         async def start(tls: ssl.SSLContext | None) -> _Raw:
             # FOUND_ROWS: an UPDATE counts the rows it matched, not only those it changed.
-            link = asyncmy.connect(  # pyright: ignore[reportUnknownMemberType]
+            link = Link(  # type: ignore[no-untyped-call]
                 **self._arguments,  # pyright: ignore[reportArgumentType]
                 ssl=tls,
                 client_flag=CLIENT.FOUND_ROWS,
             )
-            raw = cast(_Raw, cast(object, await link))
+            raw = cast(_Raw, cast(object, link))
             # asyncmy lets one text hold many statements. Studio's read-only console sees one
             # SELECT in "SELECT /*!80000 '*/ ' */ ; COMMIT; DELETE ...; SELECT ' '".
-            await raw._execute_command(_SET_OPTION, _ONE_STATEMENT)  # pyright: ignore[reportPrivateUsage]
-            await raw.read_packet()
+            raw._client_flag &= ~CLIENT.MULTI_STATEMENTS  # pyright: ignore[reportPrivateUsage]
+            await raw.connect()
+            _write_whole_messages(raw)
             return raw
 
         async def connect() -> _Raw:
@@ -1031,17 +1088,22 @@ class MySQLDriver:
         for name in settings:
             if not re.fullmatch(r"\w+", name):
                 raise QueryError(f"server_settings: {name!r} is not the name of a variable")
+            if "NO_BACKSLASH_ESCAPES" in settings[name].upper():
+                raise QueryError(
+                    "server_settings: mizzle's SQL needs a sql_mode without NO_BACKSLASH_ESCAPES: "
+                    "like() and texts with a backslash would mean something else"
+                )
 
         async def open_pooled() -> PooledConnection:
             conn = PooledConnection(
                 await target.open(), target, statement_cache_size, query_timeout
             )
             try:
-                check_server(conn.raw.get_server_info())
                 conn.reset_mode = reset_connections
                 conn.on_connect = on_connect
                 conn.settings = settings
                 async with asyncio.timeout(_ON_CONNECT_TIMEOUT):
+                    await conn.check_version()
                     await conn.prepare_session()
             except TimeoutError:
                 conn.terminate()

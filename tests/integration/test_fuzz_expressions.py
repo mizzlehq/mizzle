@@ -53,15 +53,24 @@ from mizzle import (
     row_number,
     rows_between,
     similar_to,
+    sql,
     sum_,
     upper,
 )
 from mizzle import sqlite as lite
 from mizzle.core.query.select import Compound, Select
 from mizzle.core.sql.functions import Case
-from mizzle.core.sql.nodes import Expr
+from mizzle.core.sql.nodes import Expr, Raw
 from mizzle.pg import date, integer, interval, serial, text, timestamp
-from tests.integration.fuzz_db import BACKENDS, backend_url, empty, is_postgres, is_sqlite, run_ddl
+from tests.integration.fuzz_db import (
+    BACKENDS,
+    backend_url,
+    empty,
+    is_mysql,
+    is_postgres,
+    is_sqlite,
+    run_ddl,
+)
 from tests.integration.fuzz_db import nulls_first as nulls_go_first
 from tests.integration.test_fuzz_queries import cmp, sql_and, sql_not, sql_or, sql_similar
 
@@ -113,7 +122,7 @@ class Row(TypedDict):
     iv: datetime.timedelta | None
 
 
-type NewRow = dict[str, int | str | datetime.date | datetime.timedelta | None]
+type NewRow = dict[str, int | str | datetime.date | datetime.timedelta | Raw | None]
 type Truth = bool | None  # SQL three-valued logic: None is UNKNOWN
 type Int = Expr[int | None]
 type Str = Expr[str | None]
@@ -469,6 +478,17 @@ async def load(db: Database, rows: list[NewRow]) -> list[Row]:
         return []
     if is_sqlite(db):  # it has no interval columns
         rows = [{**row, "iv": None} for row in rows]
+    if is_mysql(db):
+        micro = datetime.timedelta(microseconds=1)
+        rows = [
+            {
+                **row,
+                "iv": sql("{}", iv // micro)
+                if isinstance(iv := row["iv"], datetime.timedelta)
+                else None,
+            }
+            for row in rows
+        ]
     table = LiteItems if is_sqlite(db) else Items
     inserted = await db.insert(table).values(rows).returning()
     return [

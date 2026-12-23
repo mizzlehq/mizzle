@@ -29,6 +29,7 @@ jobs:
           - migrations
           - mixed_types
           - mysql_migrations
+          - mysql_types
           - queries
           - sqlite_migrations
           - types
