@@ -61,7 +61,7 @@ class Users(Table, name="users"):
 '''
 
 
-def _module_name(schema_file: Path, root: Path) -> str:
+def module_name(schema_file: Path, root: Path) -> str:
     """``app/db/schema.py`` -> ``app.db.schema`` (must be importable from the project root)."""
     if schema_file.suffix != ".py":
         raise MigrationError(f"--schema must be a .py file, got {schema_file}")
@@ -93,6 +93,20 @@ def _toml_settings(module: str, out: str, url_env: str) -> str:
     )
 
 
+def check_new(root: Path, force: bool) -> bool:
+    """Refuse a project that has a config, unless ``force``. Whether the config is in
+    pyproject.toml."""
+    own = root / "mizzle.toml"
+    pyproject = root / "pyproject.toml"
+    has_tool_section = pyproject.exists() and "mizzle" in cast(
+        "dict[str, object]", load_toml(pyproject).get("tool", {})
+    )
+    if (own.exists() or has_tool_section) and not force:
+        where = own.name if own.exists() else "pyproject.toml [tool.mizzle]"
+        raise MigrationError(f"mizzle is already set up ({where}); pass --force to replace it")
+    return has_tool_section
+
+
 def init_project(
     root: Path,
     *,
@@ -110,7 +124,7 @@ def init_project(
     done: list[str] = []
     if not schema_file.is_absolute():
         schema_file = root / schema_file
-    module = _module_name(schema_file, root)
+    module = module_name(schema_file, root)
     settings = _toml_settings(module, out, url_env)
 
     starter = STARTER_SCHEMA
@@ -122,12 +136,7 @@ def init_project(
         starter = MYSQL_STARTER
     own = root / "mizzle.toml"
     pyproject = root / "pyproject.toml"
-    has_tool_section = pyproject.exists() and "mizzle" in cast(
-        "dict[str, object]", load_toml(pyproject).get("tool", {})
-    )
-    if (own.exists() or has_tool_section) and not force:
-        where = own.name if own.exists() else "pyproject.toml [tool.mizzle]"
-        raise MigrationError(f"mizzle is already set up ({where}); pass --force to replace it")
+    has_tool_section = check_new(root, force)
 
     if in_pyproject:
         if has_tool_section:

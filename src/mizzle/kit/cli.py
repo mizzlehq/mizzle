@@ -10,6 +10,7 @@ import hashlib
 import importlib
 import json
 import os
+import re
 import sys
 import uuid
 from collections.abc import Awaitable, Callable, Sequence
@@ -25,7 +26,7 @@ from mizzle.dialects.base import Connection, Dialect, Driver
 from mizzle.kit.codegen import render_schema_module, render_types_module
 from mizzle.kit.config import Config, load_config
 from mizzle.kit.diff import RenameKind, RenameResolver, StrictRenames, diff, no_renames
-from mizzle.kit.init import init_project
+from mizzle.kit.init import check_new, init_project, module_name
 from mizzle.kit.journal import (
     BASELINE,
     CUSTOM_HEADER,
@@ -96,9 +97,10 @@ class Args(Protocol):
     token: str | None
     download_ui: bool
     ui_path: str | None
-    schema: str
-    url_env: str
+    schema: str | None
+    url_env: str | None
     pyproject: bool
+    yes: bool
 
 
 def _interactive() -> bool:
@@ -1254,13 +1256,76 @@ def cmd_lsp(_args: Args) -> int:
     return serve(sys.stdin.buffer, sys.stdout.buffer)
 
 
+INIT_SCHEMA = "db/schema.py"
+INIT_URL = "DATABASE_URL"
+
+
+def _ask_init(root: Path, args: Args, has_section: bool) -> None:
+    """Ask for each setting that no option gives. Enter takes the default."""
+
+    def ask(question: str, default: str, problem: Callable[[str], str | None]) -> str:
+        while True:
+            try:
+                answer = input(f"{question} [{default}]: ").strip() or default
+            except EOFError:  # Ctrl-D: write nothing
+                print()
+                raise KeyboardInterrupt from None
+            if (wrong := problem(answer)) is None:
+                return answer
+            print(f"  {wrong}")
+
+    def bad_schema(answer: str) -> str | None:
+        try:
+            module_name(root / answer, root)
+        except MigrationError as exc:
+            return str(exc).removeprefix("--")
+        return None
+
+    def bad_folder(answer: str) -> str | None:
+        path = root / answer
+        return f"{answer} is a file" if path.exists() and not path.is_dir() else None
+
+    def bad_variable(answer: str) -> str | None:
+        # The answer is not printed: it can be a URL with a password.
+        if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", answer):
+            return None
+        return "enter the name of the variable, such as DATABASE_URL, not the URL"
+
+    if args.dialect is None:
+        names = {"1": "postgresql", "2": "sqlite", "3": "mysql"}
+        print("Database:\n  1. PostgreSQL\n  2. SQLite\n  3. MySQL (experimental)")
+        choice = ask(
+            "Choose",
+            "1",
+            lambda a: None if a.lower() in {*names, *names.values()} else "enter 1, 2 or 3",
+        ).lower()
+        args.dialect = names.get(choice, choice)
+    if args.schema is None:
+        args.schema = ask("Schema file", INIT_SCHEMA, bad_schema)
+    if args.out is None:
+        args.out = ask("Migrations folder", "migrations", bad_folder)
+    if args.url_env is None:
+        args.url_env = ask("Environment variable with the database URL", INIT_URL, bad_variable)
+    if not args.pyproject and not has_section and (root / "pyproject.toml").exists():
+        where = {"1": "mizzle.toml", "2": "pyproject.toml"}
+        print("Settings file:\n  1. mizzle.toml\n  2. pyproject.toml")
+        choice = ask(
+            "Choose", "1", lambda a: None if a in {*where, *where.values()} else "enter 1 or 2"
+        )
+        args.pyproject = where.get(choice, choice) == "pyproject.toml"
+    print()
+
+
 def cmd_init(args: Args) -> int:
     root = Path.cwd()
+    if _interactive() and not args.yes:
+        _ask_init(root, args, check_new(root, args.force))
+    url_env = args.url_env or INIT_URL
     for line in init_project(
         root,
-        schema_file=Path(args.schema),
+        schema_file=Path(args.schema or INIT_SCHEMA),
         out=args.out or "migrations",
-        url_env=args.url_env,
+        url_env=url_env,
         dialect=args.dialect or "postgresql",
         in_pyproject=args.pyproject,
         force=args.force,
@@ -1271,7 +1336,7 @@ def cmd_init(args: Args) -> int:
         "mysql": "mysql://user:password@localhost:3306/db",
     }.get(args.dialect or "", "postgresql://user:password@localhost:5432/db")
     print(
-        f"\nNext:\n  export {args.url_env}={example}\n"
+        f"\nNext:\n  export {url_env}={example}\n"
         "  mizzle generate   # write the first migration from your schema\n"
         "  mizzle migrate    # apply it"
     )
@@ -1319,11 +1384,12 @@ def _parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("init", help="set up mizzle in this project")
     p.add_argument("--dialect", choices=("postgresql", "sqlite", "mysql"))
-    p.add_argument("--schema", default="db/schema.py", help="schema module file to create")
-    p.add_argument("--out", default="migrations", help="migrations folder")
-    p.add_argument("--url-env", default="DATABASE_URL", help="env var with the database URL")
+    p.add_argument("--schema", help=f"schema module file to create ({INIT_SCHEMA})")
+    p.add_argument("--out", help="migrations folder (migrations)")
+    p.add_argument("--url-env", help=f"env var with the database URL ({INIT_URL})")
     p.add_argument("--pyproject", action="store_true", help="use [tool.mizzle] in pyproject.toml")
     p.add_argument("--force", action="store_true", help="replace an existing mizzle.toml")
+    p.add_argument("--yes", "-y", action="store_true", help="ask nothing, use the defaults")
     p.set_defaults(func=None)
 
     p = sub.add_parser("generate", help="write a migration from schema changes")

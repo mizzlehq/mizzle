@@ -388,6 +388,71 @@ def test_init_in_pyproject(tmp_path: Path) -> None:
     assert '[project]\nname = "x"\n' in (tmp_path / "pyproject.toml").read_text()
 
 
+def _answers(monkeypatch: pytest.MonkeyPatch, *answers: str) -> list[str]:
+    from mizzle.kit import cli
+
+    left = list(answers)
+
+    def answer(_prompt: str) -> str:
+        if not left:
+            raise EOFError
+        return left.pop(0)
+
+    monkeypatch.setattr(cli, "_interactive", lambda: True)
+    monkeypatch.setattr("builtins.input", answer)
+    return left
+
+
+def test_init_asks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from mizzle.kit.cli import main
+
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "pyproject.toml").write_text('[project]\nname = "x"\n')
+    (tmp_path / "taken").write_text("")
+    left = _answers(
+        monkeypatch,
+        *("5", "SQLite", "my-app/schema.py", "app/schema.py", "taken", "moves"),
+        *("postgresql://u:secret@h/d", "APP_DB", "2"),
+    )
+    assert main(["init"]) == 0
+    out = capsys.readouterr().out
+    assert left == [] and "secret" not in out and "export APP_DB=sqlite:///app.db" in out
+    config = load_config(cwd=tmp_path)
+    assert (config.dialect().name, config.schema) == ("sqlite", ["app.schema"])
+    assert (config.out, config.url_env) == (tmp_path / "moves", "APP_DB")
+    assert "mizzle.sqlite" in (tmp_path / "app/schema.py").read_text()
+    assert not (tmp_path / "mizzle.toml").exists()
+    assert main(["init"]) == 1  # set up already: it says so before it asks
+    assert "already set up" in capsys.readouterr().err
+
+
+def test_init_asks_only_what_no_option_gives(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from mizzle.kit.cli import main
+
+    monkeypatch.chdir(tmp_path)
+    left = _answers(monkeypatch, "", "")  # Enter: the default
+    assert main(["init", "--dialect", "mysql", "--out", "moves"]) == 0
+    config = load_config(cwd=tmp_path)
+    assert left == [] and config.dialect().name == "mysql" and config.schema == ["db.schema"]
+    assert main(["init", "--yes", "--force"]) == 0  # no answers are left
+    assert load_config(cwd=tmp_path).dialect().name == "postgresql"
+
+
+def test_init_writes_nothing_when_it_is_stopped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from mizzle.kit.cli import main
+
+    monkeypatch.chdir(tmp_path)
+    _answers(monkeypatch, "1")
+    assert main(["init"]) == 130
+    assert list(tmp_path.iterdir()) == []
+
+
 def test_init_rejects_bad_schema_paths(tmp_path: Path) -> None:
     from mizzle.kit.init import init_project
 

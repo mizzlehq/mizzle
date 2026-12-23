@@ -35,7 +35,7 @@ SQL statement, typed all the way down.
 
 ## Ecosystem
 
-Start with `mizzle init --dialect sqlite` for SQLite or `mizzle init` for PostgreSQL.
+Start with `mizzle init`: it asks which database you use.
 
 **mizzle CLI** generates SQL migrations from your schema, applies them safely (even with
 many app servers starting at once), pushes changes straight to a dev database, and pulls an
@@ -55,7 +55,7 @@ turns it into the Python module, so queries stay typed.
 
 ```bash
 pip install mizzle
-mizzle init        # creates mizzle.toml, db/schema.py and migrations/
+mizzle init        # asks a few questions, then creates mizzle.toml, db/schema.py and migrations/
 ```
 
 ```python

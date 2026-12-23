@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- `mizzle init` asks for the settings in a terminal. `--yes` takes the defaults.
+
 ## 0.4.6
 
 - MySQL 8.4 and later, experimental: queries, relations, transactions, migrations, `push`,

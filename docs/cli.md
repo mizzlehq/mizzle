@@ -24,6 +24,17 @@ Run `mizzle <command> --help` for all options. Every command reads `mizzle.toml`
 | `mizzle lsp` | The `.mizzle` language server; an editor starts it. |
 | `mizzle studio` | Browse and edit data in the browser. |
 
+## init
+
+In a terminal, `mizzle init` asks for each setting that no option gives. It asks nothing in a
+script or in CI, or with `--yes`.
+
+```bash
+mizzle init                                       # asks
+mizzle init --yes                                 # PostgreSQL and the defaults
+mizzle init --dialect sqlite --schema app/schema.py --out migrations --url-env DATABASE_URL
+```
+
 ## generate
 
 ```bash
