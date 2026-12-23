@@ -23,6 +23,7 @@ from mizzle.core.errors import DatabaseError, DataLossBlocked, MigrationError, M
 from mizzle.core.snapshot import Snapshot, empty_snapshot
 from mizzle.core.steps import CreateTable, Step
 from mizzle.dialects.base import Connection, Dialect, Driver
+from mizzle.kit import prompts
 from mizzle.kit.codegen import render_schema_module, render_types_module
 from mizzle.kit.config import Config, load_config
 from mizzle.kit.diff import RenameKind, RenameResolver, StrictRenames, diff, no_renames
@@ -1263,17 +1264,6 @@ INIT_URL = "DATABASE_URL"
 def _ask_init(root: Path, args: Args, has_section: bool) -> None:
     """Ask for each setting that no option gives. Enter takes the default."""
 
-    def ask(question: str, default: str, problem: Callable[[str], str | None]) -> str:
-        while True:
-            try:
-                answer = input(f"{question} [{default}]: ").strip() or default
-            except EOFError:  # Ctrl-D: write nothing
-                print()
-                raise KeyboardInterrupt from None
-            if (wrong := problem(answer)) is None:
-                return answer
-            print(f"  {wrong}")
-
     def bad_schema(answer: str) -> str | None:
         try:
             module_name(root / answer, root)
@@ -1292,36 +1282,29 @@ def _ask_init(root: Path, args: Args, has_section: bool) -> None:
         return "enter the name of the variable, such as DATABASE_URL, not the URL"
 
     if args.dialect is None:
-        names = {"1": "postgresql", "2": "sqlite", "3": "mysql"}
-        print("Database:\n  1. PostgreSQL\n  2. SQLite\n  3. MySQL (experimental)")
-        choice = ask(
-            "Choose",
-            "1",
-            lambda a: None if a.lower() in {*names, *names.values()} else "enter 1, 2 or 3",
-        ).lower()
-        args.dialect = names.get(choice, choice)
+        dialects = ("postgresql", "sqlite", "mysql")
+        options = (("PostgreSQL", ""), ("SQLite", ""), ("MySQL", "experimental"))
+        args.dialect = dialects[prompts.choose("Which database?", options)]
     if args.schema is None:
-        args.schema = ask("Schema file", INIT_SCHEMA, bad_schema)
+        args.schema = prompts.ask("Schema file", INIT_SCHEMA, bad_schema)
     if args.out is None:
-        args.out = ask("Migrations folder", "migrations", bad_folder)
+        args.out = prompts.ask("Migrations folder", "migrations", bad_folder)
     if args.url_env is None:
-        args.url_env = ask("Environment variable with the database URL", INIT_URL, bad_variable)
+        args.url_env = prompts.ask("Variable with the database URL", INIT_URL, bad_variable)
     if not args.pyproject and not has_section and (root / "pyproject.toml").exists():
-        where = {"1": "mizzle.toml", "2": "pyproject.toml"}
-        print("Settings file:\n  1. mizzle.toml\n  2. pyproject.toml")
-        choice = ask(
-            "Choose", "1", lambda a: None if a in {*where, *where.values()} else "enter 1 or 2"
-        )
-        args.pyproject = where.get(choice, choice) == "pyproject.toml"
-    print()
+        files = (("mizzle.toml", ""), ("pyproject.toml", ""))
+        args.pyproject = prompts.choose("Where do the settings go?", files) == 1
 
 
 def cmd_init(args: Args) -> int:
     root = Path.cwd()
-    if _interactive() and not args.yes:
-        _ask_init(root, args, check_new(root, args.force))
+    asks = _interactive() and not args.yes
+    if asks:
+        has_section = check_new(root, args.force)  # before the questions
+        prompts.intro("mizzle")
+        _ask_init(root, args, has_section)
     url_env = args.url_env or INIT_URL
-    for line in init_project(
+    lines = init_project(
         root,
         schema_file=Path(args.schema or INIT_SCHEMA),
         out=args.out or "migrations",
@@ -1329,17 +1312,21 @@ def cmd_init(args: Args) -> int:
         dialect=args.dialect or "postgresql",
         in_pyproject=args.pyproject,
         force=args.force,
-    ):
-        print(f"  {line}")
+    )
     example = {
         "sqlite": "sqlite:///app.db",
         "mysql": "mysql://user:password@localhost:3306/db",
     }.get(args.dialect or "", "postgresql://user:password@localhost:5432/db")
-    print(
-        f"\nNext:\n  export {url_env}={example}\n"
-        "  mizzle generate   # write the first migration from your schema\n"
-        "  mizzle migrate    # apply it"
+    steps = (
+        f"export {url_env}={example}",
+        "mizzle generate   # write the first migration from your schema",
+        "mizzle migrate    # apply it",
     )
+    if asks:
+        prompts.done(lines)
+        prompts.outro("Next", steps)
+    else:
+        print("\n".join([*(f"  {line}" for line in lines), "\nNext:", *(f"  {s}" for s in steps)]))
     return 0
 
 

@@ -2,7 +2,8 @@
 
 ## Unreleased
 
-- `mizzle init` asks for the settings in a terminal. `--yes` takes the defaults.
+- `mizzle init` asks for the settings in a terminal, with the arrow keys. `--yes` takes the
+  defaults.
 
 ## 0.4.6
 
