@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- MySQL: an integer divided by `nullif()` of an integer and a float is a float. It was a
+  `Decimal` with fewer digits.
+
 ## 0.4.7
 
 - `mizzle init` asks for the settings in a terminal, with the arrow keys. `--yes` takes the

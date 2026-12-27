@@ -87,6 +87,7 @@ def runner() -> Generator[tuple[asyncio.Runner, Database]]:
 @example(sent=[{"real": -0.0, "doc": -0.0, "day": dt.date.min, "at": dt.datetime.min}])
 @example(sent=[{"doc": 2**63, "money": Decimal("-0.0000000001"), "at": dt.datetime.max}])
 @example(sent=[{"doc": {"": [None]}, "body": "", "raw": b"", "clock": dt.time.max}])
+@example(sent=[{"doc": 5.960464477539063e-08}])  # MySQL changes its last digit
 @given(sent=st.lists(rows, min_size=1, max_size=4))
 def test_values_read_back(
     runner: tuple[asyncio.Runner, Database], sent: list[dict[str, object]]
@@ -99,7 +100,7 @@ def test_values_read_back(
             assert type(read) is type(value), (how, name)
             assert read == value or (name == "doc" and near(value, read)), (how, name)
             if isinstance(value, float):
-                assert repr(read) == repr(value), (how, name)  # -0.0
+                assert math.copysign(1, cast(float, read)) == math.copysign(1, value), (how, name)
 
     async def scenario() -> None:
         await db.delete(Every).all_rows()

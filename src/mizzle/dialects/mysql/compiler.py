@@ -516,6 +516,8 @@ class MySQLCompiler(Compiler):
         text = super().visit_Func(node)
         if name in ("sign", "ceil", "floor") and value_kind(node) == "float":
             return f"CAST({text} AS DOUBLE)"  # of an integer it is an integer
+        if name == "nullif" and value_kind(node) == "float" != value_kind(node.args[0]):
+            return f"CAST({text} AS DOUBLE)"  # it has the type of the first argument
         return text if node is self._windowed else self._aggregated(node, text)
 
     def _json_item(self, node: Node) -> str:

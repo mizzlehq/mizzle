@@ -480,6 +480,12 @@ async def test_a_date_next_to_an_unknown_type_stays_a_date(db: Database) -> None
     assert await db.select(T.id).from_(T).where(eq(T.t, DT(2024, 1, 2))) == [(1,)]
 
 
+async def test_nullif_of_an_integer_and_a_float_is_a_float(db: Database) -> None:
+    T = table_of(db)
+    rows = await db.select(cast(Mixed, T.b) / nullif(cast(Mixed, T.a), T.x)).from_(T).order_by(T.id)
+    assert [typed(v) for (v,) in rows] == [(float, 2 / 3), (float, 2 / -7)]
+
+
 async def test_a_union_inside_a_grouped_query(db: Database) -> None:
     T = table_of(db)
     rank = T.a * -1
