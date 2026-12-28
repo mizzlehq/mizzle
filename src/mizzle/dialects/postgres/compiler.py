@@ -192,6 +192,7 @@ def _geometry_text(value: object) -> str | None:
 
 class PostgresCompiler(Compiler):
     reads_ahead: bool = False
+    alias_has_schema: bool = False
 
     @override
     def name_key(self, name: str) -> str:

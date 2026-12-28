@@ -523,6 +523,9 @@ class Compiler:
     # SQLite: a WITH query may read a later one, an ON a later join, and the outer columns
     # in a WITH query are looked up again wherever it is read. Not on PostgreSQL.
     reads_ahead: bool = True
+    # "aux"."users"."id" is also found in a table of aux that has the alias users (SQLite,
+    # MySQL).
+    alias_has_schema: bool = True
     # insert_many(): the most parameters of one statement, whether a row of VALUES can say
     # DEFAULT, and the most rows returning() can give at once (None: no limit).
     batch_params: int = 32_767
@@ -820,7 +823,7 @@ class Compiler:
         info = node.table.__table__
         if qualifier is None and info.schema is not None:
             # With its schema: "items"."id" was ambiguous next to another schema's items.
-            if self.reads_ahead:
+            if self.alias_has_schema:
                 self._check_schema_capture(node)
             return f"{self.table_name(node.table)}.{self.column_name(node)}"
         name = info.name if qualifier is None else qualifier

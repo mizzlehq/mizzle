@@ -4,6 +4,8 @@
 
 - MySQL: an integer divided by `nullif()` of an integer and a float is a float. It was a
   `Decimal` with fewer digits.
+- MySQL: a table with a schema, next to an alias with the table's name in the same schema, is an
+  error. The query gave wrong rows.
 
 ## 0.4.7
 
