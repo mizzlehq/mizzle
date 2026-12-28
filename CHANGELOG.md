@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.4.8
 
 - MySQL: an integer divided by `nullif()` of an integer and a float is a float. It was a
   `Decimal` with fewer digits.
