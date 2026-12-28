@@ -1,4 +1,4 @@
-"""Studio UI download: verification, safe unpacking, and caching. Runs on Linux, macOS
+"""Studio UI download: verification, safe unpacking, and caching. Runs on Linux
 and Windows in CI (job `studio-assets`)."""
 
 import hashlib
