@@ -166,6 +166,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
       - run: uv sync --python 3.14
+      # Linux gives these ports to outgoing connections too: one was "already in use".
+      - run: sudo sysctl -w net.ipv4.ip_local_reserved_ports=54331-54344
       - run: docker compose -f tests/infra/compose.yml up -d --wait
       - run: uv run pytest tests/integration/test_infra.py tests/integration/test_infra_io.py tests/integration/test_production_env.py tests/integration/test_vector.py tests/integration/test_mysql_production.py -v
       - name: MySQL with unusual server settings
