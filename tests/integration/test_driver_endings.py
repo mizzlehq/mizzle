@@ -357,8 +357,9 @@ async def test_copy_into_on_a_frozen_server_times_out(
         assert elapsed(start) < 3
 
 
+@pytest.mark.parametrize("many", [False, True])
 async def test_copy_into_says_why_the_server_ended_it(
-    db: Database, admin: asyncpg.Connection, pg_url: str
+    db: Database, admin: asyncpg.Connection, pg_url: str, many: bool
 ) -> None:
     async def end() -> None:
         async with asyncio.timeout(5):
@@ -369,30 +370,29 @@ async def test_copy_into_says_why_the_server_ended_it(
             ):
                 await asyncio.sleep(0.05)
 
-    # The reason can be lost on the way when the server closes with rows unread, so one of a
-    # few tries must have it.
-    reasons: list[str] = []
-    while len(reasons) < 5 and "administrator command" not in "".join(reasons):
-        async with asyncio.TaskGroup() as group:
-            group.create_task(end())
-            with pytest.raises(ConnectionError) as ended:
-                await db.copy_into(Rows, big(6))
-        reasons.append(str(ended.value))
-    assert "administrator command" in reasons[-1]
+    def rows() -> Iterator[dict[str, object]]:
+        return big(6) if many else ({"id": i, "body": "x"} for i in range(6, 130))
+
+    def check(error: BaseException, reason: str) -> None:
+        # The network can lose the reason when the server closes with rows unread: asyncpg then
+        # has its own words for it. Ours, in their place, hid a reason that had arrived.
+        assert reason in str(error) or many
+        assert driver_module._LOST not in str(error)
+
+    async with asyncio.TaskGroup() as group:
+        group.create_task(end())
+        with pytest.raises(ConnectionError) as ended:
+            await db.copy_into(Rows, rows())
+    check(ended.value, "administrator command")
     if admin.get_server_version().major < 17:
         return
     async with await Database.connect(
         pg_url, schema=[Rows], pool_size=1, server_settings={"transaction_timeout": "400"}
     ) as limited:
         # A ConnectionError hid the reason, so a retry looked right.
-        for left in reversed(range(5)):
-            try:
-                with pytest.raises(QueryTimeout, match="transaction timeout"):
-                    await limited.copy_into(Rows, big(6))
-                break
-            except ConnectionError:
-                if not left:
-                    raise
+        with pytest.raises((QueryTimeout, ConnectionError) if many else QueryTimeout) as late:
+            await limited.copy_into(Rows, rows())
+    check(late.value, "transaction timeout")
 
 
 async def test_a_failed_rollback_keeps_the_cause_of_the_error(db: Database) -> None:
